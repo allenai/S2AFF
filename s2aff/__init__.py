@@ -13,6 +13,10 @@ ch.setFormatter(formatter)
 ch.setLevel(logging.WARNING)
 logger.addHandler(ch)
 
+# simpletransformers logs " Converting to features started." at INFO on every
+# predict() call, and its own logger tree is unaffected by the level set above.
+logging.getLogger("simpletransformers").setLevel(logging.WARNING)
+
 
 class S2AFF:
     """
