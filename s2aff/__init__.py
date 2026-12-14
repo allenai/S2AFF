@@ -101,6 +101,44 @@ class S2AFF:
                 self.stage1_pipeline = "python"
             if self.stage2_pipeline == "rust":
                 self.stage2_pipeline = "python"
+    def _extract_id(self, raw_affiliation):
+        return (
+            self.ror_index.extract_ror(raw_affiliation)
+            or self.ror_index.extract_grid_and_map_to_ror(raw_affiliation)
+            or self.ror_index.extract_isni_and_map_to_ror(raw_affiliation)
+        )
+
+    def _display_name(self, ror_id):
+        entry = self.ror_index.ror_dict.get(ror_id)
+        return entry.get("name", "") if isinstance(entry, dict) else ""
+
+    def _rerank_one(self, raw_affiliation, candidates, scores):
+        candidates = candidates[: self.top_k_first_stage]
+        scores = scores[: self.top_k_first_stage]
+        if self.stage2_pipeline == "rust" and hasattr(self.pairwise_model, "predict_with_rust_backend"):
+            return self.pairwise_model.predict_with_rust_backend(raw_affiliation, candidates, scores)
+        if self.stage2_pipeline == "python" and hasattr(self.pairwise_model, "predict_python"):
+            return self.pairwise_model.predict_python(raw_affiliation, candidates, scores)
+        return self.pairwise_model.predict(raw_affiliation, candidates, scores)
+
+    def _apply_thresholds(self, candidates, scores, rerank):
+        """Final (candidates, scores) for one affiliation; `rerank` is called only for 2+ candidates."""
+        if len(candidates) == 0:
+            return [self.no_candidates_output_text], [0.0]
+        if len(candidates) == 1:
+            if scores[0] < self.pairwise_model_threshold:
+                return [self.no_ror_output_text], [0.0]
+            return candidates, scores
+        reranked_candidates, reranked_scores = rerank()
+        if len(reranked_candidates) == 0:
+            return [self.no_candidates_output_text], [0.0]
+        if reranked_scores[0] < self.pairwise_model_threshold and (
+            len(reranked_candidates) == 1
+            or reranked_scores[0] - reranked_scores[1] < self.pairwise_model_delta_threshold
+        ):
+            return [self.no_ror_output_text], [0.0]
+        return reranked_candidates, reranked_scores
+
     def predict(self, raw_affiliations):
         """Predict function for raw affiliation strings
 
@@ -149,10 +187,7 @@ class S2AFF:
                 main, child, address, early_candidates = parse_ner_prediction(ner_prediction, self.ror_index)
                 # sometimes the affiliation strings just contain GRID, ISNI, or ROR ids directly
                 if self.look_for_extractable_ids:
-                    ror_extracted = self.ror_index.extract_ror(raw_affiliation)
-                    ror_from_grid = self.ror_index.extract_grid_and_map_to_ror(raw_affiliation)
-                    ror_from_isni = self.ror_index.extract_isni_and_map_to_ror(raw_affiliation)
-                    ror_from_extracted_id = ror_extracted or ror_from_grid or ror_from_isni
+                    ror_from_extracted_id = self._extract_id(raw_affiliation)
                     found_early = ror_from_extracted_id is not None
                     if found_early:
                         candidates, scores = [ror_from_extracted_id], [1.0]
@@ -267,31 +302,13 @@ class S2AFF:
                 candidates = stage1_candidates_list[i]
                 scores = stage1_scores_list[i]
 
-                if len(candidates) == 0:
-                    output_scores_and_thresh = [self.no_candidates_output_text], [0.0]
-                elif len(candidates) == 1:
-                    if scores[0] < self.pairwise_model_threshold:
-                        output_scores_and_thresh = ([self.no_ror_output_text], [0.0])
-                    else:
-                        output_scores_and_thresh = (candidates, scores)
-                else:
-                    reranked_candidates = reranked_candidates_map.get(i, candidates)
-                    reranked_scores = reranked_scores_map.get(i, scores)
-                    # apply threshold to reranked scores
-                    if len(reranked_candidates) == 0:
-                        output_scores_and_thresh = [self.no_candidates_output_text], [0.0]
-                    elif reranked_scores[0] < self.pairwise_model_threshold and (
-                        len(reranked_candidates) == 1
-                        or reranked_scores[0] - reranked_scores[1] < self.pairwise_model_delta_threshold
-                    ):
-                        output_scores_and_thresh = [self.no_ror_output_text], [0.0]
-                    else:
-                        output_scores_and_thresh = (reranked_candidates, reranked_scores)
+                output_scores_and_thresh = self._apply_thresholds(
+                    candidates,
+                    scores,
+                    lambda: (reranked_candidates_map.get(i, candidates), reranked_scores_map.get(i, scores)),
+                )
 
-                try:
-                    display_name = self.ror_index.ror_dict[output_scores_and_thresh[0][0]]["name"]
-                except:
-                    display_name = ""
+                display_name = self._display_name(output_scores_and_thresh[0][0])
 
                 output = {
                     "raw_affiliation": m["raw_affiliation"],
@@ -320,10 +337,7 @@ class S2AFF:
             main, child, address, early_candidates = parse_ner_prediction(ner_prediction, self.ror_index)
             # sometimes the affiliation strings just contain GRID, ISNI, or ROR ids directly
             if self.look_for_extractable_ids:
-                ror_extracted = self.ror_index.extract_ror(raw_affiliation)
-                ror_from_grid = self.ror_index.extract_grid_and_map_to_ror(raw_affiliation)
-                ror_from_isni = self.ror_index.extract_isni_and_map_to_ror(raw_affiliation)
-                ror_from_extracted_id = ror_extracted or ror_from_grid or ror_from_isni
+                ror_from_extracted_id = self._extract_id(raw_affiliation)
                 found_early = ror_from_extracted_id is not None
                 if found_early:
                     candidates, scores = [ror_from_extracted_id], [1.0]
@@ -348,46 +362,11 @@ class S2AFF:
                         main, address, early_candidates
                     )
 
-            if len(candidates) == 0:
-                output_scores_and_thresh = [self.no_candidates_output_text], [0.0]
-            elif len(candidates) == 1:
-                if scores[0] < self.pairwise_model_threshold:
-                    output_scores_and_thresh = ([self.no_ror_output_text], [0.0])
-                else:
-                    output_scores_and_thresh = (candidates, scores)
+            output_scores_and_thresh = self._apply_thresholds(
+                candidates, scores, lambda: self._rerank_one(raw_affiliation, candidates, scores)
+            )
 
-            else:
-                if self.stage2_pipeline == "rust" and hasattr(
-                    self.pairwise_model, "predict_with_rust_backend"
-                ):
-                    reranked_candidates, reranked_scores = self.pairwise_model.predict_with_rust_backend(
-                        raw_affiliation, candidates[: self.top_k_first_stage], scores[: self.top_k_first_stage]
-                    )
-                elif self.stage2_pipeline == "python" and hasattr(
-                    self.pairwise_model, "predict_python"
-                ):
-                    reranked_candidates, reranked_scores = self.pairwise_model.predict_python(
-                        raw_affiliation, candidates[: self.top_k_first_stage], scores[: self.top_k_first_stage]
-                    )
-                else:
-                    reranked_candidates, reranked_scores = self.pairwise_model.predict(
-                        raw_affiliation, candidates[: self.top_k_first_stage], scores[: self.top_k_first_stage]
-                    )
-                # apply threshold to reranked scores
-                if len(reranked_candidates) == 0:
-                    output_scores_and_thresh = [self.no_candidates_output_text], [0.0]
-                elif reranked_scores[0] < self.pairwise_model_threshold and (
-                    len(reranked_candidates) == 1
-                    or reranked_scores[0] - reranked_scores[1] < self.pairwise_model_delta_threshold
-                ):
-                    output_scores_and_thresh = [self.no_ror_output_text], [0.0]
-                else:
-                    output_scores_and_thresh = (reranked_candidates, reranked_scores)
-
-            try:
-                display_name = self.ror_index.ror_dict[output_scores_and_thresh[0][0]]["name"]
-            except:
-                display_name = ""
+            display_name = self._display_name(output_scores_and_thresh[0][0])
 
             # make a dict of outputs
             output = {
