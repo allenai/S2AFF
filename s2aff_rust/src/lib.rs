@@ -3607,7 +3607,10 @@ mod tests {
 
     #[test]
     fn literal_spans_match_regex_find_iter() {
-        let pieces = ["a", "ab", "b", "ba", "aa", "é", "x", "a-b", "&"];
+        let pieces = [
+            "a", "aa", "aaa", "ab", "b", "ba", "é", "e\u{301}", "x\ty", "a-b", "&", "#", "}", ".",
+            "a.b", "(x", "y)", "a+", "|", "$",
+        ];
         let mut seed: u64 = 0x2026_1214;
         let mut next = |n: usize| {
             seed = seed
@@ -3620,16 +3623,29 @@ mod tests {
                 .map(|_| pieces[next(pieces.len())])
                 .collect();
             let t: String = (0..next(14))
-                .map(|_| [pieces[next(pieces.len())], " "][next(2)])
+                .map(|_| [pieces[next(pieces.len())], " ", "  "][next(3)])
                 .collect();
             let q = q.join(" ");
             for max_len in [1, 3, 7] {
                 let ngrams = build_query_ngrams(&q, max_len);
+                let via_regex = find_query_ngrams_in_text_precompiled(
+                    &t,
+                    &build_regex_from_ngrams(&ngrams, false),
+                    0,
+                    false,
+                );
                 assert_eq!(
-                    leftmost_first_literal_spans(&t, &ngrams),
-                    regex_spans(&t, &ngrams),
+                    find_query_ngrams_in_text(&q, &t, 0, false, false, max_len),
+                    via_regex,
                     "q={q:?} t={t:?}"
                 );
+                if !q.contains(is_regex_meta) {
+                    assert_eq!(
+                        leftmost_first_literal_spans(&t, &ngrams),
+                        regex_spans(&t, &ngrams),
+                        "q={q:?} t={t:?}"
+                    );
+                }
             }
         }
     }
