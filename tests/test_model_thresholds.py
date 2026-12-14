@@ -169,3 +169,15 @@ def test_withdrawn_successor_chains_are_followed():
     successors = _withdrawn_successors(chain)
     assert successors["a"] == "c" and successors["b"] == "c"
     assert set(successors) == {"a", "b", "x", "y"}
+
+
+def test_withdrawn_merge_does_not_change_abstention():
+    candidates = ["https://ror.org/1", "https://ror.org/3", "https://ror.org/5"]
+    model = _model_with_withdrawn(candidates, [0.9, 0.8, 0.7], (candidates, [0.25, 0.24, 0.01]))
+    assert model.predict(["Alpha University"])[0]["stage2_candidates"] == ["NO_ROR_FOUND"]
+
+    candidates = ["https://ror.org/1", "https://ror.org/3"]
+    model = _model_with_withdrawn(candidates, [0.9, 0.8], (candidates, [0.25, 0.01]))
+    result = model.predict(["Alpha University"])[0]
+    assert result["stage2_candidates"] == ["https://ror.org/3"]
+    assert result["stage2_scores"] == [0.25]

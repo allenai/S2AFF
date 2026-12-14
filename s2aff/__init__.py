@@ -140,7 +140,10 @@ class S2AFF:
         return self.pairwise_model.predict(raw_affiliation, candidates, scores)
 
     def _replace_withdrawn(self, candidates, scores):
-        """Swap each withdrawn ROR id for its single successor, keep the best score per id, re-sort by score."""
+        """Swap each withdrawn ROR id for its single successor, keep the best score per id, re-sort by score.
+
+        Runs after the threshold checks, so it changes which id is returned, never whether one is.
+        """
         if not any(c in self.withdrawn_successor for c in candidates):
             return candidates, scores
         best = {}
@@ -159,7 +162,7 @@ class S2AFF:
             if scores[0] < self.pairwise_model_threshold:
                 return [self.no_ror_output_text], [0.0]
             return self._replace_withdrawn(candidates, scores)
-        reranked_candidates, reranked_scores = self._replace_withdrawn(*rerank())
+        reranked_candidates, reranked_scores = rerank()
         if len(reranked_candidates) == 0:
             return [self.no_candidates_output_text], [0.0]
         if reranked_scores[0] < self.pairwise_model_threshold and (
@@ -167,7 +170,7 @@ class S2AFF:
             or reranked_scores[0] - reranked_scores[1] < self.pairwise_model_delta_threshold
         ):
             return [self.no_ror_output_text], [0.0]
-        return reranked_candidates, reranked_scores
+        return self._replace_withdrawn(reranked_candidates, reranked_scores)
 
     def predict(self, raw_affiliations):
         """Predict function for raw affiliation strings
