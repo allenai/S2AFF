@@ -5,10 +5,12 @@ use rkyv::option::ArchivedOption;
 use rkyv::{Archive, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -925,6 +927,90 @@ fn get_text_ngrams(
     (ngrams, weights)
 }
 
+/// Per-thread sparse accumulator for stage-1 intersections: ids are zeroed on first touch, so a query
+/// costs O(touched ids) instead of allocating and zeroing a vector the size of the index. Sums are
+/// built in the same order as a dense `+=` over a zeroed vector, so results are bit-identical.
+#[derive(Default)]
+struct SparseAccumulator {
+    sums: Vec<f64>,
+    stamps: Vec<u32>,
+    generation: u32,
+    order: Vec<u32>,
+}
+
+impl SparseAccumulator {
+    fn start(&mut self, len: usize) {
+        if self.sums.len() < len {
+            self.sums.resize(len, 0.0);
+            self.stamps.resize(len, 0);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamps.iter_mut().for_each(|s| *s = 0);
+            self.generation = 1;
+        }
+        self.order.clear();
+    }
+
+    #[inline]
+    fn add(&mut self, id: u32, weight: f64) {
+        let i = id as usize;
+        if self.stamps[i] != self.generation {
+            self.stamps[i] = self.generation;
+            self.sums[i] = 0.0;
+            self.order.push(id);
+        }
+        self.sums[i] += weight;
+    }
+}
+
+/// FxHash (as in rustc): much cheaper than SipHash for small integer keys. Used only for per-query
+/// maps and sets keyed by u32 whose iteration order is never observed.
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.add(*b as u64);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxBuild = BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
+type FxHashSet<K> = HashSet<K, FxBuild>;
+
+thread_local! {
+    static SPARSE_ACCUMULATOR: RefCell<SparseAccumulator> = RefCell::new(SparseAccumulator::default());
+}
+
 fn ordered_unique_ids(all_ids: &[u32]) -> Vec<u32> {
     let mut seen = HashSet::new();
     let mut ordered = Vec::new();
@@ -979,7 +1065,7 @@ fn merge_ranked_arrays_with_order(
         return (Vec::new(), Vec::new());
     }
 
-    let mut merged: HashMap<u32, (f64, usize)> = HashMap::new();
+    let mut merged: FxHashMap<u32, (f64, usize)> = FxHashMap::default();
     for (idx, (id, score)) in ids_all.iter().zip(scores_all.iter()).enumerate() {
         let entry = merged.entry(*id).or_insert((*score, idx));
         if entry.1 != idx {
@@ -1478,69 +1564,63 @@ impl RorIndex {
             }
         }
 
-        let mut all_ids: Vec<u32> = Vec::new();
-        let mut all_weights: Vec<f64> = Vec::new();
         let mut matched_unigrams: HashSet<String> = HashSet::new();
+        let lengths = self.word_lengths();
+        SPARSE_ACCUMULATOR.with(|cell| {
+            let acc = &mut *cell.borrow_mut();
+            acc.start(lengths.len());
 
-        for unigram in &unigrams {
-            if let Some(ids) = self.word_index_get(unigram) {
-                matched_unigrams.insert(unigram.clone());
-                for id in ids {
-                    all_ids.push(*id);
-                    if self.use_prob_weights {
-                        let weight = *unigram_inv_probs
+            for unigram in &unigrams {
+                if let Some(ids) = self.word_index_get(unigram) {
+                    matched_unigrams.insert(unigram.clone());
+                    let weight = if self.use_prob_weights {
+                        *unigram_inv_probs
                             .get(unigram)
-                            .unwrap_or(&self.idf_lookup_min());
-                        all_weights.push(weight);
+                            .unwrap_or(&self.idf_lookup_min())
+                    } else {
+                        1.0
+                    };
+                    for id in ids {
+                        acc.add(*id, weight);
                     }
                 }
             }
-        }
 
-        if all_ids.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-
-        let lengths = self.word_lengths();
-        let mut intersections = vec![0f64; lengths.len()];
-        if self.use_prob_weights {
-            for (id, w) in all_ids.iter().zip(all_weights.iter()) {
-                intersections[*id as usize] += *w;
+            if acc.order.is_empty() {
+                return (Vec::new(), Vec::new());
             }
-        } else {
-            for id in &all_ids {
-                intersections[*id as usize] += 1.0;
-            }
-        }
+            let intersections = &acc.sums;
 
-        let (num_candidate_unigrams, num_relevant_candidate_unigrams) = if self.use_prob_weights {
-            (
-                unigram_inv_probs.values().sum::<f64>(),
-                matched_unigrams
-                    .iter()
-                    .map(|u| *unigram_inv_probs.get(u).unwrap_or(&self.idf_lookup_min()))
-                    .sum::<f64>(),
-            )
-        } else {
-            (unigrams.len() as f64, matched_unigrams.len() as f64)
-        };
-
-        let ordered_ids = ordered_unique_ids(&all_ids);
-        let mut ordered_scores = Vec::with_capacity(ordered_ids.len());
-        for id in &ordered_ids {
-            let i = *id as usize;
-            let denom = if self.max_intersection_denominator {
-                num_relevant_candidate_unigrams + lengths[i] - intersections[i]
+            let (num_candidate_unigrams, num_relevant_candidate_unigrams) = if self.use_prob_weights
+            {
+                (
+                    unigram_inv_probs.values().sum::<f64>(),
+                    matched_unigrams
+                        .iter()
+                        .map(|u| *unigram_inv_probs.get(u).unwrap_or(&self.idf_lookup_min()))
+                        .sum::<f64>(),
+                )
             } else {
-                num_candidate_unigrams + lengths[i] - intersections[i]
+                (unigrams.len() as f64, matched_unigrams.len() as f64)
             };
-            ordered_scores.push(if denom > 0.0 {
-                word_multiplier * intersections[i] / denom
-            } else {
-                0.0
-            });
-        }
-        (ordered_ids, ordered_scores)
+
+            let ordered_ids = acc.order.clone();
+            let mut ordered_scores = Vec::with_capacity(ordered_ids.len());
+            for id in &ordered_ids {
+                let i = *id as usize;
+                let denom = if self.max_intersection_denominator {
+                    num_relevant_candidate_unigrams + lengths[i] - intersections[i]
+                } else {
+                    num_candidate_unigrams + lengths[i] - intersections[i]
+                };
+                ordered_scores.push(if denom > 0.0 {
+                    word_multiplier * intersections[i] / denom
+                } else {
+                    0.0
+                });
+            }
+            (ordered_ids, ordered_scores)
+        })
     }
 
     fn jaccard_ngram_nns_int_arrays(&self, candidate: &str) -> (Vec<u32>, Vec<f64>) {
@@ -1563,55 +1643,57 @@ impl RorIndex {
         unique_ngrams.sort();
 
         let lengths = self.ngram_lengths();
-        let mut all_ids: Vec<u32> = Vec::new();
-        let mut intersections = vec![0f64; lengths.len()];
         let mut weights_in_inverted = Vec::new();
         let mut candidate_ngrams_in_inverted = 0usize;
+        SPARSE_ACCUMULATOR.with(|cell| {
+            let acc = &mut *cell.borrow_mut();
+            acc.start(lengths.len());
 
-        for ng in unique_ngrams.iter() {
-            if let Some(ids) = self.ngram_index_get(ng) {
-                let weight = *ngram_first_weight.get(ng).unwrap_or(&0.0);
-                candidate_ngrams_in_inverted += 1;
-                weights_in_inverted.push(weight);
-                for id in ids {
-                    intersections[*id as usize] += weight;
-                    all_ids.push(*id);
+            for ng in unique_ngrams.iter() {
+                if let Some(ids) = self.ngram_index_get(ng) {
+                    let weight = *ngram_first_weight.get(ng).unwrap_or(&0.0);
+                    candidate_ngrams_in_inverted += 1;
+                    weights_in_inverted.push(weight);
+                    for id in ids {
+                        acc.add(*id, weight);
+                    }
                 }
             }
-        }
 
-        if all_ids.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
+            if acc.order.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            let intersections = &acc.sums;
 
-        let (num_candidate_ngrams, num_relevant_candidate_ngrams) = if self.use_prob_weights {
-            (
-                candidate_ngram_weights.iter().sum::<f64>(),
-                weights_in_inverted.iter().sum::<f64>(),
-            )
-        } else {
-            (
-                candidate_ngrams.len() as f64,
-                candidate_ngrams_in_inverted as f64,
-            )
-        };
-
-        let ordered_ids = ordered_unique_ids(&all_ids);
-        let mut ordered_scores = Vec::with_capacity(ordered_ids.len());
-        for id in &ordered_ids {
-            let i = *id as usize;
-            let denom = if self.max_intersection_denominator {
-                num_relevant_candidate_ngrams + lengths[i] - intersections[i]
+            let (num_candidate_ngrams, num_relevant_candidate_ngrams) = if self.use_prob_weights {
+                (
+                    candidate_ngram_weights.iter().sum::<f64>(),
+                    weights_in_inverted.iter().sum::<f64>(),
+                )
             } else {
-                num_candidate_ngrams + lengths[i] - intersections[i]
+                (
+                    candidate_ngrams.len() as f64,
+                    candidate_ngrams_in_inverted as f64,
+                )
             };
-            ordered_scores.push(if denom > 0.0 {
-                intersections[i] / denom
-            } else {
-                0.0
-            });
-        }
-        (ordered_ids, ordered_scores)
+
+            let ordered_ids = acc.order.clone();
+            let mut ordered_scores = Vec::with_capacity(ordered_ids.len());
+            for id in &ordered_ids {
+                let i = *id as usize;
+                let denom = if self.max_intersection_denominator {
+                    num_relevant_candidate_ngrams + lengths[i] - intersections[i]
+                } else {
+                    num_candidate_ngrams + lengths[i] - intersections[i]
+                };
+                ordered_scores.push(if denom > 0.0 {
+                    intersections[i] / denom
+                } else {
+                    0.0
+                });
+            }
+            (ordered_ids, ordered_scores)
+        })
     }
     fn get_candidates_v7_inner(
         &self,
@@ -1620,7 +1702,7 @@ impl RorIndex {
         early_candidates: &[String],
     ) -> Result<(Vec<String>, Vec<f64>), String> {
         let mut ranked_before_order: Vec<u32> = Vec::new();
-        let mut ranked_before_max: HashMap<u32, f64> = HashMap::new();
+        let mut ranked_before_max: FxHashMap<u32, f64> = FxHashMap::default();
 
         for m in main.iter() {
             let mut words: Vec<String> = Vec::new();
@@ -1712,7 +1794,7 @@ impl RorIndex {
         }
 
         let mut ranked_unique: Vec<(u32, f64)> = Vec::new();
-        let mut seen_rors: HashSet<u32> = HashSet::new();
+        let mut seen_rors: FxHashSet<u32> = FxHashSet::default();
         for (typed_id, score) in ranked_before_sorted_ids
             .iter()
             .zip(ranked_before_sorted_scores.iter())
@@ -1755,7 +1837,7 @@ impl RorIndex {
                     address_tokens.insert(w.to_string());
                 }
 
-                let mut acceptable_rors: HashSet<u32> = HashSet::new();
+                let mut acceptable_rors: FxHashSet<u32> = FxHashSet::default();
                 for token in address_tokens {
                     if let Some(ids) = self.address_index_get(&token) {
                         for id in ids {
