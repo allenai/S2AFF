@@ -14,6 +14,23 @@ ch.setLevel(logging.WARNING)
 logger.addHandler(ch)
 
 
+def _withdrawn_successors(ror_dict):
+    """Withdrawn ROR id -> its successor, for records with exactly one successor (ROR's replacement for that id)."""
+    out = {}
+    for ror_id, entry in ror_dict.items():
+        if not isinstance(entry, dict) or entry.get("status") != "withdrawn":
+            continue
+        successors = [r.get("id") for r in entry.get("relationships") or [] if (r.get("type") or "").lower() == "successor"]
+        if len(successors) == 1 and successors[0]:
+            out[ror_id] = successors[0]
+    for ror_id in out:
+        seen = {ror_id}
+        while out[ror_id] in out and out[ror_id] not in seen:
+            seen.add(out[ror_id])
+            out[ror_id] = out[out[ror_id]]
+    return out
+
+
 class S2AFF:
     """
     The wrapper class that links a raw affiliation string to a ROR entry.
@@ -85,6 +102,7 @@ class S2AFF:
         self.no_candidates_output_text = no_candidates_output_text
         self.number_of_top_candidates_to_return = number_of_top_candidates_to_return
         self.look_for_extractable_ids = look_for_extractable_ids
+        self.withdrawn_successor = _withdrawn_successors(getattr(ror_index, "ror_dict", None) or {})
         rust_ok = rust_available()
         env_pipeline = _normalize_pipeline(os.getenv("S2AFF_PIPELINE"))
         pipeline = _normalize_pipeline(pipeline)
@@ -121,6 +139,18 @@ class S2AFF:
             return self.pairwise_model.predict_python(raw_affiliation, candidates, scores)
         return self.pairwise_model.predict(raw_affiliation, candidates, scores)
 
+    def _replace_withdrawn(self, candidates, scores):
+        """Swap each withdrawn ROR id for its single successor, keep the best score per id, re-sort by score."""
+        if not any(c in self.withdrawn_successor for c in candidates):
+            return candidates, scores
+        best = {}
+        for candidate, score in zip(candidates, scores):
+            candidate = self.withdrawn_successor.get(candidate, candidate)
+            if candidate not in best or score > best[candidate]:
+                best[candidate] = score
+        ranked = sorted(best.items(), key=lambda kv: -kv[1])
+        return [c for c, _ in ranked], [s for _, s in ranked]
+
     def _apply_thresholds(self, candidates, scores, rerank):
         """Final (candidates, scores) for one affiliation; `rerank` is called only for 2+ candidates."""
         if len(candidates) == 0:
@@ -128,8 +158,8 @@ class S2AFF:
         if len(candidates) == 1:
             if scores[0] < self.pairwise_model_threshold:
                 return [self.no_ror_output_text], [0.0]
-            return candidates, scores
-        reranked_candidates, reranked_scores = rerank()
+            return self._replace_withdrawn(candidates, scores)
+        reranked_candidates, reranked_scores = self._replace_withdrawn(*rerank())
         if len(reranked_candidates) == 0:
             return [self.no_candidates_output_text], [0.0]
         if reranked_scores[0] < self.pairwise_model_threshold and (
