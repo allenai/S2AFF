@@ -124,6 +124,17 @@ def test_display_name_change_fails():
     assert not report["passed"]
 
 
+def test_ror_version_change_fails():
+    report = replay.diff_records([_rec("x", ror_version="v2.15-2026-10-20")], [_rec("x", ror_version="v2.16-2026-12-01")])
+    assert report["differences"] == {"ror_version": 1}
+    assert not report["passed"]
+
+
+def test_ror_version_missing_on_one_side_is_not_compared():
+    report = replay.diff_records([_rec("x", ror_version=None)], [_rec("x", ror_version="v2.15-2026-10-20")])
+    assert report["passed"]
+
+
 def test_ner_none_against_empty_list_fails():
     left = _rec("x")
     right = dict(_rec("x"), child_from_ner=None)

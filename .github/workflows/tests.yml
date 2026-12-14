@@ -54,6 +54,7 @@ jobs:
       - name: Run fast tests (no model downloads)
         env:
           S2AFF_PIPELINE: python
+          S2AFF_ROR_VERSION: v2.15-2026-10-20
         shell: bash
         run: |
           if [ "$RUNNER_OS" == "Windows" ]; then
@@ -163,12 +164,16 @@ jobs:
       - name: Run tests with coverage threshold
         env:
           S2AFF_PIPELINE: python
+          S2AFF_ROR_VERSION: v2.15-2026-10-20
         run: |
           source .venv/bin/activate
           python -m pytest -m "not slow and not requires_models" --cov=s2aff --cov-report=term-missing --cov-fail-under=48 -v
 
       - name: Generate coverage report
         if: always()
+        env:
+          S2AFF_PIPELINE: python
+          S2AFF_ROR_VERSION: v2.15-2026-10-20
         run: |
           source .venv/bin/activate
           python -m pytest -m "not slow and not requires_models" --cov=s2aff --cov-report=term-missing --cov-report=html

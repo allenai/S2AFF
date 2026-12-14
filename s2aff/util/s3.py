@@ -1,3 +1,4 @@
+import os
 import re
 from typing import Optional, Tuple, Iterable, Dict, Any
 
@@ -38,6 +39,14 @@ def _iter_s3_objects(s3, bucket: str, prefix: str) -> Iterable[Dict[str, Any]]:
         if not response.get("IsTruncated"):
             break
         continuation = response.get("NextContinuationToken")
+
+def ror_version_from_path(path) -> Optional[str]:
+    suffix = "-ror-data.json"
+    name = os.path.basename(str(path))
+    if name.endswith(suffix) and _parse_ror_version(name[: -len(suffix)]):
+        return name[: -len(suffix)]
+    return None
+
 
 def get_ror_version():
     s3 = boto3.client("s3", config=Config(signature_version=UNSIGNED))

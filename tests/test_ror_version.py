@@ -1,0 +1,38 @@
+import pytest
+
+from s2aff.consts import resolve_ror_version
+from s2aff.util.s3 import ror_version_from_path
+
+
+def _fail_discover():
+    raise AssertionError("S3 must not be listed when S2AFF_ROR_VERSION is set")
+
+
+def test_env_version_wins_without_listing_s3():
+    assert resolve_ror_version(" v2.15-2026-10-20 ", discover=_fail_discover) == "v2.15-2026-10-20"
+
+
+@pytest.mark.parametrize("env_value", [None, "", "  "])
+def test_latest_version_is_discovered_when_env_unset(env_value):
+    assert resolve_ror_version(env_value, discover=lambda: "v2.16-2026-12-01") == "v2.16-2026-12-01"
+
+
+def test_failed_discovery_raises_instead_of_falling_back():
+    with pytest.raises(RuntimeError, match="S2AFF_ROR_VERSION"):
+        resolve_ror_version(None, discover=lambda: None)
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("/x/data/v2.15-2026-10-20-ror-data.json", "v2.15-2026-10-20"),
+        (
+            "https://s3-us-west-2.amazonaws.com/ai2-s2-research-public/s2aff-release/v1.73-2025-10-28-ror-data.json",
+            "v1.73-2025-10-28",
+        ),
+        ("/x/data/custom-ror-data.json", None),
+        ("/x/data/ror.json", None),
+    ],
+)
+def test_ror_version_from_path(path, expected):
+    assert ror_version_from_path(path) == expected

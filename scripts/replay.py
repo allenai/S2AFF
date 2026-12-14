@@ -41,6 +41,7 @@ OUTPUT_FIELDS = (
     "stage2_candidates",
     "stage2_scores",
     "top_candidate_display_name",
+    "ror_version",
 )
 CORE_FIELDS = ("stage2_candidates", "stage2_scores")
 NER_FIELDS = ("main_from_ner", "child_from_ner", "address_from_ner")
@@ -306,6 +307,9 @@ def compare_records(left, right, atol=DEFAULT_SCORE_ATOL):
     field = "top_candidate_display_name"
     if left_id == right_id and field in left and field in right and left[field] != right[field]:
         kinds.append(field)
+    # A recording from a build without ror_version holds None; that is not a difference.
+    if left.get("ror_version") is not None and right.get("ror_version") is not None and left["ror_version"] != right["ror_version"]:
+        kinds.append("ror_version")
 
     for field in NER_FIELDS:
         if field in left and field in right and left[field] != right[field]:
