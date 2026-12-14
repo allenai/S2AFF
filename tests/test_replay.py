@@ -312,3 +312,17 @@ def test_replay_matches_recorded_gold_subset(tmp_path):
 
     report = replay.diff_records(replay.read_records([str(FIXTURE)]), replay.read_records([str(out)]))
     assert report["passed"], replay._format_summary(report)
+
+
+@pytest.mark.requires_models
+def test_stage_chunk_size_does_not_change_real_outputs(ner_predictor, ror_index, pairwise_model):
+    from s2aff import S2AFF
+
+    texts = [r["raw_affiliation"] for r in replay.read_records([str(FIXTURE)])]
+    runs = [
+        [replay._to_jsonable(r) for r in S2AFF(ner_predictor, ror_index, pairwise_model, stage_chunk_size=size).predict(texts)]
+        for size in (1000, 7, 1)
+    ]
+    for other in runs[1:]:
+        report = replay.diff_records(runs[0], other, atol=0, strict_ner_order=True)
+        assert report["passed"], replay._format_summary(report)

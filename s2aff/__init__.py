@@ -49,6 +49,9 @@ class S2AFF:
         default = pipeline (or auto); overrides pipeline when provided
     :param stage2_pipeline: optional per-stage override for stage 2 reranking ("python" or "rust")
         default = pipeline (or auto); overrides pipeline when provided
+    :param stage_chunk_size: how many affiliations the batched stage 1 and stage 2 process at once.
+        Bounds peak memory for large requests; outputs do not depend on it.
+        default = 100
     """
 
     def __init__(
@@ -66,8 +69,12 @@ class S2AFF:
         pipeline=None,
         stage1_pipeline=None,
         stage2_pipeline=None,
+        stage_chunk_size=100,
     ):
+        if stage_chunk_size < 1:
+            raise ValueError("stage_chunk_size must be at least 1")
         self.ner_predictor = ner_predictor
+        self.stage_chunk_size = stage_chunk_size
         self.ror_index = ror_index
         self.pairwise_model = pairwise_model
         self.top_k_first_stage = top_k_first_stage
@@ -174,11 +181,27 @@ class S2AFF:
                 if self.stage1_pipeline == "rust" and hasattr(
                     self.ror_index, "get_candidates_from_main_affiliation_rust_batch"
                 ):
-                    batch_candidates, batch_scores = (
-                        self.ror_index.get_candidates_from_main_affiliation_rust_batch(
-                            batch_mains, batch_addresses, batch_earlies
-                        )
+                    batch_candidates = []
+                    batch_scores = []
+                    limits = (self.top_k_first_stage, self.number_of_top_candidates_to_return)
+                    # None or a negative limit slices relative to the full list, so cutting early would change it.
+                    keep = (
+                        None
+                        if any(k is None or k < 0 for k in limits)
+                        else max(*limits, 2)
                     )
+                    for start in range(0, len(batch_mains), self.stage_chunk_size):
+                        chunk_mains = batch_mains[start : start + self.stage_chunk_size]
+                        end = start + len(chunk_mains)
+                        chunk_candidates, chunk_scores = (
+                            self.ror_index.get_candidates_from_main_affiliation_rust_batch(
+                                chunk_mains, batch_addresses[start:end], batch_earlies[start:end]
+                            )
+                        )
+                        if len(chunk_candidates) != len(chunk_mains) or len(chunk_scores) != len(chunk_mains):
+                            raise RuntimeError("stage 1 returned a different number of results than it was given")
+                        batch_candidates.extend(list(c)[:keep] for c in chunk_candidates)
+                        batch_scores.extend(list(sc)[:keep] for sc in chunk_scores)
                 else:
                     batch_candidates = []
                     batch_scores = []
@@ -224,17 +247,18 @@ class S2AFF:
             reranked_candidates_map = {}
             reranked_scores_map = {}
             if indices_to_rerank:
-                batch_affiliations = [raw_affiliations[i] for i in indices_to_rerank]
-                batch_candidates = [
-                    stage1_candidates_list[i][: self.top_k_first_stage] for i in indices_to_rerank
-                ]
-                batch_scores = [stage1_scores_list[i][: self.top_k_first_stage] for i in indices_to_rerank]
-                reranked_candidates_list, reranked_scores_list = batch_rerank(
-                    batch_affiliations, batch_candidates, batch_scores
-                )
-                for idx, orig_idx in enumerate(indices_to_rerank):
-                    reranked_candidates_map[orig_idx] = reranked_candidates_list[idx]
-                    reranked_scores_map[orig_idx] = reranked_scores_list[idx]
+                for start in range(0, len(indices_to_rerank), self.stage_chunk_size):
+                    chunk = indices_to_rerank[start : start + self.stage_chunk_size]
+                    reranked_candidates_list, reranked_scores_list = batch_rerank(
+                        [raw_affiliations[i] for i in chunk],
+                        [stage1_candidates_list[i][: self.top_k_first_stage] for i in chunk],
+                        [stage1_scores_list[i][: self.top_k_first_stage] for i in chunk],
+                    )
+                    if len(reranked_candidates_list) != len(chunk) or len(reranked_scores_list) != len(chunk):
+                        raise RuntimeError("batch rerank returned a different number of results than it was given")
+                    for orig_idx, cands, scores in zip(chunk, reranked_candidates_list, reranked_scores_list):
+                        reranked_candidates_map[orig_idx] = cands
+                        reranked_scores_map[orig_idx] = scores
 
             outputs = []
             for i, m in enumerate(meta):
