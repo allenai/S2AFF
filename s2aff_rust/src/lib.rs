@@ -838,19 +838,8 @@ fn find_query_ngrams_in_text_precompiled(
     if t.is_empty() {
         return Vec::new();
     }
-    let mut matches = Vec::new();
-    for m in regex.find_iter(t) {
-        let span_len = m.end().saturating_sub(m.start());
-        if span_len <= len_filter {
-            continue;
-        }
-        let text = &t[m.start()..m.end()];
-        if remove_stopwords && STOPWORDS.contains(text) {
-            continue;
-        }
-        matches.push(text.to_string());
-    }
-    matches
+    let spans = regex.find_iter(t).map(|m| (m.start(), m.end())).collect();
+    filter_ngram_matches(t, spans, len_filter, remove_stopwords)
 }
 
 fn find_query_ngrams_in_text(
@@ -865,8 +854,72 @@ fn find_query_ngrams_in_text(
         return Vec::new();
     }
     let ngrams = build_query_ngrams(q, max_ngram_len);
+    if !use_word_boundaries && !q.contains(is_regex_meta) {
+        return filter_ngram_matches(
+            t,
+            leftmost_first_literal_spans(t, &ngrams),
+            len_filter,
+            remove_stopwords,
+        );
+    }
     let regex = build_regex_from_ngrams(&ngrams, use_word_boundaries);
     find_query_ngrams_in_text_precompiled(t, &regex, len_filter, remove_stopwords)
+}
+
+fn is_regex_meta(c: char) -> bool {
+    matches!(
+        c,
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+    )
+}
+
+// Same spans as Regex::new(ngrams.join("|")).find_iter(t) when every n-gram is a plain literal:
+// leftmost start wins, ties go to the earliest n-gram in the alternation, matches do not overlap.
+// This avoids compiling a regex per ROR text, which dominated stage-2 matching.
+fn leftmost_first_literal_spans(t: &str, ngrams: &[String]) -> Vec<(usize, usize)> {
+    let mut best: Vec<Option<(usize, usize)>> = vec![None; t.len() + 1];
+    for (pattern_idx, ngram) in ngrams.iter().enumerate() {
+        let mut from = 0;
+        while let Some(offset) = t[from..].find(ngram.as_str()) {
+            let start = from + offset;
+            if best[start].is_none() {
+                best[start] = Some((pattern_idx, start + ngram.len()));
+            }
+            from = start + t[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    for start in 0..best.len() {
+        if start < pos {
+            continue;
+        }
+        if let Some((_, end)) = best[start] {
+            spans.push((start, end));
+            pos = end;
+        }
+    }
+    spans
+}
+
+fn filter_ngram_matches(
+    t: &str,
+    spans: Vec<(usize, usize)>,
+    len_filter: usize,
+    remove_stopwords: bool,
+) -> Vec<String> {
+    let mut matches = Vec::new();
+    for (start, end) in spans {
+        if end - start <= len_filter {
+            continue;
+        }
+        let text = &t[start..end];
+        if remove_stopwords && STOPWORDS.contains(text) {
+            continue;
+        }
+        matches.push(text.to_string());
+    }
+    matches
 }
 
 fn matched_len_from_tokens(tokens: &HashSet<String>) -> usize {
@@ -3538,5 +3591,58 @@ mod stage1_tests {
             }
         }
         assert_eq!(ngram_len.to_bits(), expected_ngram.to_bits());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn regex_spans(t: &str, ngrams: &[String]) -> Vec<(usize, usize)> {
+        match build_regex_from_ngrams(ngrams, false) {
+            Some(r) => r.find_iter(t).map(|m| (m.start(), m.end())).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn literal_spans_match_regex_find_iter() {
+        let pieces = ["a", "ab", "b", "ba", "aa", "é", "x", "a-b", "&"];
+        let mut seed: u64 = 0x2026_1214;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % n
+        };
+        for _ in 0..20000 {
+            let q: Vec<&str> = (0..1 + next(6))
+                .map(|_| pieces[next(pieces.len())])
+                .collect();
+            let t: String = (0..next(14))
+                .map(|_| [pieces[next(pieces.len())], " "][next(2)])
+                .collect();
+            let q = q.join(" ");
+            for max_len in [1, 3, 7] {
+                let ngrams = build_query_ngrams(&q, max_len);
+                assert_eq!(
+                    leftmost_first_literal_spans(&t, &ngrams),
+                    regex_spans(&t, &ngrams),
+                    "q={q:?} t={t:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn regex_meta_texts_keep_the_regex_path() {
+        assert_eq!(
+            find_query_ngrams_in_text("st. louis", "st louis", 1, false, false, 7),
+            vec!["st ", "louis"]
+        );
+        assert_eq!(
+            find_query_ngrams_in_text("(cnrs)", "lab cnrs paris", 1, false, false, 7),
+            vec!["cnrs"]
+        );
     }
 }
