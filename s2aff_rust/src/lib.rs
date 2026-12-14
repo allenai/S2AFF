@@ -216,7 +216,7 @@ struct CandidateMatch {
     matched_split_set: Vec<String>,
 }
 
-const RUST_CACHE_VERSION: u32 = 8;
+const RUST_CACHE_VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize, Archive, RkyvSerialize)]
 struct RustIndexState {
@@ -1509,9 +1509,10 @@ impl RorIndex {
 
         let (num_candidate_unigrams, num_relevant_candidate_unigrams) = if self.use_prob_weights {
             (
-                unigram_inv_probs.values().sum::<f64>(),
-                matched_unigrams
+                unigrams.iter().map(|u| unigram_inv_probs[u]).sum::<f64>(),
+                unigrams
                     .iter()
+                    .filter(|u| matched_unigrams.contains(*u))
                     .map(|u| *unigram_inv_probs.get(u).unwrap_or(&self.idf_lookup_min()))
                     .sum::<f64>(),
             )
@@ -1594,9 +1595,10 @@ impl RorIndex {
             let (num_candidate_unigrams, num_relevant_candidate_unigrams) = if self.use_prob_weights
             {
                 (
-                    unigram_inv_probs.values().sum::<f64>(),
-                    matched_unigrams
+                    unigrams.iter().map(|u| unigram_inv_probs[u]).sum::<f64>(),
+                    unigrams
                         .iter()
+                        .filter(|u| matched_unigrams.contains(*u))
                         .map(|u| *unigram_inv_probs.get(u).unwrap_or(&self.idf_lookup_min()))
                         .sum::<f64>(),
                 )
@@ -2367,19 +2369,17 @@ impl RorIndex {
                         };
 
                         let mut unique_ngrams = HashSet::new();
-                        let mut ngram_largest_weight: HashMap<String, f64> = HashMap::new();
+                        // Python keeps the first weight it sees for a given ngram; summed in
+                        // first-seen order so every index build gets the same bits.
+                        let mut first_weights: Vec<f64> = Vec::new();
                         for (ng, w) in ngrams.iter().zip(ngram_weights.iter()) {
                             if unique_ngrams.insert(ng.clone()) {
-                                // Python keeps the first weight it sees for a given ngram
-                                ngram_largest_weight.insert(ng.clone(), *w);
+                                first_weights.push(*w);
                             }
                         }
 
                         let ngram_len = if use_prob_weights {
-                            unique_ngrams
-                                .iter()
-                                .map(|ng| *ngram_largest_weight.get(ng).unwrap_or(&0.0))
-                                .sum::<f64>()
+                            first_weights.iter().sum::<f64>()
                         } else {
                             unique_ngrams.len() as f64
                         };
@@ -2391,14 +2391,14 @@ impl RorIndex {
                         }
 
                         let mut name_unigrams: HashSet<String> = HashSet::new();
+                        let mut word_len_sum = 0.0;
                         for w in name.split(' ') {
-                            name_unigrams.insert(w.to_string());
+                            if name_unigrams.insert(w.to_string()) {
+                                word_len_sum += *idf_lookup.get(w).unwrap_or(&idf_lookup_min);
+                            }
                         }
                         let word_len = if use_prob_weights {
-                            name_unigrams
-                                .iter()
-                                .map(|w| *idf_lookup.get(w).unwrap_or(&idf_lookup_min))
-                                .sum::<f64>()
+                            word_len_sum
                         } else {
                             name_unigrams.len() as f64
                         };
