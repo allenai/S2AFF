@@ -86,7 +86,7 @@ def test_s3_listing_uses_short_timeouts(monkeypatch):
     assert config.signature_version is botocore.UNSIGNED
     assert config.connect_timeout <= 10
     assert config.read_timeout <= 10
-    assert config.retries == {"max_attempts": 2}
+    assert config.retries == {"total_max_attempts": 2}
 
 
 def _write_tiny_ror_inputs(tmp_path, ror_name):

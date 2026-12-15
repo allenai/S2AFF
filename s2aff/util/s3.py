@@ -58,7 +58,7 @@ _LISTING_CONFIG = Config(
     signature_version=UNSIGNED,
     connect_timeout=5,
     read_timeout=10,
-    retries={"max_attempts": 2},
+    retries={"total_max_attempts": 2},
 )
 
 
