@@ -5,6 +5,8 @@ import time
 import pytest
 
 import s2aff.rust_backend as rust_backend
+from s2aff.features import parse_ror_entry_into_single_string_lightgbm
+from s2aff.model import PairwiseRORLightGBMReranker
 from s2aff.ror import RORIndex
 
 LAZY_ATTRS = ["word_index", "ngram_index", "idf_weight", "idf_lookup", "idf_lookup_min", "_typed_keys", "_typed_key_to_int"]
@@ -172,3 +174,22 @@ def test_directly_set_values_win_over_lazy_build(ror_inputs):
     index.word_index = marker
     assert index.word_index is marker
     assert _built(index) == ["word_index"]
+
+
+def test_reranker_memoizes_ror_entries_on_first_use(ror_inputs):
+    index = RORIndex(**ror_inputs, lazy_python_index=True)
+    reranker = PairwiseRORLightGBMReranker(index, booster=object(), language_model=object())
+    assert reranker._cached_ror_entries == {}
+
+    prebuilt = {ror_id: parse_ror_entry_into_single_string_lightgbm(ror_id, index) for ror_id in index.ror_dict}
+    assert len(prebuilt) == len(RECORDS)
+    for ror_id, expected in prebuilt.items():
+        first = reranker._get_cached_ror_entry(ror_id)
+        assert first == expected
+        assert reranker._get_cached_ror_entry(ror_id) is first
+    assert reranker._cached_ror_entries == prebuilt
+
+    other = "some affiliation that is not a ror id"
+    assert reranker._get_cached_ror_entry(other) == parse_ror_entry_into_single_string_lightgbm(other, index)
+    assert set(reranker._cached_ror_entries) == set(prebuilt)
+    assert _built(index) == []
