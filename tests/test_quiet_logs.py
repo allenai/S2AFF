@@ -2,12 +2,13 @@ import logging
 from contextlib import ExitStack
 from unittest import mock
 
+import pytest
+
 import s2aff.model as model_module
-from s2aff.timo import interface
-from s2aff.timo.interface import Predictor, PredictorConfig
 
 
 def _load_with_mocks(cuda_available, cuda_init_error=None):
+    interface = pytest.importorskip("s2aff.timo.interface", exc_type=ImportError)
     cuda = interface.torch.cuda
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(cuda, "is_available", return_value=cuda_available))
@@ -16,7 +17,7 @@ def _load_with_mocks(cuda_available, cuda_init_error=None):
         for name in ("RORIndex", "PairwiseRORLightGBMReranker", "S2AFF"):
             stack.enter_context(mock.patch.object(interface, name))
         ner = stack.enter_context(mock.patch.object(interface, "NERPredictor"))
-        Predictor(PredictorConfig(), artifacts_dir="/nonexistent")
+        interface.Predictor(interface.PredictorConfig(), artifacts_dir="/nonexistent")
     return ner
 
 
