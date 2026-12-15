@@ -1,3 +1,4 @@
+import importlib
 import logging
 import subprocess
 import sys
@@ -17,8 +18,21 @@ def _restore_simpletransformers_level():
     st_logger.setLevel(level)
 
 
+def _import_interface():
+    for dep in ("torch", "simpletransformers", "s2aff.model", "s2aff.ror"):
+        pytest.importorskip(dep, exc_type=ImportError)
+    import pydantic
+
+    if pydantic.VERSION.startswith("1."):
+        return importlib.import_module("s2aff.timo.interface")
+    # The TIMO image pins pydantic 1; import against pydantic.v1 so CI (pydantic 2) still runs these tests.
+    with mock.patch.dict(sys.modules, {"pydantic": importlib.import_module("pydantic.v1")}):
+        sys.modules.pop("s2aff.timo.interface", None)
+        return importlib.import_module("s2aff.timo.interface")
+
+
 def _load_with_mocks(cuda_available, cuda_init_error=None):
-    interface = pytest.importorskip("s2aff.timo.interface", exc_type=ImportError)
+    interface = _import_interface()
     cuda = interface.torch.cuda
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(cuda, "is_available", return_value=cuda_available))
