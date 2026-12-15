@@ -50,7 +50,8 @@ class S2AFF:
     :param stage2_pipeline: optional per-stage override for stage 2 reranking ("python" or "rust")
         default = pipeline (or auto); overrides pipeline when provided
     :param stage_chunk_size: how many affiliations the batched stage 1 and stage 2 process at once.
-        Bounds peak memory for large requests; outputs do not depend on it.
+        Bounds peak memory for large requests; outputs do not depend on it as long as the stage 2
+        feature builder returns one row per candidate.
         default = 100
     """
 
@@ -202,6 +203,7 @@ class S2AFF:
                             raise RuntimeError("stage 1 returned a different number of results than it was given")
                         batch_candidates.extend(list(c)[:keep] for c in chunk_candidates)
                         batch_scores.extend(list(sc)[:keep] for sc in chunk_scores)
+                        del chunk_candidates, chunk_scores
                 else:
                     batch_candidates = []
                     batch_scores = []
