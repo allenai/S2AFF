@@ -1,8 +1,10 @@
+import hashlib
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -168,6 +170,40 @@ def test_core_fields_missing_on_both_sides_fail(tmp_path):
     assert replay.main(["diff", str(left), str(left)]) == 1
 
 
+def test_null_core_fields_on_both_sides_fail_and_empty_lists_pass():
+    null = replay._to_jsonable({"raw_affiliation": "x"})
+    report = replay.diff_records([null], [dict(null)])
+    assert report["core_fields_not_compared"] == {}
+    assert report["core_fields_not_lists"] == {"stage2_candidates": 1, "stage2_scores": 1}
+    assert not report["passed"]
+    assert "core fields not lists" in replay._format_summary(report)
+
+    empty = replay._to_jsonable(_rec("x", cands=(), scores=()))
+    report = replay.diff_records([empty], [dict(empty)])
+    assert report["core_fields_not_lists"] == {}
+    assert report["passed"]
+
+
+@pytest.mark.parametrize("field", ["stage2_candidates", "stage2_scores"])
+def test_null_core_field_on_one_side_fails(field):
+    report = replay.diff_records([_rec("x")], [dict(_rec("x"), **{field: None})])
+    assert report["core_fields_not_lists"] == {field: 1}
+    assert not report["passed"]
+
+
+def test_unequal_candidate_and_score_counts_fail():
+    rec = _rec("x", cands=("https://ror.org/a", "https://ror.org/b"), scores=(0.9,))
+    report = replay.diff_records([rec], [dict(rec)])
+    assert report["differences"] == {}
+    assert report["stage2_candidate_score_length_mismatches"] == {"left": 1, "right": 1}
+    assert not report["passed"]
+    assert "different numbers of stage2 candidates and scores: left 1, right 1" in replay._format_summary(report)
+
+    report = replay.diff_records([_rec("x")], [_rec("x")])
+    assert report["stage2_candidate_score_length_mismatches"] == {"left": 0, "right": 0}
+    assert report["passed"]
+
+
 def test_core_field_missing_on_one_string_fails():
     left = [_rec("x"), _rec("y")]
     right = [_rec("x"), {k: v for k, v in _rec("y").items() if k != "stage2_scores"}]
@@ -265,6 +301,44 @@ def test_run_with_other_hash_seed_runs_a_subprocess(monkeypatch):
     assert cmd == [sys.executable, str(ROOT / "scripts" / "replay.py"), *argv]
     assert env["PYTHONHASHSEED"] == "0"
     assert os.environ["PYTHONHASHSEED"] == "7"
+
+
+def test_run_hashes_the_ror_file_the_index_read(tmp_path, monkeypatch):
+    ror_file = tmp_path / "ror-data.json"
+    ror_file.write_bytes(b"[]")
+    booster = tmp_path / "lightgbm_model.booster"
+    booster.write_bytes(b"booster")
+    paths = {"ror_data": "https://example.org/ror-data.json", "lightgbm_model": str(booster)}
+
+    class FakeS2AFF:
+        stage1_pipeline = stage2_pipeline = "python"
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def predict(self, texts):
+            return [_rec(text) for text in texts]
+
+    def module(name, **attrs):
+        mod = types.ModuleType(name)
+        vars(mod).update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    module("lightgbm")
+    module("torch", __version__="0")
+    module("s2aff", S2AFF=FakeS2AFF)
+    module("s2aff.consts", PATHS=paths, PROJECT_ROOT_PATH=str(tmp_path), ROR_VERSION="v0")
+    module("s2aff.model", NERPredictor=lambda **kwargs: None, PairwiseRORLightGBMReranker=lambda index: None)
+    module("s2aff.ror", RORIndex=lambda: types.SimpleNamespace(ror_data_path=str(ror_file)))
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+
+    texts = tmp_path / "in.txt"
+    texts.write_text("x\n")
+    out = tmp_path / "out.jsonl"
+    assert replay.main(["run", "--input", str(texts), "--out", str(out)]) == 0
+    meta = json.loads(Path(str(out) + ".meta.json").read_text())
+    assert meta["ror_data_sha256"] == hashlib.sha256(b"[]").hexdigest()
+    assert meta["lightgbm_model_sha256"] == hashlib.sha256(b"booster").hexdigest()
 
 
 @pytest.mark.requires_models
