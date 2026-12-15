@@ -133,6 +133,13 @@ def test_ror_version_change_fails():
 def test_ror_version_missing_on_one_side_is_not_compared():
     report = replay.diff_records([_rec("x", ror_version=None)], [_rec("x", ror_version="v2.15-2026-10-20")])
     assert report["passed"]
+    assert "ror_version" not in report["compared_fields"]
+
+
+def test_ror_version_present_on_both_sides_is_listed_as_compared():
+    report = replay.diff_records([_rec("x", ror_version="custom")], [_rec("x", ror_version="custom")])
+    assert report["passed"]
+    assert "ror_version" in report["compared_fields"]
 
 
 def test_ner_none_against_empty_list_fails():
@@ -192,7 +199,7 @@ def test_fields_are_collected_over_all_common_strings():
 
 
 def test_full_recordings_report_no_one_sided_fields():
-    rec = replay._to_jsonable(_rec("x"))
+    rec = replay._to_jsonable(_rec("x", ror_version="v2.15-2026-10-20"))
     report = replay.diff_records([rec], [dict(rec)])
     assert report["fields_on_one_side_only"] == {}
     assert report["compared_fields"] == sorted(f for f in replay.OUTPUT_FIELDS if f != "raw_affiliation")

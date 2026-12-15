@@ -362,6 +362,8 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
                 counts = one_side_only.setdefault(field, {"left": 0, "right": 0})
                 counts["left" if in_left else "right"] += 1
     compared_fields = sorted(compared)
+    if not any(left[t].get("ror_version") is not None and right[t].get("ror_version") is not None for t in common):
+        compared_fields = [f for f in compared_fields if f != "ror_version"]
 
     kind_counts = {}
     examples = {}
