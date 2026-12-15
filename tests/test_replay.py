@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -168,7 +170,7 @@ def test_cli_diff_exit_code(tmp_path):
 
 
 @pytest.mark.requires_models
-def test_replay_matches_recorded_gold_subset(s2aff_model):
+def test_replay_matches_recorded_gold_subset(tmp_path):
     from s2aff.consts import ROR_VERSION
 
     meta = json.loads(Path(str(FIXTURE) + ".meta.json").read_text())
@@ -177,17 +179,34 @@ def test_replay_matches_recorded_gold_subset(s2aff_model):
         if os.environ.get("CI"):
             pytest.fail(message)
         pytest.skip(message)
-    assert (s2aff_model.stage1_pipeline, s2aff_model.stage2_pipeline) == (
+    assert meta["stage1_pipeline"] == meta["stage2_pipeline"]
+
+    out = tmp_path / "actual.jsonl"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "replay.py"),
+            "run",
+            "--input",
+            str(FIXTURE),
+            "--out",
+            str(out),
+            "--batch-size",
+            str(meta["batch_size"]),
+            "--hash-seed",
+            str(meta["python_hash_seed"]),
+            "--pipeline",
+            meta["stage1_pipeline"],
+            "--keep-duplicates",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    actual_meta = json.loads(Path(str(out) + ".meta.json").read_text())
+    assert (actual_meta["stage1_pipeline"], actual_meta["stage2_pipeline"]) == (
         meta["stage1_pipeline"],
         meta["stage2_pipeline"],
     )
 
-    expected = replay.read_records([str(FIXTURE)])
-    texts = [r["raw_affiliation"] for r in expected]
-    batch_size = meta["batch_size"]
-    actual = []
-    for start in range(0, len(texts), batch_size):
-        actual.extend(replay._to_jsonable(r) for r in s2aff_model.predict(texts[start : start + batch_size]))
-
-    report = replay.diff_records(expected, actual)
+    report = replay.diff_records(replay.read_records([str(FIXTURE)]), replay.read_records([str(out)]))
     assert report["passed"], replay._format_summary(report)
