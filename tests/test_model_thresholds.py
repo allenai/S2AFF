@@ -113,8 +113,9 @@ def test_s2aff_threshold_applies_after_reranking():
     assert called_scores == [0.6, 0.5]
 
 
-def _model_with_withdrawn(candidates, scores, rerank_output):
+def _model_with_withdrawn(candidates, scores, rerank_output, extracted_id=None):
     ror_index = StubRorIndex(candidates, scores)
+    ror_index.extract_ror = lambda raw_affiliation: extracted_id
     withdrawn = {"name": "Withdrawn org", "status": "withdrawn"}
     ror_index.ror_dict["https://ror.org/1"] = dict(withdrawn, relationships=[{"type": "Successor", "id": "https://ror.org/3"}])
     ror_index.ror_dict["https://ror.org/2"] = dict(
@@ -126,7 +127,7 @@ def _model_with_withdrawn(candidates, scores, rerank_output):
         ner_predictor=StubNerPredictor(),
         ror_index=ror_index,
         pairwise_model=StubPairwiseModel(output=rerank_output),
-        look_for_extractable_ids=False,
+        look_for_extractable_ids=extracted_id is not None,
     )
 
 
@@ -198,6 +199,17 @@ def test_withdrawn_successor_missing_from_ror_dict_is_not_mapped():
     from s2aff import _withdrawn_successors
 
     assert _withdrawn_successors({"a": _withdrawn("missing"), "b": _withdrawn("a")}) == {}
+
+
+def test_extracted_withdrawn_id_is_replaced_by_its_successor():
+    model = _model_with_withdrawn(["https://ror.org/5"], [0.9], (["https://ror.org/5"], [0.9]), extracted_id="https://ror.org/1")
+
+    result = model.predict(["Alpha University https://ror.org/1"])[0]
+
+    assert result["stage1_candidates"] == ["https://ror.org/1"]
+    assert result["stage2_candidates"] == ["https://ror.org/3"]
+    assert result["stage2_scores"] == [1.0]
+    assert result["top_candidate_display_name"] == "Successor org"
 
 
 def test_withdrawn_merge_does_not_change_abstention():
