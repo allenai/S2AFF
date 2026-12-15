@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import re
+import threading
 from collections import Counter, defaultdict
 from operator import itemgetter
 from random import shuffle
@@ -155,6 +156,11 @@ def coerce_v2_to_v1like(rec):
     return rec
 
 
+_PYTHON_INDEX_ATTRS = frozenset(
+    {"word_index", "ngram_index", "idf_weight", "idf_lookup", "idf_lookup_min", "_typed_keys", "_typed_key_to_int"}
+)
+
+
 class RORIndex:
     """An index for ROR (Research Organization Registry) entities.
     This can be used to find the most likely ROR entity for a given affiliation,
@@ -177,6 +183,9 @@ class RORIndex:
             the set of words/ngrams found across all candidates. Defaults to MAX_INTERSECTION_DENOMINATOR.
         ns (set, optional): The set of ngram sizes to use when generating ngrams. Can be any combo of 3, 4, 5
             Defaults to {3}
+        lazy_python_index (bool, optional): Whether to defer building the Python retrieval index
+            (word_index, ngram_index, idf_weight) until it is first read. Defaults to None, which
+            defers it when the Rust pipeline is available and builds it up front otherwise.
     """
 
     def __init__(
@@ -192,6 +201,7 @@ class RORIndex:
         insert_early_candidates_ind=INSERT_EARLY_CANDIDATES_IND,
         reinsert_cutoff_frac=REINSERT_CUTOFF_FRAC,
         score_based_early_cutoff=SCORE_BASED_EARLY_CUTOFF,
+        lazy_python_index=None,
     ):
 
         self.ror_version = ror_version_from_path(ror_data_path)
@@ -286,13 +296,6 @@ class RORIndex:
                                 self.ror_dict[child_id]["works_count"] = parent_works_count
                                 break  # we sorted so this swap is only necessary once
 
-        # we need some indices for fetching first order candidates
-        ror_ngrams_inverted_index = defaultdict(set)
-        ror_ngrams_lengths_index = {}
-
-        ror_words_inverted_index = defaultdict(set)
-        ror_words_lengths_index = {}
-
         ror_address_inverted_index = defaultdict(set)
         ror_city_inverted_index = defaultdict(set)
         ror_address_counter = Counter()
@@ -385,23 +388,66 @@ class RORIndex:
                 for i in city:
                     ror_city_inverted_index[i].add(ror_id)
 
+        self.address_index = {
+            "full_index": dict(ror_address_inverted_index),
+            "city_index": dict(ror_city_inverted_index),
+        }
+        self.ror_address_counter = ror_address_counter
+        self.ror_name_direct_lookup = ror_name_direct_lookup
+        self.inverse_dict_fixed = inverse_dict_fixed
+
+        self._python_index_texts = texts
+        self._python_index_lock = threading.Lock()
+        if lazy_python_index is None:
+            from s2aff.rust_backend import rust_available
+
+            lazy_python_index = rust_available()
+        if not lazy_python_index:
+            self._build_python_index()
+
+    def __getattr__(self, name):
+        if name in _PYTHON_INDEX_ATTRS:
+            lock = self.__dict__.get("_python_index_lock")
+            if lock is not None:
+                with lock:
+                    if "_python_index_texts" in self.__dict__:
+                        self._build_python_index()
+                if name in self.__dict__:
+                    return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _build_python_index(self):
+        texts = self._python_index_texts
+        inverse_dict_fixed = self.inverse_dict_fixed
+        built = {}
+
+        ror_ngrams_inverted_index = defaultdict(set)
+        ror_ngrams_lengths_index = {}
+
+        ror_words_inverted_index = defaultdict(set)
+        ror_words_lengths_index = {}
+
         if self.use_prob_weights and texts:
             vectorizer = TfidfVectorizer(
                 min_df=1, analyzer="word", tokenizer=None, preprocessor=None, lowercase=False
             ).fit(texts)
-            self.idf_lookup = {
+            idf_lookup = {
                 term: vectorizer.idf_[ind] for i, (term, ind) in enumerate(vectorizer.vocabulary_.items())
             }
-            self.idf_lookup_min = min(self.idf_lookup.values())
+            idf_lookup_min = min(idf_lookup.values())
+            built["idf_lookup"] = idf_lookup
+            built["idf_lookup_min"] = idf_lookup_min
 
-            self.idf_weight = lambda i: self.idf_lookup.get(i, self.idf_lookup_min)
+            def idf_weight(i):
+                return idf_lookup.get(i, idf_lookup_min)
+
         else:
-            self.idf_weight = None
+            idf_weight = None
 
         # make the indices
         for ror_id_with_type, name in inverse_dict_fixed.items():
             # ngrams
-            name_ngrams, name_ngrams_weights = get_text_ngrams(name, weights_lookup_f=self.idf_weight, ns=self.ns)
+            name_ngrams, name_ngrams_weights = get_text_ngrams(name, weights_lookup_f=idf_weight, ns=self.ns)
 
             # one issue is when the same ngram appears in a long affiliation string
             # many times, it ends up being overweighted
@@ -427,27 +473,26 @@ class RORIndex:
             # words
             name_unigrams = set(name.split(" "))
             if self.use_prob_weights:
-                ror_words_lengths_index[ror_id_with_type] = np.sum([self.idf_weight(i) for i in name_unigrams])
+                ror_words_lengths_index[ror_id_with_type] = np.sum([idf_weight(i) for i in name_unigrams])
             else:
                 ror_words_lengths_index[ror_id_with_type] = len(name_unigrams)
             for i in name_unigrams:
                 ror_words_inverted_index[i].add(ror_id_with_type)
 
-        self.word_index = {"inverted_index": dict(ror_words_inverted_index), "lengths_index": ror_words_lengths_index}
-        self.ngram_index = {
+        typed_keys = list(inverse_dict_fixed.keys())
+        built["idf_weight"] = idf_weight
+        built["word_index"] = {
+            "inverted_index": dict(ror_words_inverted_index),
+            "lengths_index": ror_words_lengths_index,
+        }
+        built["ngram_index"] = {
             "inverted_index": dict(ror_ngrams_inverted_index),
             "lengths_index": ror_ngrams_lengths_index,
         }
-        self.address_index = {
-            "full_index": dict(ror_address_inverted_index),
-            "city_index": dict(ror_city_inverted_index),
-        }
-        self.ror_address_counter = ror_address_counter
-        self.ror_name_direct_lookup = ror_name_direct_lookup
-        self.inverse_dict_fixed = inverse_dict_fixed
-
-        self._typed_keys = list(inverse_dict_fixed.keys())
-        self._typed_key_to_int = {k: i for i, k in enumerate(self._typed_keys)}
+        built["_typed_keys"] = typed_keys
+        built["_typed_key_to_int"] = {k: i for i, k in enumerate(typed_keys)}
+        self.__dict__.update(built)
+        del self._python_index_texts
 
     def get_candidates_from_raw_affiliation(self, raw_affiliation, ner_predictor, look_for_extractable_ids=True):
         """A wrapper function that puts the raw affiliation string through the
