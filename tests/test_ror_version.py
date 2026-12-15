@@ -1,3 +1,5 @@
+import json
+
 import botocore
 import botocore.exceptions
 import pytest
@@ -85,3 +87,47 @@ def test_s3_listing_uses_short_timeouts(monkeypatch):
     assert config.connect_timeout <= 10
     assert config.read_timeout <= 10
     assert config.retries == {"max_attempts": 2}
+
+
+def _write_tiny_ror_inputs(tmp_path, ror_name):
+    ror_path = tmp_path / ror_name
+    ror_path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "https://ror.org/0tiny0001",
+                    "name": "Tiny University",
+                    "aliases": [],
+                    "acronyms": ["TU"],
+                    "labels": [],
+                    "relationships": [],
+                    "addresses": [{"city": "Springfield", "state": None, "state_code": None, "country_geonames_id": 6252001}],
+                    "external_ids": {},
+                }
+            ]
+        )
+    )
+    edits_path = tmp_path / "ror_edits.jsonl"
+    edits_path.write_text("")
+    country_path = tmp_path / "country_info.txt"
+    country_path.write_text("geonameid\tCountry\tISO\tISO3\tfips\n6252001\tUnited States\tUS\tUSA\tUS\n")
+    works_path = tmp_path / "works_counts.csv"
+    works_path.write_text("ror,works_count\nhttps://ror.org/0tiny0001,10\n")
+    return dict(
+        ror_data_path=str(ror_path),
+        ror_edits_path=str(edits_path),
+        country_info_path=str(country_path),
+        works_counts_path=str(works_path),
+    )
+
+
+@pytest.mark.parametrize(
+    "ror_name,expected",
+    [("v2.15-2026-10-20-ror-data.json", "v2.15-2026-10-20"), ("custom-ror-data.json", "custom")],
+)
+def test_ror_index_records_version_from_data_path(tmp_path, ror_name, expected):
+    from s2aff.ror import RORIndex
+
+    index = RORIndex(**_write_tiny_ror_inputs(tmp_path, ror_name))
+    assert index.ror_version == expected
+    assert "https://ror.org/0tiny0001" in index.ror_dict
