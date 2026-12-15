@@ -1,6 +1,9 @@
+import botocore
+import botocore.exceptions
 import pytest
 
 from s2aff.consts import resolve_ror_version
+import s2aff.util.s3 as s3_util
 from s2aff.util.s3 import is_standard_ror_version, ror_version_from_path
 
 
@@ -46,3 +49,39 @@ def test_ror_version_from_path(path, expected):
 )
 def test_is_standard_ror_version(version, expected):
     assert is_standard_ror_version(version) is expected
+
+
+def _raise(exc):
+    def f(*args, **kwargs):
+        raise exc
+
+    return f
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        botocore.exceptions.ProfileNotFound(profile="missing"),
+        botocore.exceptions.ConnectTimeoutError(endpoint_url="https://s3.amazonaws.com"),
+    ],
+)
+def test_s3_errors_surface_as_friendly_runtime_error(monkeypatch, exc):
+    monkeypatch.setattr(s3_util.boto3, "client", _raise(exc))
+    with pytest.raises(RuntimeError, match="S2AFF_ROR_VERSION"):
+        resolve_ror_version(None, discover=s3_util.get_ror_version)
+
+
+def test_s3_listing_uses_short_timeouts(monkeypatch):
+    seen = {}
+
+    def fake_client(service, config=None, **kwargs):
+        seen["config"] = config
+        raise botocore.exceptions.ConnectTimeoutError(endpoint_url="https://s3.amazonaws.com")
+
+    monkeypatch.setattr(s3_util.boto3, "client", fake_client)
+    assert s3_util.get_ror_version() is None
+    config = seen["config"]
+    assert config.signature_version is botocore.UNSIGNED
+    assert config.connect_timeout <= 10
+    assert config.read_timeout <= 10
+    assert config.retries == {"max_attempts": 2}

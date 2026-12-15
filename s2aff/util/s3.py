@@ -54,12 +54,20 @@ def is_standard_ror_version(version) -> bool:
     return bool(version) and _parse_ror_version(version) is not None
 
 
+_LISTING_CONFIG = Config(
+    signature_version=UNSIGNED,
+    connect_timeout=5,
+    read_timeout=10,
+    retries={"max_attempts": 2},
+)
+
+
 def get_ror_version():
-    s3 = boto3.client("s3", config=Config(signature_version=UNSIGNED))
     suffix = "-ror-data.json"
     bucket = "ai2-s2-research-public"
     prefix = "s2aff-release"
     try:
+        s3 = boto3.client("s3", config=_LISTING_CONFIG)
         files = [obj for obj in _iter_s3_objects(s3, bucket=bucket, prefix=prefix) if obj["Key"].endswith(suffix)]
     except (BotoCoreError, ClientError):
         return None
