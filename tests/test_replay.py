@@ -76,6 +76,18 @@ def test_swap_without_tie_within_run_is_different_org():
     assert not report["passed"]
 
 
+@pytest.mark.parametrize(
+    "left_scores,right_scores",
+    [((0.55, 0.55), (0.55, 0.30)), ((0.55, 0.30), (0.55, 0.55)), ((0.55, 0.55), (0.60, 0.60))],
+    ids=["tied_left_only", "tied_right_only", "tied_both_different_top_score"],
+)
+def test_swap_without_tie_on_both_sides_at_same_score_is_different_org(left_scores, right_scores):
+    left = _rec("x", cands=("https://ror.org/a", "https://ror.org/b"), scores=left_scores)
+    right = _rec("x", cands=("https://ror.org/b", "https://ror.org/a"), scores=right_scores)
+    report = replay.diff_records([left], [right])
+    assert report["differences"] == {"top_id:different_org": 1}
+
+
 def test_lower_rank_order_and_ner_fields_are_checked():
     left = _rec("x", cands=("https://ror.org/a", "https://ror.org/b", "https://ror.org/c"), scores=(0.9, 0.2, 0.2))
     right = _rec("x", cands=("https://ror.org/a", "https://ror.org/c", "https://ror.org/b"), scores=(0.9, 0.2, 0.2), main=("Other",))
@@ -117,6 +129,32 @@ def test_ner_none_against_empty_list_fails():
     right = dict(_rec("x"), child_from_ner=None)
     report = replay.diff_records([left], [right])
     assert report["differences"] == {"child_from_ner": 1}
+    assert not report["passed"]
+
+
+@pytest.mark.parametrize("field", ["stage1_candidates", "stage1_scores", "stage2_candidates", "stage2_scores"])
+def test_candidate_none_against_empty_list_fails(field):
+    base = _rec("x", cands=(), scores=(), stage1_candidates=[], stage1_scores=[])
+    report = replay.diff_records([base], [dict(base, **{field: None})])
+    assert report["differences"] == {field: 1}
+    assert not report["passed"]
+
+
+def test_core_fields_missing_on_both_sides_fail(tmp_path):
+    left = tmp_path / "left.jsonl"
+    left.write_text(json.dumps({"raw_affiliation": "x"}) + "\n")
+    report = replay.diff_records(replay.read_records([str(left)]), replay.read_records([str(left)]))
+    assert report["core_fields_not_compared"] == {"stage2_candidates": 1, "stage2_scores": 1}
+    assert not report["passed"]
+    assert "core fields not compared" in replay._format_summary(report)
+    assert replay.main(["diff", str(left), str(left)]) == 1
+
+
+def test_core_field_missing_on_one_string_fails():
+    left = [_rec("x"), _rec("y")]
+    right = [_rec("x"), {k: v for k, v in _rec("y").items() if k != "stage2_scores"}]
+    report = replay.diff_records(left, right)
+    assert report["core_fields_not_compared"] == {"stage2_scores": 1}
     assert not report["passed"]
 
 
@@ -190,6 +228,27 @@ def test_cli_diff_exit_code(tmp_path):
     assert json.loads(report_path.read_text())["differences"] == {"top_id:different_org": 1}
 
 
+def test_run_with_other_hash_seed_runs_a_subprocess(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, env=None, **kwargs):
+        calls.append((cmd, env))
+        return subprocess.CompletedProcess(cmd, 3)
+
+    def no_execv(*args):
+        raise AssertionError("os.execv would replace the calling process")
+
+    monkeypatch.setenv("PYTHONHASHSEED", "7")
+    monkeypatch.setattr(replay.subprocess, "run", fake_run)
+    monkeypatch.setattr(replay.os, "execv", no_execv)
+    argv = ["run", "--input", "in.txt", "--out", "out.jsonl", "--hash-seed", "0"]
+    assert replay.main(argv) == 3
+    [(cmd, env)] = calls
+    assert cmd == [sys.executable, str(ROOT / "scripts" / "replay.py"), *argv]
+    assert env["PYTHONHASHSEED"] == "0"
+    assert os.environ["PYTHONHASHSEED"] == "7"
+
+
 @pytest.mark.requires_models
 def test_replay_matches_recorded_gold_subset(tmp_path):
     from s2aff.consts import ROR_VERSION
@@ -224,6 +283,10 @@ def test_replay_matches_recorded_gold_subset(tmp_path):
         check=True,
     )
     actual_meta = json.loads(Path(str(out) + ".meta.json").read_text())
+    for key in ("ror_data_sha256", "lightgbm_model_sha256"):
+        assert actual_meta[key] == meta[key], (
+            f"{key}: fixture recorded with {meta[key]}, this run loaded {actual_meta[key]}; the data or model file differs"
+        )
     assert (actual_meta["stage1_pipeline"], actual_meta["stage2_pipeline"]) == (
         meta["stage1_pipeline"],
         meta["stage2_pipeline"],

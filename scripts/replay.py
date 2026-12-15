@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -41,6 +42,7 @@ OUTPUT_FIELDS = (
     "stage2_scores",
     "top_candidate_display_name",
 )
+CORE_FIELDS = ("stage2_candidates", "stage2_scores")
 NER_FIELDS = ("main_from_ner", "child_from_ner", "address_from_ner")
 CANDIDATE_FIELDS = (("stage1_candidates", "stage1_scores"), ("stage2_candidates", "stage2_scores"))
 NO_MATCH_IDS = {"", "NO_ROR_FOUND", "NO_CANDIDATES_FOUND"}
@@ -102,8 +104,6 @@ def dedup(texts):
 
 
 def _git_state(repo_root):
-    import subprocess
-
     def git(*args):
         try:
             return subprocess.run(
@@ -139,8 +139,8 @@ def _to_jsonable(record):
 
 def cmd_run(args):
     if os.environ.get("PYTHONHASHSEED") != str(args.hash_seed):
-        os.environ["PYTHONHASHSEED"] = str(args.hash_seed)
-        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *args.argv])
+        env = dict(os.environ, PYTHONHASHSEED=str(args.hash_seed))
+        return subprocess.run([sys.executable, os.path.abspath(__file__), *args.argv], env=env).returncode
     texts = read_texts(args.input, column=args.column)
     n_read = len(texts)
     if not args.keep_duplicates:
@@ -210,6 +210,7 @@ def cmd_run(args):
     with open(args.out + ".meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=1)
     print(json.dumps(meta, indent=1))
+    return 0
 
 
 def top(record):
@@ -247,6 +248,10 @@ def _score_delta(a, b):
     if math.isnan(a) or math.isnan(b):
         return 0.0 if math.isnan(a) and math.isnan(b) else math.inf
     return abs(a - b)
+
+
+def _as_list(value):
+    return None if value is None else list(value)
 
 
 def compare_records(left, right, atol=DEFAULT_SCORE_ATOL):
@@ -287,10 +292,14 @@ def compare_records(left, right, atol=DEFAULT_SCORE_ATOL):
             continue
         if cand_field == "stage2_candidates" and left_id != right_id:
             continue
-        if list(left[cand_field] or []) != list(right[cand_field] or []):
+        if _as_list(left[cand_field]) != _as_list(right[cand_field]):
             kinds.append(f"{cand_field}")
         else:
-            close, _ = _scores_close(left.get(score_field) or [], right.get(score_field) or [], atol)
+            left_scores, right_scores = _as_list(left.get(score_field)), _as_list(right.get(score_field))
+            if left_scores is None or right_scores is None:
+                close = left_scores is right_scores
+            else:
+                close, _ = _scores_close(left_scores, right_scores, atol)
             if not close:
                 kinds.append(f"{score_field}")
 
@@ -337,9 +346,12 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
     output_fields = [k for k in OUTPUT_FIELDS if k != "raw_affiliation"]
     compared = set()
     one_side_only = {}
+    core_missing = {}
     for text in common:
         for field in output_fields:
             in_left, in_right = field in left[text], field in right[text]
+            if field in CORE_FIELDS and not (in_left and in_right):
+                core_missing[field] = core_missing.get(field, 0) + 1
             if in_left and in_right:
                 compared.add(field)
             elif in_left or in_right:
@@ -393,6 +405,7 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
         "score_atol": atol,
         "compared_fields": compared_fields,
         "fields_on_one_side_only": dict(sorted(one_side_only.items())),
+        "core_fields_not_compared": dict(sorted(core_missing.items())),
         "strict_ner_order": strict_ner_order,
         "identical": n_identical,
         "identical_rate": n_identical / n if n else None,
@@ -412,6 +425,7 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
     report["passed"] = (
         n > 0
         and n_failing == 0
+        and not core_missing
         and only_left == 0
         and only_right == 0
         and not left_conflicts
@@ -434,6 +448,11 @@ def _format_summary(report):
                 f"{field} (left {c['left']}, right {c['right']})"
                 for field, c in report["fields_on_one_side_only"].items()
             )
+        )
+    if report["core_fields_not_compared"]:
+        lines.append(
+            "core fields not compared, strings missing them on either side: "
+            + ", ".join(f"{field} ({count})" for field, count in report["core_fields_not_compared"].items())
         )
     if n:
         lines += [
@@ -506,8 +525,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.argv = sys.argv[1:] if argv is None else list(argv)
     if args.command == "run":
-        cmd_run(args)
-        return 0
+        return cmd_run(args)
     return cmd_diff(args)
 
 
