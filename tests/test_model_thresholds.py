@@ -222,3 +222,33 @@ def test_withdrawn_merge_does_not_change_abstention():
     result = model.predict(["Alpha University"])[0]
     assert result["stage2_candidates"] == ["https://ror.org/3"]
     assert result["stage2_scores"] == [0.25]
+
+
+class StubBatchPairwiseModel:
+    def __init__(self, scores):
+        self.scores = scores
+        self.calls = []
+
+    def predict(self, raw_affiliation, candidates, scores):
+        raise AssertionError("per-string rerank used instead of the batch path")
+
+    def batch_predict_with_rust_backend(self, raw_affiliations, candidates_list, scores_list):
+        self.calls.append((list(raw_affiliations), [list(c) for c in candidates_list]))
+        return [list(c) for c in candidates_list], [list(self.scores) for _ in candidates_list]
+
+
+def test_withdrawn_top_is_replaced_on_the_batch_rerank_path():
+    candidates = ["https://ror.org/1", "https://ror.org/5", "https://ror.org/3"]
+    model = _model_with_withdrawn(candidates, [0.9, 0.8, 0.7], None)
+    model.pairwise_model = StubBatchPairwiseModel([0.9, 0.6, 0.5])
+    model.stage1_pipeline = "python"
+    model.stage2_pipeline = "rust"
+
+    results = model.predict(["Alpha University", "Beta University"])
+
+    assert len(model.pairwise_model.calls) == 1
+    assert model.pairwise_model.calls[0][0] == ["Alpha University", "Beta University"]
+    for result in results:
+        assert result["stage2_candidates"] == ["https://ror.org/3", "https://ror.org/5"]
+        assert result["stage2_scores"] == [0.9, 0.6]
+        assert result["top_candidate_display_name"] == "Successor org"
