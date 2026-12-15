@@ -152,6 +152,40 @@ def test_core_fields_missing_on_both_sides_fail(tmp_path):
     assert replay.main(["diff", str(left), str(left)]) == 1
 
 
+def test_null_core_fields_on_both_sides_fail_and_empty_lists_pass():
+    null = replay._to_jsonable({"raw_affiliation": "x"})
+    report = replay.diff_records([null], [dict(null)])
+    assert report["core_fields_not_compared"] == {}
+    assert report["core_fields_not_lists"] == {"stage2_candidates": 1, "stage2_scores": 1}
+    assert not report["passed"]
+    assert "core fields not lists" in replay._format_summary(report)
+
+    empty = replay._to_jsonable(_rec("x", cands=(), scores=()))
+    report = replay.diff_records([empty], [dict(empty)])
+    assert report["core_fields_not_lists"] == {}
+    assert report["passed"]
+
+
+@pytest.mark.parametrize("field", ["stage2_candidates", "stage2_scores"])
+def test_null_core_field_on_one_side_fails(field):
+    report = replay.diff_records([_rec("x")], [dict(_rec("x"), **{field: None})])
+    assert report["core_fields_not_lists"] == {field: 1}
+    assert not report["passed"]
+
+
+def test_unequal_candidate_and_score_counts_fail():
+    rec = _rec("x", cands=("https://ror.org/a", "https://ror.org/b"), scores=(0.9,))
+    report = replay.diff_records([rec], [dict(rec)])
+    assert report["differences"] == {}
+    assert report["stage2_candidate_score_length_mismatches"] == {"left": 1, "right": 1}
+    assert not report["passed"]
+    assert "different numbers of stage2 candidates and scores: left 1, right 1" in replay._format_summary(report)
+
+    report = replay.diff_records([_rec("x")], [_rec("x")])
+    assert report["stage2_candidate_score_length_mismatches"] == {"left": 0, "right": 0}
+    assert report["passed"]
+
+
 def test_core_field_missing_on_one_string_fails():
     left = [_rec("x"), _rec("y")]
     right = [_rec("x"), {k: v for k, v in _rec("y").items() if k != "stage2_scores"}]
