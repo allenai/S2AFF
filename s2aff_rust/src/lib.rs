@@ -1605,7 +1605,11 @@ impl RorIndex {
             } else {
                 num_candidate_ngrams + lengths[i] - intersections[i]
             };
-            ordered_scores.push(if denom > 0.0 { intersections[i] / denom } else { 0.0 });
+            ordered_scores.push(if denom > 0.0 {
+                intersections[i] / denom
+            } else {
+                0.0
+            });
         }
         (ordered_ids, ordered_scores)
     }
@@ -2992,6 +2996,7 @@ mod stage2_parallel_tests {
                 &["germany"],
             ),
         );
+        // Weights are exact binary fractions so hash-order sums are bit-identical to the sorted reference.
         let idf_lookup: HashMap<String, f64> = [
             ("univ", 0.75),
             ("washington", 2.25),
