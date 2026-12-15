@@ -166,12 +166,14 @@ _STAGE1 = {
     "single_low": (["y"], [0.1]),
     "gap_low": (["p", "q"], [0.9, 0.8]),
     "gap_high_top": (["r", "s"], [0.9, 0.8]),
+    "gap_low_kept": (["u", "v"], [0.9, 0.8]),
     "none": ([], []),
 }
 _RERANKED = {
     "multi": (["c", "a", "b"], [0.8, 0.4, 0.1]),
     "gap_low": (["q", "p"], [0.25, 0.2]),
     "gap_high_top": (["s", "r"], [0.5, 0.49]),
+    "gap_low_kept": (["u", "v"], [0.29, 0.05]),
 }
 
 
@@ -218,10 +220,11 @@ def test_batch_predict_matches_per_item_thresholds(monkeypatch):
         "single_low": (["NO_ROR_FOUND"], [0.0]),
         "gap_low": (["NO_ROR_FOUND"], [0.0]),
         "gap_high_top": (["s", "r"], [0.5, 0.49]),
+        "gap_low_kept": (["u", "v"], [0.29, 0.05]),
         "none": (["NO_CANDIDATES_FOUND"], [0.0]),
     }
     assert {o["raw_affiliation"]: (o["stage2_candidates"], o["stage2_scores"]) for o in per_item} == expected
-    assert per_item_reranked == ["multi", "gap_low", "gap_high_top"]
+    assert per_item_reranked == ["multi", "gap_low", "gap_high_top", "gap_low_kept"]
 
     for chunk_size in (100, 1, 2):
         batch, batch_reranked = run("rust", chunk_size)
