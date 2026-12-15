@@ -169,6 +169,10 @@ def cmd_run(args):
     ner_predictor = NERPredictor(use_cuda=args.use_cuda)
     model = S2AFF(ner_predictor, ror_index, pairwise_model, pipeline=args.pipeline)
     load_s = time.perf_counter() - t0
+    file_hashes = {
+        "ror_data_sha256": _sha256(ror_index.ror_data_path),
+        "lightgbm_model_sha256": _sha256(PATHS["lightgbm_model"]),
+    }
 
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
@@ -191,8 +195,7 @@ def cmd_run(args):
         "s2aff_rust_version": version("s2aff_rust"),
         "git": _git_state(PROJECT_ROOT_PATH),
         "ror_version": ROR_VERSION,
-        "ror_data_sha256": _sha256(PATHS["ror_data"]),
-        "lightgbm_model_sha256": _sha256(PATHS["lightgbm_model"]),
+        **file_hashes,
         "stage1_pipeline": model.stage1_pipeline,
         "stage2_pipeline": model.stage2_pipeline,
         "use_cuda": args.use_cuda,
@@ -351,11 +354,21 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
     compared = set()
     one_side_only = {}
     core_missing = {}
+    core_not_lists = {}
+    length_mismatches = {"left": 0, "right": 0}
     for text in common:
+        for side, record in (("left", left[text]), ("right", right[text])):
+            candidates, scores = (record.get(f) for f in CORE_FIELDS)
+            if isinstance(candidates, list) and isinstance(scores, list) and len(candidates) != len(scores):
+                length_mismatches[side] += 1
         for field in output_fields:
             in_left, in_right = field in left[text], field in right[text]
             if field in CORE_FIELDS and not (in_left and in_right):
                 core_missing[field] = core_missing.get(field, 0) + 1
+            elif field in CORE_FIELDS and not (
+                isinstance(left[text][field], list) and isinstance(right[text][field], list)
+            ):
+                core_not_lists[field] = core_not_lists.get(field, 0) + 1
             if in_left and in_right:
                 compared.add(field)
             elif in_left or in_right:
@@ -412,6 +425,8 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
         "compared_fields": compared_fields,
         "fields_on_one_side_only": dict(sorted(one_side_only.items())),
         "core_fields_not_compared": dict(sorted(core_missing.items())),
+        "core_fields_not_lists": dict(sorted(core_not_lists.items())),
+        "stage2_candidate_score_length_mismatches": length_mismatches,
         "strict_ner_order": strict_ner_order,
         "identical": n_identical,
         "identical_rate": n_identical / n if n else None,
@@ -432,6 +447,8 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
         n > 0
         and n_failing == 0
         and not core_missing
+        and not core_not_lists
+        and not any(length_mismatches.values())
         and only_left == 0
         and only_right == 0
         and not left_conflicts
@@ -459,6 +476,17 @@ def _format_summary(report):
         lines.append(
             "core fields not compared, strings missing them on either side: "
             + ", ".join(f"{field} ({count})" for field, count in report["core_fields_not_compared"].items())
+        )
+    if report["core_fields_not_lists"]:
+        lines.append(
+            "core fields not lists, strings where either side holds another value: "
+            + ", ".join(f"{field} ({count})" for field, count in report["core_fields_not_lists"].items())
+        )
+    mismatches = report["stage2_candidate_score_length_mismatches"]
+    if mismatches["left"] or mismatches["right"]:
+        lines.append(
+            "strings with different numbers of stage2 candidates and scores:"
+            f" left {mismatches['left']}, right {mismatches['right']}"
         )
     if n:
         lines += [
