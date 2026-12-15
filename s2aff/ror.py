@@ -416,6 +416,15 @@ class RORIndex:
                     return self.__dict__[name]
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_python_index_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._python_index_lock = threading.Lock()
+
     def _build_python_index(self):
         texts = self._python_index_texts
         inverse_dict_fixed = self.inverse_dict_fixed

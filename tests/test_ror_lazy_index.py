@@ -1,4 +1,6 @@
+import copy
 import json
+import pickle
 import threading
 import time
 
@@ -7,6 +9,7 @@ import pytest
 import s2aff.rust_backend as rust_backend
 from s2aff.features import parse_ror_entry_into_single_string_lightgbm
 from s2aff.model import PairwiseRORLightGBMReranker
+from s2aff import S2AFF
 from s2aff.ror import RORIndex
 
 LAZY_ATTRS = ["word_index", "ngram_index", "idf_weight", "idf_lookup", "idf_lookup_min", "_typed_keys", "_typed_key_to_int"]
@@ -193,3 +196,18 @@ def test_reranker_memoizes_ror_entries_on_first_use(ror_inputs):
     assert reranker._get_cached_ror_entry(other) == parse_ror_entry_into_single_string_lightgbm(other, index)
     assert set(reranker._cached_ror_entries) == set(prebuilt)
     assert _built(index) == []
+
+
+@pytest.mark.parametrize("clone", [copy.deepcopy, lambda index: pickle.loads(pickle.dumps(index))])
+def test_lazy_index_survives_deepcopy_and_pickle(ror_inputs, clone):
+    eager = RORIndex(**ror_inputs, use_prob_weights=False, lazy_python_index=False)
+    cloned = clone(RORIndex(**ror_inputs, use_prob_weights=False, lazy_python_index=True))
+    assert "word_index" not in vars(cloned)
+    assert cloned.word_index == eager.word_index
+    assert cloned._typed_key_to_int == eager._typed_key_to_int
+
+
+def test_python_stage1_builds_the_index_at_construction(ror_inputs):
+    index = RORIndex(**ror_inputs, lazy_python_index=True)
+    S2AFF(None, index, None, stage1_pipeline="python", stage2_pipeline="python")
+    assert "word_index" in vars(index)
