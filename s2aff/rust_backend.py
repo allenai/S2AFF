@@ -155,8 +155,14 @@ class RustBackend:
         elapsed = time.perf_counter() - start
         _rust_log(f"match_query_context_batch done in {elapsed:.2f}s")
 
+        lm_cache: Dict[str, float] = {}
+
         def lm_score(s: str) -> float:
-            return lm.score(s, eos=False, bos=False)
+            score = lm_cache.get(s)
+            if score is None:
+                score = lm.score(s, eos=False, bos=False)
+                lm_cache[s] = score
+            return score
 
         log_prob_nonsense = lm_score("qwertyuiop")
 
