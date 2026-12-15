@@ -1,10 +1,20 @@
 import logging
+import subprocess
+import sys
 from contextlib import ExitStack
 from unittest import mock
 
 import pytest
 
 import s2aff.model as model_module
+
+
+@pytest.fixture(autouse=True)
+def _restore_simpletransformers_level():
+    st_logger = logging.getLogger("simpletransformers")
+    level = st_logger.level
+    yield
+    st_logger.setLevel(level)
 
 
 def _load_with_mocks(cuda_available, cuda_init_error=None):
@@ -43,16 +53,13 @@ def test_ner_model_is_loaded_silent():
     assert ner_model.call_args.kwargs["args"]["silent"] is True
 
 
-def test_predictor_quiets_simpletransformers_but_import_does_not():
-    st_logger = logging.getLogger("simpletransformers")
-    child = logging.getLogger("simpletransformers.ner.ner_model")
-    old_level = st_logger.level
-    try:
-        st_logger.setLevel(logging.NOTSET)
-        import s2aff  # noqa: F401
+def test_importing_s2aff_leaves_simpletransformers_logger_alone():
+    code = "import logging, s2aff; print(logging.getLogger('simpletransformers').level)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip().splitlines()[-1] == str(logging.NOTSET)
 
-        assert st_logger.level == logging.NOTSET
-        _load_with_mocks(True)
-        assert child.getEffectiveLevel() == logging.WARNING
-    finally:
-        st_logger.setLevel(old_level)
+
+def test_predictor_quiets_simpletransformers():
+    logging.getLogger("simpletransformers").setLevel(logging.NOTSET)
+    _load_with_mocks(True)
+    assert logging.getLogger("simpletransformers.ner.ner_model").getEffectiveLevel() == logging.WARNING
