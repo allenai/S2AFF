@@ -43,9 +43,15 @@ def _iter_s3_objects(s3, bucket: str, prefix: str) -> Iterable[Dict[str, Any]]:
 def ror_version_from_path(path) -> Optional[str]:
     suffix = "-ror-data.json"
     name = os.path.basename(str(path))
-    if name.endswith(suffix) and _parse_ror_version(name[: -len(suffix)]):
-        return name[: -len(suffix)]
-    return None
+    if name.endswith(suffix):
+        stem = name[: -len(suffix)]
+    else:
+        stem = os.path.splitext(name)[0]
+    return stem or None
+
+
+def is_standard_ror_version(version) -> bool:
+    return bool(version) and _parse_ror_version(version) is not None
 
 
 def get_ror_version():

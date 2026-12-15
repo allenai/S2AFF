@@ -21,7 +21,7 @@ from s2aff.consts import (
     SCORE_BASED_EARLY_CUTOFF,
 )
 from s2aff.file_cache import cached_path
-from s2aff.util.s3 import ror_version_from_path
+from s2aff.util.s3 import is_standard_ror_version, ror_version_from_path
 from s2aff.model import parse_ner_prediction
 from s2aff.text import STOPWORDS, fix_text, INVERTED_ABBREVIATION_DICTIONARY, normalize_geoname_id
 
@@ -195,8 +195,12 @@ class RORIndex:
     ):
 
         self.ror_version = ror_version_from_path(ror_data_path)
-        if self.ror_version is None:
-            logger.warning("Cannot read a ROR version from %s; predictions will report ror_version=None", ror_data_path)
+        if not is_standard_ror_version(self.ror_version):
+            logger.warning(
+                "%s is not a standard vX.Y-YYYY-MM-DD ROR release name; predictions will report ror_version=%r",
+                ror_data_path,
+                self.ror_version,
+            )
         self.ror_data_path = cached_path(ror_data_path)
         self.country_info_path = cached_path(country_info_path)
         self.ror_edits_path = cached_path(ror_edits_path)

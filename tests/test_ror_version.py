@@ -1,7 +1,7 @@
 import pytest
 
 from s2aff.consts import resolve_ror_version
-from s2aff.util.s3 import ror_version_from_path
+from s2aff.util.s3 import is_standard_ror_version, ror_version_from_path
 
 
 def _fail_discover():
@@ -30,9 +30,19 @@ def test_failed_discovery_raises_instead_of_falling_back():
             "https://s3-us-west-2.amazonaws.com/ai2-s2-research-public/s2aff-release/v1.73-2025-10-28-ror-data.json",
             "v1.73-2025-10-28",
         ),
-        ("/x/data/custom-ror-data.json", None),
-        ("/x/data/ror.json", None),
+        ("/x/data/custom-ror-data.json", "custom"),
+        ("/x/data/v2.15-2026-10-20-patched-ror-data.json", "v2.15-2026-10-20-patched"),
+        ("/x/data/ror.json", "ror"),
+        ("/x/data/ror_dump", "ror_dump"),
     ],
 )
 def test_ror_version_from_path(path, expected):
     assert ror_version_from_path(path) == expected
+
+
+@pytest.mark.parametrize(
+    "version,expected",
+    [("v2.15-2026-10-20", True), ("custom", False), ("v2.15-2026-10-20-patched", False), (None, False)],
+)
+def test_is_standard_ror_version(version, expected):
+    assert is_standard_ror_version(version) is expected
