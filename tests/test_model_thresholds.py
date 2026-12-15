@@ -165,10 +165,39 @@ def test_withdrawn_successor_chains_are_followed():
     def withdrawn(successor):
         return {"status": "withdrawn", "relationships": [{"type": "Successor", "id": successor}]}
 
-    chain = {"a": withdrawn("b"), "b": withdrawn("c"), "c": {"status": "active"}, "x": withdrawn("y"), "y": withdrawn("x")}
-    successors = _withdrawn_successors(chain)
-    assert successors["a"] == "c" and successors["b"] == "c"
-    assert set(successors) == {"a", "b", "x", "y"}
+    chain = {"a": withdrawn("b"), "b": withdrawn("c"), "c": {"status": "active"}, "d": withdrawn("c")}
+    assert _withdrawn_successors(chain) == {"a": "c", "b": "c", "d": "c"}
+
+
+def _withdrawn(successor):
+    return {"status": "withdrawn", "relationships": [{"type": "Successor", "id": successor}]}
+
+
+def test_withdrawn_two_cycle_is_not_mapped():
+    from s2aff import _withdrawn_successors
+
+    assert _withdrawn_successors({"x": _withdrawn("y"), "y": _withdrawn("x")}) == {}
+
+
+def test_withdrawn_tail_cycle_is_not_mapped():
+    from s2aff import _withdrawn_successors
+
+    ror_dict = {"a": _withdrawn("b"), "b": _withdrawn("c"), "c": _withdrawn("b"), "z": _withdrawn("z")}
+    assert _withdrawn_successors(ror_dict) == {}
+
+
+def test_withdrawn_chain_ending_at_unmapped_withdrawn_is_not_mapped():
+    from s2aff import _withdrawn_successors
+
+    ror_dict = {"a": _withdrawn("b"), "b": {"status": "withdrawn", "relationships": []}, "c": _withdrawn("d")}
+    ror_dict["d"] = {"status": "inactive"}
+    assert _withdrawn_successors(ror_dict) == {"c": "d"}
+
+
+def test_withdrawn_successor_missing_from_ror_dict_is_not_mapped():
+    from s2aff import _withdrawn_successors
+
+    assert _withdrawn_successors({"a": _withdrawn("missing"), "b": _withdrawn("a")}) == {}
 
 
 def test_withdrawn_merge_does_not_change_abstention():

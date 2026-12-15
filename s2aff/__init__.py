@@ -15,19 +15,26 @@ logger.addHandler(ch)
 
 
 def _withdrawn_successors(ror_dict):
-    """Withdrawn ROR id -> its successor, for records with exactly one successor (ROR's replacement for that id)."""
-    out = {}
+    """Withdrawn ROR id -> its successor, for records with exactly one successor (ROR's replacement for that id).
+
+    Chains are followed to the end; ids whose chain cycles, or ends at a missing or withdrawn record, are left out.
+    """
+    direct = {}
     for ror_id, entry in ror_dict.items():
         if not isinstance(entry, dict) or entry.get("status") != "withdrawn":
             continue
         successors = [r.get("id") for r in entry.get("relationships") or [] if (r.get("type") or "").lower() == "successor"]
         if len(successors) == 1 and successors[0]:
-            out[ror_id] = successors[0]
-    for ror_id in out:
+            direct[ror_id] = successors[0]
+    out = {}
+    for ror_id, target in direct.items():
         seen = {ror_id}
-        while out[ror_id] in out and out[ror_id] not in seen:
-            seen.add(out[ror_id])
-            out[ror_id] = out[out[ror_id]]
+        while target in direct and target not in seen:
+            seen.add(target)
+            target = direct[target]
+        final = ror_dict.get(target)
+        if target not in seen and isinstance(final, dict) and final.get("status") != "withdrawn":
+            out[ror_id] = target
     return out
 
 
