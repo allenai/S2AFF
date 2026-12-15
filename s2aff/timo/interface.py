@@ -119,6 +119,9 @@ class Predictor:
                 torch.version.cuda,
                 reason,
             )
+        # simpletransformers logs " Converting to features started." at INFO on every
+        # predict() call. Set here, not on import, so library users and fit() keep it.
+        logging.getLogger("simpletransformers").setLevel(logging.WARNING)
         ner_predictor = NERPredictor(model_path=self._get_artifact_path("ner_model"), use_cuda=use_cuda)
         ror_index = RORIndex(
             ror_data_path=self._get_artifact_path("ror_data"),

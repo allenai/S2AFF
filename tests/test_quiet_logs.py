@@ -42,7 +42,16 @@ def test_ner_model_is_loaded_silent():
     assert ner_model.call_args.kwargs["args"]["silent"] is True
 
 
-def test_simpletransformers_logger_is_quieted():
-    import s2aff  # noqa: F401
+def test_predictor_quiets_simpletransformers_but_import_does_not():
+    st_logger = logging.getLogger("simpletransformers")
+    child = logging.getLogger("simpletransformers.ner.ner_model")
+    old_level = st_logger.level
+    try:
+        st_logger.setLevel(logging.NOTSET)
+        import s2aff  # noqa: F401
 
-    assert logging.getLogger("simpletransformers").level == logging.WARNING
+        assert st_logger.level == logging.NOTSET
+        _load_with_mocks(True)
+        assert child.getEffectiveLevel() == logging.WARNING
+    finally:
+        st_logger.setLevel(old_level)
