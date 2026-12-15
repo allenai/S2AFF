@@ -446,44 +446,8 @@ class RORIndex:
         self.ror_name_direct_lookup = ror_name_direct_lookup
         self.inverse_dict_fixed = inverse_dict_fixed
 
-        # integer-indexed variants for faster retrieval
         self._typed_keys = list(inverse_dict_fixed.keys())
         self._typed_key_to_int = {k: i for i, k in enumerate(self._typed_keys)}
-        self._int_to_typed_key = list(self._typed_keys)
-        self._ror_id_list = list(self.ror_dict.keys())
-        self._ror_id_to_int = {k: i for i, k in enumerate(self._ror_id_list)}
-        self._int_to_ror_id = list(self._ror_id_list)
-        self._typed_id_to_ror_id_int = np.fromiter(
-            (self._ror_id_to_int[k.split("__")[0]] for k in self._typed_keys),
-            dtype=np.int32,
-            count=len(self._typed_keys),
-        )
-
-        self.word_index_int = {
-            "inverted_index": {
-                token: np.array(
-                    sorted(self._typed_key_to_int[k] for k in key_set),
-                    dtype=np.int32,
-                )
-                for token, key_set in ror_words_inverted_index.items()
-            },
-            "lengths_index": np.array(
-                [ror_words_lengths_index.get(k, 0) for k in self._typed_keys], dtype=np.float64
-            ),
-        }
-        self.ngram_index_int = {
-            "inverted_index": {
-                token: np.array(
-                    sorted(self._typed_key_to_int[k] for k in key_set),
-                    dtype=np.int32,
-                )
-                for token, key_set in ror_ngrams_inverted_index.items()
-            },
-            "lengths_index": np.array(
-                [ror_ngrams_lengths_index.get(k, 0) for k in self._typed_keys], dtype=np.float64
-            ),
-        }
-
 
     def get_candidates_from_raw_affiliation(self, raw_affiliation, ner_predictor, look_for_extractable_ids=True):
         """A wrapper function that puts the raw affiliation string through the
