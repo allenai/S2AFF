@@ -158,3 +158,72 @@ def test_per_item_predict_end_to_end(monkeypatch):
     outputs = model.predict(["a_0", "b_1", "c_3"])
     assert [o["stage2_candidates"] for o in outputs] == [["NO_CANDIDATES_FOUND"], ["c0"], ["c1", "c0"]]
     assert pairwise.calls == [["c0", "c1"]]
+
+
+_STAGE1 = {
+    "multi": (["a", "b", "c"], [0.9, 0.8, 0.7]),
+    "single_ok": (["x"], [0.5]),
+    "single_low": (["y"], [0.1]),
+    "gap_low": (["p", "q"], [0.9, 0.8]),
+    "gap_high_top": (["r", "s"], [0.9, 0.8]),
+    "none": ([], []),
+}
+_RERANKED = {
+    "multi": (["c", "a", "b"], [0.8, 0.4, 0.1]),
+    "gap_low": (["q", "p"], [0.25, 0.2]),
+    "gap_high_top": (["s", "r"], [0.5, 0.49]),
+}
+
+
+class _KeyedIndex(_Index):
+    def get_candidates_from_main_affiliation_python(self, main, address, early):
+        candidates, scores = _STAGE1[main[0]]
+        return list(candidates), list(scores)
+
+
+class _KeyedPairwise:
+    def __init__(self):
+        self.reranked = []
+
+    def predict_python(self, raw, candidates, scores):
+        self.reranked.append(raw)
+        return _RERANKED[raw]
+
+    def batch_predict_with_rust_backend(self, raws, candidates_list, scores_list):
+        self.reranked.extend(raws)
+        results = [_RERANKED[raw] for raw in raws]
+        return [list(r[0]) for r in results], [list(r[1]) for r in results]
+
+
+def test_batch_predict_matches_per_item_thresholds(monkeypatch):
+    import s2aff
+
+    monkeypatch.setattr(s2aff, "parse_ner_prediction", lambda pred, _: ([pred[0]["text"]], [], [], []))
+    texts = list(_STAGE1)
+
+    def run(stage2, chunk_size):
+        pairwise = _KeyedPairwise()
+        model = S2AFF(
+            _NER(), _KeyedIndex({}), pairwise, pipeline="python", pairwise_model_threshold=0.3,
+            pairwise_model_delta_threshold=0.2, stage_chunk_size=chunk_size,
+        )
+        model.stage1_pipeline = "python"
+        model.stage2_pipeline = stage2
+        return model.predict(texts), pairwise.reranked
+
+    per_item, per_item_reranked = run("python", 100)
+    expected = {
+        "multi": (["c", "a", "b"], [0.8, 0.4, 0.1]),
+        "single_ok": (["x"], [0.5]),
+        "single_low": (["NO_ROR_FOUND"], [0.0]),
+        "gap_low": (["NO_ROR_FOUND"], [0.0]),
+        "gap_high_top": (["s", "r"], [0.5, 0.49]),
+        "none": (["NO_CANDIDATES_FOUND"], [0.0]),
+    }
+    assert {o["raw_affiliation"]: (o["stage2_candidates"], o["stage2_scores"]) for o in per_item} == expected
+    assert per_item_reranked == ["multi", "gap_low", "gap_high_top"]
+
+    for chunk_size in (100, 1, 2):
+        batch, batch_reranked = run("rust", chunk_size)
+        assert batch == per_item
+        assert batch_reranked == per_item_reranked
