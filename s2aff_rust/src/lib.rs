@@ -1813,6 +1813,136 @@ impl RorIndex {
         }
         Ok((candidates, scores))
     }
+
+    fn match_query_contexts(
+        &self,
+        queries: &[String],
+        candidates_list: &[Vec<String>],
+    ) -> Vec<Vec<CandidateMatch>> {
+        let match_one = |query: &String, candidates: &Vec<String>| -> Vec<CandidateMatch> {
+            let q = query.to_string();
+            let ngrams = build_query_ngrams(&q, 7);
+            let regex = build_regex_from_ngrams(&ngrams, false);
+            let mut query_matches: Vec<CandidateMatch> = Vec::with_capacity(candidates.len());
+
+            for cand in candidates {
+                let entry = self
+                    .ror_entry_lite_get(cand)
+                    .unwrap_or_else(|| RorEntryLite {
+                        names: vec![cand.clone()],
+                        acronyms: Vec::new(),
+                        city: Vec::new(),
+                        state: Vec::new(),
+                        country: Vec::new(),
+                        works_count: 0,
+                    });
+
+                let fields: [&[String]; 5] = [
+                    &entry.names,
+                    &entry.acronyms,
+                    &entry.city,
+                    &entry.state,
+                    &entry.country,
+                ];
+
+                let mut field_matches: Vec<Vec<String>> = Vec::with_capacity(5);
+                let mut field_matched_text_lens: Vec<usize> = Vec::with_capacity(5);
+                let mut field_any_text_in_query: Vec<bool> = Vec::with_capacity(5);
+
+                let mut matched_split_set: HashSet<String> = HashSet::new();
+
+                for field in fields.iter() {
+                    let mut match_text: Vec<String> = Vec::new();
+                    let mut any_text_in_query = false;
+
+                    for text in field.iter() {
+                        if q.contains(text) {
+                            any_text_in_query = true;
+                        }
+                        let forward_matches =
+                            find_query_ngrams_in_text_precompiled(text, &regex, 1, true);
+                        for m in forward_matches {
+                            for token in m.split_whitespace() {
+                                if !STOPWORDS.contains(token) {
+                                    matched_split_set.insert(token.to_string());
+                                }
+                            }
+                            match_text.push(m);
+                        }
+                        let reverse_matches =
+                            find_query_ngrams_in_text(text, &q, 1, true, false, 7);
+                        for m in reverse_matches {
+                            for token in m.split_whitespace() {
+                                if !STOPWORDS.contains(token) {
+                                    matched_split_set.insert(token.to_string());
+                                }
+                            }
+                            match_text.push(m);
+                        }
+                    }
+
+                    if match_text.is_empty() {
+                        field_matches.push(Vec::new());
+                        field_matched_text_lens.push(0);
+                        field_any_text_in_query.push(any_text_in_query);
+                        continue;
+                    }
+
+                    let mut indices: Vec<usize> = (0..match_text.len()).collect();
+                    indices.sort_by_key(|i| (Reverse(match_text[*i].len()), *i));
+
+                    let mut match_text_set: Vec<String> = Vec::new();
+                    for i in indices {
+                        let t = &match_text[i];
+                        if match_text_set.iter().any(|existing| existing == t) {
+                            continue;
+                        }
+                        if match_text_set.iter().any(|existing| existing.contains(t)) {
+                            continue;
+                        }
+                        match_text_set.push(t.clone());
+                    }
+
+                    let mut matched_text_unigrams: HashSet<String> = HashSet::new();
+                    for t in &match_text_set {
+                        for token in t.split_whitespace() {
+                            matched_text_unigrams.insert(token.to_string());
+                        }
+                    }
+                    matched_text_unigrams.retain(|t| !STOPWORDS.contains(t.as_str()));
+                    let matched_text_len = matched_len_from_tokens(&matched_text_unigrams);
+
+                    field_matches.push(match_text_set);
+                    field_matched_text_lens.push(matched_text_len);
+                    field_any_text_in_query.push(any_text_in_query);
+                }
+
+                let matched_split_vec: Vec<String> = matched_split_set.into_iter().collect();
+                query_matches.push(CandidateMatch {
+                    field_matches,
+                    field_matched_text_lens,
+                    field_any_text_in_query,
+                    matched_split_set: matched_split_vec,
+                });
+            }
+
+            query_matches
+        };
+
+        if queries.len() > 1 {
+            queries
+                .par_iter()
+                .zip(candidates_list.par_iter())
+                .map(|(q, c)| match_one(q, c))
+                .collect()
+        } else {
+            queries
+                .iter()
+                .zip(candidates_list.iter())
+                .map(|(q, c)| match_one(q, c))
+                .collect()
+        }
+    }
 }
 
 #[pymethods]
@@ -2615,130 +2745,7 @@ impl RorIndex {
             ));
         }
 
-        let match_one = |query: &String, candidates: &Vec<String>| -> Vec<CandidateMatch> {
-            let q = query.to_string();
-            let ngrams = build_query_ngrams(&q, 7);
-            let regex = build_regex_from_ngrams(&ngrams, false);
-            let mut query_matches: Vec<CandidateMatch> = Vec::with_capacity(candidates.len());
-
-            for cand in candidates {
-                let entry = self
-                    .ror_entry_lite_get(cand)
-                    .unwrap_or_else(|| RorEntryLite {
-                        names: vec![cand.clone()],
-                        acronyms: Vec::new(),
-                        city: Vec::new(),
-                        state: Vec::new(),
-                        country: Vec::new(),
-                        works_count: 0,
-                    });
-
-                let fields: [&[String]; 5] = [
-                    &entry.names,
-                    &entry.acronyms,
-                    &entry.city,
-                    &entry.state,
-                    &entry.country,
-                ];
-
-                let mut field_matches: Vec<Vec<String>> = Vec::with_capacity(5);
-                let mut field_matched_text_lens: Vec<usize> = Vec::with_capacity(5);
-                let mut field_any_text_in_query: Vec<bool> = Vec::with_capacity(5);
-
-                let mut matched_split_set: HashSet<String> = HashSet::new();
-
-                for field in fields.iter() {
-                    let mut match_text: Vec<String> = Vec::new();
-                    let mut any_text_in_query = false;
-
-                    for text in field.iter() {
-                        if q.contains(text) {
-                            any_text_in_query = true;
-                        }
-                        let forward_matches =
-                            find_query_ngrams_in_text_precompiled(text, &regex, 1, true);
-                        for m in forward_matches {
-                            for token in m.split_whitespace() {
-                                if !STOPWORDS.contains(token) {
-                                    matched_split_set.insert(token.to_string());
-                                }
-                            }
-                            match_text.push(m);
-                        }
-                        let reverse_matches =
-                            find_query_ngrams_in_text(text, &q, 1, true, false, 7);
-                        for m in reverse_matches {
-                            for token in m.split_whitespace() {
-                                if !STOPWORDS.contains(token) {
-                                    matched_split_set.insert(token.to_string());
-                                }
-                            }
-                            match_text.push(m);
-                        }
-                    }
-
-                    if match_text.is_empty() {
-                        field_matches.push(Vec::new());
-                        field_matched_text_lens.push(0);
-                        field_any_text_in_query.push(any_text_in_query);
-                        continue;
-                    }
-
-                    let mut indices: Vec<usize> = (0..match_text.len()).collect();
-                    indices.sort_by_key(|i| (Reverse(match_text[*i].len()), *i));
-
-                    let mut match_text_set: Vec<String> = Vec::new();
-                    for i in indices {
-                        let t = &match_text[i];
-                        if match_text_set.iter().any(|existing| existing == t) {
-                            continue;
-                        }
-                        if match_text_set.iter().any(|existing| existing.contains(t)) {
-                            continue;
-                        }
-                        match_text_set.push(t.clone());
-                    }
-
-                    let mut matched_text_unigrams: HashSet<String> = HashSet::new();
-                    for t in &match_text_set {
-                        for token in t.split_whitespace() {
-                            matched_text_unigrams.insert(token.to_string());
-                        }
-                    }
-                    matched_text_unigrams.retain(|t| !STOPWORDS.contains(t.as_str()));
-                    let matched_text_len = matched_len_from_tokens(&matched_text_unigrams);
-
-                    field_matches.push(match_text_set);
-                    field_matched_text_lens.push(matched_text_len);
-                    field_any_text_in_query.push(any_text_in_query);
-                }
-
-                let matched_split_vec: Vec<String> = matched_split_set.into_iter().collect();
-                query_matches.push(CandidateMatch {
-                    field_matches,
-                    field_matched_text_lens,
-                    field_any_text_in_query,
-                    matched_split_set: matched_split_vec,
-                });
-            }
-
-            query_matches
-        };
-
-        let output: Vec<Vec<CandidateMatch>> = if queries.len() > 1 {
-            queries
-                .par_iter()
-                .zip(candidates_list.par_iter())
-                .map(|(q, c)| match_one(q, c))
-                .collect()
-        } else {
-            queries
-                .iter()
-                .zip(candidates_list.iter())
-                .map(|(q, c)| match_one(q, c))
-                .collect()
-        };
-        Ok(output)
+        Ok(self.match_query_contexts(&queries, &candidates_list))
     }
 
     fn debug_index_counts(&self) -> PyResult<(usize, usize, usize, usize, usize)> {
@@ -2919,4 +2926,344 @@ fn s2aff_rust(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<RorIndex>()?;
     m.add_class::<CandidateMatch>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod stage2_parallel_tests {
+    use super::*;
+
+    fn postings(entries: &[(&str, &[u32])]) -> HashMap<String, Vec<u32>> {
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_vec()))
+            .collect()
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn entry(
+        names: &[&str],
+        acronyms: &[&str],
+        city: &[&str],
+        state: &[&str],
+        country: &[&str],
+    ) -> RorEntryLite {
+        RorEntryLite {
+            names: strings(names),
+            acronyms: strings(acronyms),
+            city: strings(city),
+            state: strings(state),
+            country: strings(country),
+            works_count: 0,
+        }
+    }
+
+    fn test_index(use_prob_weights: bool, max_intersection_denominator: bool) -> RorIndex {
+        let mut ror_entries_lite = HashMap::new();
+        ror_entries_lite.insert(
+            "ror1".to_string(),
+            entry(
+                &["university of washington"],
+                &["uw"],
+                &["seattle"],
+                &["washington"],
+                &["united states"],
+            ),
+        );
+        ror_entries_lite.insert(
+            "ror2".to_string(),
+            entry(
+                &["allen institute for ai", "allen institute"],
+                &["ai2"],
+                &["seattle"],
+                &["washington"],
+                &["united states"],
+            ),
+        );
+        ror_entries_lite.insert(
+            "ror3".to_string(),
+            entry(
+                &["max planck institute for informatics"],
+                &["mpi inf"],
+                &["saarbrucken"],
+                &[],
+                &["germany"],
+            ),
+        );
+        let idf_lookup: HashMap<String, f64> = [
+            ("univ", 0.75),
+            ("washington", 2.25),
+            ("seattle", 1.5),
+            ("lab", 3.125),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), *v))
+        .collect();
+
+        RustIndexState {
+            version: RUST_CACHE_VERSION,
+            use_prob_weights,
+            word_multiplier: 0.3,
+            word_multiplier_is_log: false,
+            max_intersection_denominator,
+            ns: vec![3],
+            insert_early_candidates_ind: None,
+            reinsert_cutoff_frac: 1.0,
+            score_based_early_cutoff: 0.0,
+            typed_keys: Vec::new(),
+            id_to_key: Vec::new(),
+            key_to_id: HashMap::new(),
+            word_index: postings(&[
+                ("univ", &[0, 2, 3]),
+                ("washington", &[0, 1]),
+                ("seattle", &[1, 4]),
+                ("lab", &[2]),
+                ("of", &[0, 3, 4]),
+            ]),
+            word_lengths: vec![3.0, 2.0, 2.5, 4.0, 1.5, 6.0],
+            ngram_index: postings(&[
+                ("uni", &[0, 3]),
+                ("niv", &[0, 3, 5]),
+                ("ive", &[3]),
+                ("was", &[1, 0]),
+                ("ash", &[1]),
+                ("sea", &[4, 2]),
+                ("eat", &[4]),
+                ("att", &[2, 4]),
+            ]),
+            ngram_lengths: vec![9.0, 7.5, 4.0, 12.0, 3.25, 2.0],
+            address_index: HashMap::new(),
+            ror_ids: Vec::new(),
+            ror_id_to_int: HashMap::new(),
+            idf_lookup,
+            idf_lookup_min: 0.5,
+            ror_entries_lite,
+            typed_id_to_ror_id_int: Vec::new(),
+        }
+        .into_index()
+    }
+
+    fn dense_scores(
+        index_len: usize,
+        lengths: &[f64],
+        intersections: &[f64],
+        base: f64,
+        multiplier: f64,
+        all_ids: &[u32],
+    ) -> (Vec<u32>, Vec<f64>) {
+        let mut scores = vec![0f64; index_len];
+        for i in 0..index_len {
+            let denom = base + lengths[i] - intersections[i];
+            if denom > 0.0 {
+                scores[i] = multiplier * intersections[i] / denom;
+            }
+        }
+        let ordered = ordered_unique_ids(all_ids);
+        let ordered_scores = ordered.iter().map(|id| scores[*id as usize]).collect();
+        (ordered, ordered_scores)
+    }
+
+    fn dense_word_reference(
+        idx: &RorIndex,
+        candidate: &str,
+        multiplier: f64,
+    ) -> (Vec<u32>, Vec<f64>) {
+        let mut unigrams: Vec<&str> = Vec::new();
+        for t in candidate.split_whitespace() {
+            if !unigrams.contains(&t) {
+                unigrams.push(t);
+            }
+        }
+        unigrams.sort();
+        let lengths = idx.word_lengths();
+        let mut intersections = vec![0f64; lengths.len()];
+        let mut all_ids = Vec::new();
+        let (mut total, mut matched) = (0f64, 0f64);
+        for u in &unigrams {
+            let w = if idx.use_prob_weights {
+                idx.idf_lookup_get(u).unwrap_or(idx.idf_lookup_min())
+            } else {
+                1.0
+            };
+            total += w;
+            if let Some(ids) = idx.word_index_get(u) {
+                matched += w;
+                for id in ids {
+                    intersections[*id as usize] += w;
+                    all_ids.push(*id);
+                }
+            }
+        }
+        if all_ids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let base = if idx.max_intersection_denominator {
+            matched
+        } else {
+            total
+        };
+        dense_scores(
+            lengths.len(),
+            lengths,
+            &intersections,
+            base,
+            multiplier,
+            &all_ids,
+        )
+    }
+
+    fn dense_ngram_reference(idx: &RorIndex, candidate: &str) -> (Vec<u32>, Vec<f64>) {
+        let (ngrams, weights) = idx.get_text_ngrams_runtime(candidate);
+        let mut first_weight: Vec<(String, f64)> = Vec::new();
+        for (ng, w) in ngrams.iter().zip(weights.iter()) {
+            if !first_weight.iter().any(|(k, _)| k == ng) {
+                first_weight.push((ng.clone(), *w));
+            }
+        }
+        first_weight.sort_by(|a, b| a.0.cmp(&b.0));
+        let lengths = idx.ngram_lengths();
+        let mut intersections = vec![0f64; lengths.len()];
+        let mut all_ids = Vec::new();
+        let (mut matched_count, mut matched_weight) = (0f64, 0f64);
+        for (ng, w) in &first_weight {
+            if let Some(ids) = idx.ngram_index_get(ng) {
+                matched_count += 1.0;
+                matched_weight += *w;
+                for id in ids {
+                    intersections[*id as usize] += *w;
+                    all_ids.push(*id);
+                }
+            }
+        }
+        if all_ids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let base = match (idx.use_prob_weights, idx.max_intersection_denominator) {
+            (true, true) => matched_weight,
+            (true, false) => weights.iter().sum::<f64>(),
+            (false, true) => matched_count,
+            (false, false) => ngrams.len() as f64,
+        };
+        dense_scores(lengths.len(), lengths, &intersections, base, 1.0, &all_ids)
+    }
+
+    fn assert_bit_identical(
+        actual: &(Vec<u32>, Vec<f64>),
+        expected: &(Vec<u32>, Vec<f64>),
+        what: &str,
+    ) {
+        assert_eq!(actual.0, expected.0, "ids differ for {what}");
+        let a: Vec<u64> = actual.1.iter().map(|v| v.to_bits()).collect();
+        let e: Vec<u64> = expected.1.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(a, e, "scores differ for {what}");
+    }
+
+    #[test]
+    fn sparse_jaccard_matches_dense_reference() {
+        let word_candidates = [
+            "univ of washington",
+            "seattle lab univ",
+            "of of univ",
+            "washington",
+            "univ of nowhere",
+            "seattle xyz lab",
+            "unknown words",
+            "",
+        ];
+        let ngram_candidates = [
+            "university washington",
+            "seattle",
+            "univ univ sea",
+            "xyz",
+            "",
+        ];
+        let mut nonempty = 0;
+        for &prob in &[false, true] {
+            for &max_den in &[false, true] {
+                let idx = test_index(prob, max_den);
+                for cand in &word_candidates {
+                    for &mult in &[1.0, 0.3] {
+                        let actual = idx.jaccard_word_nns_int_arrays(cand, mult);
+                        let expected = dense_word_reference(&idx, cand, mult);
+                        assert_bit_identical(
+                            &actual,
+                            &expected,
+                            &format!("word {cand:?} prob={prob} max_den={max_den}"),
+                        );
+                        nonempty += usize::from(!actual.0.is_empty());
+                    }
+                }
+                for cand in &ngram_candidates {
+                    let actual = idx.jaccard_ngram_nns_int_arrays(cand);
+                    let expected = dense_ngram_reference(&idx, cand);
+                    assert_bit_identical(
+                        &actual,
+                        &expected,
+                        &format!("ngram {cand:?} prob={prob} max_den={max_den}"),
+                    );
+                    nonempty += usize::from(!actual.0.is_empty());
+                }
+            }
+        }
+        assert!(nonempty >= 20);
+    }
+
+    fn normalized(m: &CandidateMatch) -> (Vec<Vec<String>>, Vec<usize>, Vec<bool>, Vec<String>) {
+        let mut split = m.matched_split_set.clone();
+        split.sort();
+        (
+            m.field_matches.clone(),
+            m.field_matched_text_lens.clone(),
+            m.field_any_text_in_query.clone(),
+            split,
+        )
+    }
+
+    #[test]
+    fn parallel_batch_matches_one_at_a_time() {
+        let idx = test_index(true, false);
+        let base_queries = [
+            "department of physics university of washington seattle wa united states",
+            "allen institute for ai seattle",
+            "max planck institute for informatics saarbrucken germany",
+            "uw seattle",
+            "ai2",
+            "unrelated text with no overlap",
+            "institute for washington studies",
+            "",
+        ];
+        let base_candidates = strings(&["ror1", "ror2", "ror3", "unknown lab"]);
+        let mut queries = Vec::new();
+        let mut candidates_list = Vec::new();
+        for i in 0..24 {
+            queries.push(base_queries[i % base_queries.len()].to_string());
+            let mut c = base_candidates.clone();
+            c.rotate_left(i % base_candidates.len());
+            c.truncate(1 + i % base_candidates.len());
+            candidates_list.push(c);
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let parallel = pool.install(|| idx.match_query_contexts(&queries, &candidates_list));
+
+        assert_eq!(parallel.len(), queries.len());
+        let mut any_match = false;
+        for (i, (q, c)) in queries.iter().zip(candidates_list.iter()).enumerate() {
+            let single = idx.match_query_contexts(std::slice::from_ref(q), std::slice::from_ref(c));
+            assert_eq!(single.len(), 1);
+            assert_eq!(parallel[i].len(), c.len(), "query {i}");
+            let got: Vec<_> = parallel[i].iter().map(normalized).collect();
+            let want: Vec<_> = single[0].iter().map(normalized).collect();
+            assert_eq!(got, want, "query {i}: {q:?}");
+            any_match |= parallel[i]
+                .iter()
+                .any(|m| m.field_matches.iter().any(|f| !f.is_empty()));
+        }
+        assert!(any_match);
+    }
 }
