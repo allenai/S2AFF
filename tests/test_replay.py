@@ -126,6 +126,27 @@ def test_fields_missing_on_one_side_are_not_compared():
     report = replay.diff_records([left], [right])
     assert report["passed"]
     assert "stage1_candidates" not in report["compared_fields"]
+    assert report["fields_on_one_side_only"] == {
+        "stage1_candidates": {"left": 0, "right": 1},
+        "stage1_scores": {"left": 0, "right": 1},
+    }
+    assert "stage1_candidates (left 0, right 1)" in replay._format_summary(report)
+
+
+def test_fields_are_collected_over_all_common_strings():
+    left = [_rec("x"), _rec("y", top_candidate_display_name="A")]
+    right = [_rec("x"), _rec("y", top_candidate_display_name="A")]
+    report = replay.diff_records(left, right)
+    assert "top_candidate_display_name" in report["compared_fields"]
+    assert report["fields_on_one_side_only"] == {}
+    assert report["passed"]
+
+
+def test_full_recordings_report_no_one_sided_fields():
+    rec = replay._to_jsonable(_rec("x"))
+    report = replay.diff_records([rec], [dict(rec)])
+    assert report["fields_on_one_side_only"] == {}
+    assert report["compared_fields"] == sorted(f for f in replay.OUTPUT_FIELDS if f != "raw_affiliation")
 
 
 def test_missing_strings_fail():

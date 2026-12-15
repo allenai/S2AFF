@@ -334,11 +334,18 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
     left, left_conflicts = _index(left_records, atol, strict_ner_order)
     right, right_conflicts = _index(right_records, atol, strict_ner_order)
     common = [t for t in left if t in right]
-    compared_fields = sorted(
-        {k for k in OUTPUT_FIELDS if k != "raw_affiliation"}
-        & set().union(*(left[t].keys() for t in common[:1]))
-        & set().union(*(right[t].keys() for t in common[:1]))
-    )
+    output_fields = [k for k in OUTPUT_FIELDS if k != "raw_affiliation"]
+    compared = set()
+    one_side_only = {}
+    for text in common:
+        for field in output_fields:
+            in_left, in_right = field in left[text], field in right[text]
+            if in_left and in_right:
+                compared.add(field)
+            elif in_left or in_right:
+                counts = one_side_only.setdefault(field, {"left": 0, "right": 0})
+                counts["left" if in_left else "right"] += 1
+    compared_fields = sorted(compared)
 
     kind_counts = {}
     examples = {}
@@ -385,6 +392,7 @@ def diff_records(left_records, right_records, atol=DEFAULT_SCORE_ATOL, max_examp
         "duplicate_strings_with_conflicting_outputs": {"left": len(left_conflicts), "right": len(right_conflicts)},
         "score_atol": atol,
         "compared_fields": compared_fields,
+        "fields_on_one_side_only": dict(sorted(one_side_only.items())),
         "strict_ner_order": strict_ner_order,
         "identical": n_identical,
         "identical_rate": n_identical / n if n else None,
@@ -419,6 +427,14 @@ def _format_summary(report):
         f" (only left {report['only_in_left']}, only right {report['only_in_right']})",
         f"compared fields: {', '.join(report['compared_fields'])}",
     ]
+    if report["fields_on_one_side_only"]:
+        lines.append(
+            "fields not compared, strings where only one side has them: "
+            + ", ".join(
+                f"{field} (left {c['left']}, right {c['right']})"
+                for field, c in report["fields_on_one_side_only"].items()
+            )
+        )
     if n:
         lines += [
             f"identical (scores within {report['score_atol']:g}): {report['identical']}/{n}"
