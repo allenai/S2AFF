@@ -118,6 +118,8 @@ jobs:
       - name: Run all tests including integration
         env:
           S2AFF_PIPELINE: rust
+          # must match tests/data/replay_gold_subset.jsonl.meta.json, or the replay test fails
+          S2AFF_ROR_VERSION: v2.15-2026-10-20
         run: |
           source .venv/bin/activate
           python -m pytest --cov=s2aff --cov-report=term --cov-report=xml --cov-fail-under=50 -v
