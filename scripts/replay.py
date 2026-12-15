@@ -168,6 +168,10 @@ def cmd_run(args):
     ner_predictor = NERPredictor(use_cuda=args.use_cuda)
     model = S2AFF(ner_predictor, ror_index, pairwise_model, pipeline=args.pipeline)
     load_s = time.perf_counter() - t0
+    file_hashes = {
+        "ror_data_sha256": _sha256(ror_index.ror_data_path),
+        "lightgbm_model_sha256": _sha256(PATHS["lightgbm_model"]),
+    }
 
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
@@ -190,8 +194,7 @@ def cmd_run(args):
         "s2aff_rust_version": version("s2aff_rust"),
         "git": _git_state(PROJECT_ROOT_PATH),
         "ror_version": ROR_VERSION,
-        "ror_data_sha256": _sha256(PATHS["ror_data"]),
-        "lightgbm_model_sha256": _sha256(PATHS["lightgbm_model"]),
+        **file_hashes,
         "stage1_pipeline": model.stage1_pipeline,
         "stage2_pipeline": model.stage2_pipeline,
         "use_cuda": args.use_cuda,

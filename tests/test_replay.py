@@ -1,8 +1,10 @@
+import hashlib
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -247,6 +249,44 @@ def test_run_with_other_hash_seed_runs_a_subprocess(monkeypatch):
     assert cmd == [sys.executable, str(ROOT / "scripts" / "replay.py"), *argv]
     assert env["PYTHONHASHSEED"] == "0"
     assert os.environ["PYTHONHASHSEED"] == "7"
+
+
+def test_run_hashes_the_ror_file_the_index_read(tmp_path, monkeypatch):
+    ror_file = tmp_path / "ror-data.json"
+    ror_file.write_bytes(b"[]")
+    booster = tmp_path / "lightgbm_model.booster"
+    booster.write_bytes(b"booster")
+    paths = {"ror_data": "https://example.org/ror-data.json", "lightgbm_model": str(booster)}
+
+    class FakeS2AFF:
+        stage1_pipeline = stage2_pipeline = "python"
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def predict(self, texts):
+            return [_rec(text) for text in texts]
+
+    def module(name, **attrs):
+        mod = types.ModuleType(name)
+        vars(mod).update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    module("lightgbm")
+    module("torch", __version__="0")
+    module("s2aff", S2AFF=FakeS2AFF)
+    module("s2aff.consts", PATHS=paths, PROJECT_ROOT_PATH=str(tmp_path), ROR_VERSION="v0")
+    module("s2aff.model", NERPredictor=lambda **kwargs: None, PairwiseRORLightGBMReranker=lambda index: None)
+    module("s2aff.ror", RORIndex=lambda: types.SimpleNamespace(ror_data_path=str(ror_file)))
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+
+    texts = tmp_path / "in.txt"
+    texts.write_text("x\n")
+    out = tmp_path / "out.jsonl"
+    assert replay.main(["run", "--input", str(texts), "--out", str(out)]) == 0
+    meta = json.loads(Path(str(out) + ".meta.json").read_text())
+    assert meta["ror_data_sha256"] == hashlib.sha256(b"[]").hexdigest()
+    assert meta["lightgbm_model_sha256"] == hashlib.sha256(b"booster").hexdigest()
 
 
 @pytest.mark.requires_models
