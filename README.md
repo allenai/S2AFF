@@ -66,16 +66,16 @@ uv pip install -e s2aff_rust
 S2AFF can read ROR data from **local files** or from the **public S3 release bucket**. The workflow depends on whether you want a local-only update or to publish a new default version.
 
 ### What S2AFF uses by default
-- On import, `s2aff/consts.py` tries to discover the latest `*-ror-data.json` in the public S3 bucket.
-- If S3 discovery fails, it falls back to `DEFAULT_ROR_VERSION`.
-- You can override this with `S2AFF_ROR_VERSION` (recommended for local testing).
+- On import, `s2aff/consts.py` discovers the latest `*-ror-data.json` in the public S3 bucket.
+- If S3 discovery fails, import raises an error instead of using an older version. Set `S2AFF_ROR_VERSION` to run without S3 access.
+- `S2AFF_ROR_VERSION` overrides discovery (recommended for local testing and for comparing runs).
+- Each prediction includes `ror_version`, the ROR data version it was computed with.
 
 ### Local-only update (no S3 publish)
 1. Download the latest ROR file:
    - `uv run --python .venv python data/download_latest_ror.py --out-dir data`
 2. Point S2AFF at the new file:
    - `S2AFF_ROR_VERSION=<new-version>` (e.g., `v2.1-2026-01-15`)
-   - or update `DEFAULT_ROR_VERSION` in `s2aff/consts.py`
 3. (Optional) Refresh OpenAlex works counts:
    - `uv run --python .venv python scripts/update_openalex_works_counts.py`
    - You do **not** need to do this for every ROR update.

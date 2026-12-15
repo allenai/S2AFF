@@ -55,6 +55,7 @@ def test_s2aff_batch_predict_rust_backend(monkeypatch):
 
     ner = DummyNERPredictor([{"Example": "B-MAIN"}])
     ror_index = DummyBatchRORIndex()
+    ror_index.ror_version = "v2.15-2026-10-20"
     pairwise = DummyBatchPairwiseModel()
 
     model = S2AFF(
@@ -81,6 +82,7 @@ def test_s2aff_batch_predict_rust_backend(monkeypatch):
     assert outputs[1]["stage2_scores"] == [0.9, 0.2]
     assert outputs[2]["stage2_candidates"] == ["NO_CANDIDATES_FOUND"]
     assert outputs[2]["stage2_scores"] == [0.0]
+    assert [o["ror_version"] for o in outputs] == ["v2.15-2026-10-20"] * 3
 
 
 def test_s2aff_init_falls_back_without_rust(monkeypatch):
@@ -95,3 +97,27 @@ def test_s2aff_init_falls_back_without_rust(monkeypatch):
 
     assert model.stage1_pipeline == "python"
     assert model.stage2_pipeline == "python"
+
+
+class DummyPythonRORIndex(DummyBatchRORIndex):
+    def get_candidates_from_main_affiliation_python(self, main, address, early_candidates):
+        return ["ror_a", "ror_b"], [0.6, 0.4]
+
+
+class DummyPairwiseModel:
+    def predict(self, raw_affiliation, candidates, scores):
+        return ["ror_b", "ror_a"], [0.9, 0.2]
+
+
+def test_s2aff_per_item_predict_reports_ror_version(monkeypatch):
+    monkeypatch.setattr(
+        s2aff, "parse_ner_prediction", lambda *_: (["Main"], [], [], [])
+    )
+    ror_index = DummyPythonRORIndex()
+    ror_index.ror_version = "v2.15-2026-10-20"
+    model = S2AFF(DummyNERPredictor([{"Example": "B-MAIN"}]), ror_index, DummyPairwiseModel(), pipeline="python")
+
+    outputs = model.predict(["EARLY affiliation", "Standard affiliation"])
+
+    assert [o["stage2_candidates"][0] for o in outputs] == ["ror_early", "ror_b"]
+    assert [o["ror_version"] for o in outputs] == ["v2.15-2026-10-20"] * 2

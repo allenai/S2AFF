@@ -278,6 +278,7 @@ class S2AFF:
                     "stage2_candidates": list(output_scores_and_thresh[0][: self.number_of_top_candidates_to_return]),
                     "stage2_scores": list(output_scores_and_thresh[1][: self.number_of_top_candidates_to_return]),
                     "top_candidate_display_name": display_name,
+                    "ror_version": getattr(self.ror_index, "ror_version", None),
                 }
                 outputs.append(output)
             return outputs
@@ -374,6 +375,7 @@ class S2AFF:
                 "stage2_candidates": list(output_scores_and_thresh[0][: self.number_of_top_candidates_to_return]),
                 "stage2_scores": list(output_scores_and_thresh[1][: self.number_of_top_candidates_to_return]),
                 "top_candidate_display_name": display_name,
+                "ror_version": getattr(self.ror_index, "ror_version", None),
             }
 
             outputs.append(output)

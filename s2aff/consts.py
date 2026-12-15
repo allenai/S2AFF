@@ -14,16 +14,21 @@ except NameError:
 
 CACHE_ROOT = Path(os.getenv("S2AFF_CACHE", str(Path.home() / ".s2aff")))
 
-DEFAULT_ROR_VERSION = "v1.73-2025-10-28"
 
 
-_env_ror_version = os.getenv("S2AFF_ROR_VERSION")
-if _env_ror_version:
-    ROR_VERSION = _env_ror_version.strip()
-else:
-    ROR_VERSION = get_ror_version()
-    if ROR_VERSION is None:
-        ROR_VERSION = DEFAULT_ROR_VERSION
+def resolve_ror_version(env_value, discover=get_ror_version):
+    if env_value and env_value.strip():
+        return env_value.strip()
+    version = discover()
+    if version is None:
+        raise RuntimeError(
+            "Could not find the latest *-ror-data.json in the public S2AFF S3 bucket. "
+            "Set S2AFF_ROR_VERSION (e.g. v2.15-2026-10-20) to choose the ROR version explicitly."
+        )
+    return version
+
+
+ROR_VERSION = resolve_ror_version(os.getenv("S2AFF_ROR_VERSION"))
 
 PATHS = {
     "ner_training_data": os.path.join(PROJECT_ROOT_PATH, "data", "ner_training_data.pickle"),
