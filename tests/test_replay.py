@@ -66,6 +66,14 @@ def test_swapped_tie_at_top_is_labelled_tie_order():
     assert not report["passed"]
 
 
+def test_swap_without_tie_within_run_is_different_org():
+    left = _rec("x", cands=("https://ror.org/a", "https://ror.org/b"), scores=(0.9, 0.5))
+    right = _rec("x", cands=("https://ror.org/b", "https://ror.org/a"), scores=(0.9, 0.5))
+    report = replay.diff_records([left], [right])
+    assert report["differences"] == {"top_id:different_org": 1}
+    assert not report["passed"]
+
+
 def test_lower_rank_order_and_ner_fields_are_checked():
     left = _rec("x", cands=("https://ror.org/a", "https://ror.org/b", "https://ror.org/c"), scores=(0.9, 0.2, 0.2))
     right = _rec("x", cands=("https://ror.org/a", "https://ror.org/c", "https://ror.org/b"), scores=(0.9, 0.2, 0.2), main=("Other",))

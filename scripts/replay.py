@@ -220,6 +220,15 @@ def top(record):
     return ror_id, score
 
 
+def _score_of(record, ror_id):
+    candidates = record.get("stage2_candidates") or []
+    scores = record.get("stage2_scores") or []
+    for cand, score in zip(candidates, scores):
+        if cand == ror_id:
+            return float(score)
+    return None
+
+
 def is_match(ror_id):
     return ror_id not in NO_MATCH_IDS
 
@@ -245,18 +254,22 @@ def compare_records(left, right, atol=DEFAULT_SCORE_ATOL):
 
     A NER list holding the same items in another order is reported as `<field>:order_only`:
     parse_ner_prediction iterates a set, so that order depends on the process's hash seed.
-    Two candidates swapped at the top with equal scores are `top_id:tie_order`: ties are not
-    sorted stably. It still fails, since the stored answer changes.
+    Two candidates swapped at the top, tied within each run and with the same top score in
+    both, are `top_id:tie_order`: ties are not sorted stably. It still fails, since the stored answer changes.
     """
     kinds = []
     left_id, left_score = top(left)
     right_id, right_score = top(right)
     if left_id != right_id:
         if is_match(left_id) and is_match(right_id):
+            left_other = _score_of(left, right_id)
+            right_other = _score_of(right, left_id)
             tied = (
-                _score_delta(left_score, right_score) <= atol
-                and right_id in (left.get("stage2_candidates") or [])
-                and left_id in (right.get("stage2_candidates") or [])
+                left_other is not None
+                and right_other is not None
+                and _score_delta(left_score, right_score) <= atol
+                and _score_delta(left_score, left_other) <= atol
+                and _score_delta(right_score, right_other) <= atol
             )
             kinds.append("top_id:tie_order" if tied else "top_id:different_org")
         elif is_match(left_id):
