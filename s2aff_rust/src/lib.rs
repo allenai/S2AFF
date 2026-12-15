@@ -3609,7 +3609,7 @@ mod tests {
     fn literal_spans_match_regex_find_iter() {
         let pieces = [
             "a", "aa", "aaa", "ab", "b", "ba", "é", "e\u{301}", "x\ty", "a-b", "&", "#", "}", ".",
-            "a.b", "(x", "y)", "a+", "|", "$",
+            "a.b", "(x", "y)", "a+", "|", "$", "of", "the", "of a",
         ];
         let mut seed: u64 = 0x2026_1214;
         let mut next = |n: usize| {
@@ -3626,18 +3626,21 @@ mod tests {
                 .map(|_| [pieces[next(pieces.len())], " ", "  "][next(3)])
                 .collect();
             let q = q.join(" ");
-            for max_len in [1, 3, 7] {
+            for (max_len, (len_filter, remove_stopwords)) in [1, 3, 7]
+                .into_iter()
+                .flat_map(|m| [(m, (0, false)), (m, (1, true))])
+            {
                 let ngrams = build_query_ngrams(&q, max_len);
                 let via_regex = find_query_ngrams_in_text_precompiled(
                     &t,
                     &build_regex_from_ngrams(&ngrams, false),
-                    0,
-                    false,
+                    len_filter,
+                    remove_stopwords,
                 );
                 assert_eq!(
-                    find_query_ngrams_in_text(&q, &t, 0, false, false, max_len),
+                    find_query_ngrams_in_text(&q, &t, len_filter, remove_stopwords, false, max_len),
                     via_regex,
-                    "q={q:?} t={t:?}"
+                    "q={q:?} t={t:?} filter=({len_filter},{remove_stopwords})"
                 );
                 if !q.contains(is_regex_meta) {
                     assert_eq!(
