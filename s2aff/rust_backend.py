@@ -18,7 +18,7 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     s2aff_rust = None
 
-RUST_INDEX_CACHE_VERSION = 9
+RUST_INDEX_CACHE_VERSION = 12
 FEATURE_LEN = len(FEATURE_NAMES)
 
 

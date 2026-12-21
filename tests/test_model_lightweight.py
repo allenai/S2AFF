@@ -35,6 +35,13 @@ def test_ner_predictor_predict_delegates_and_normalizes():
     assert result and result[0] == {"Example": "I-MAIN"}
 
 
+def test_ner_predictor_decodes_before_tokenizing():
+    model = _RecordingNERModel()
+    predictor = NERPredictor(model_path=None, use_cuda=False, model=model)
+    predictor.predict(["A&amp;amp;M", "A&M", "A & M", "A and M"])
+    assert model.calls == [["A and M"] * 4]
+
+
 def test_ner_predictor_predict_requires_model():
     predictor = NERPredictor(model_path=None, model_type="roberta", use_cuda=False, model=None)
     with pytest.raises(ValueError):
