@@ -129,7 +129,11 @@ static HTML_REFERENCE: Lazy<Regex> = Lazy::new(|| {
 
 fn decode_reference(caps: &regex::Captures) -> String {
     let name = &caps[1];
-    let names = HTML_NAMES.get().expect("HTML table initialized");
+    // The table is filled when Python imports the module. Without it (pure-Rust
+    // callers such as cargo tests) leave references undecoded instead of panicking.
+    let Some(names) = HTML_NAMES.get() else {
+        return caps[0].to_string();
+    };
     if let Some(number) = name.strip_prefix('#') {
         let digits = number.trim_end_matches(';');
         let value = match digits.strip_prefix(['x', 'X']) {
@@ -3136,6 +3140,9 @@ fn s2aff_rust(py: Python, m: &PyModule) -> PyResult<()> {
         names.insert(format!("#{code}"), value);
     }
     HTML_NAMES.get_or_init(|| names);
+    // s2aff checks this against its own constant so a stale build can't pair
+    // queries and an index normalized by different rules.
+    m.add("CACHE_VERSION", RUST_CACHE_VERSION)?;
     m.add_class::<RorIndex>()?;
     m.add_class::<CandidateMatch>()?;
     Ok(())
