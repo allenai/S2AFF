@@ -11,6 +11,12 @@ from s2aff.text import fix_text, normalize_geoname_id
         ("Café & Science Dept.", "Cafe and Science Dept"),
         ("   Leading   and trailing   ", "Leading and trailing"),
         ("#TAB#Value!", "Value"),
+        ("A&M", "A and M"),
+        ("A & M", "A and M"),
+        ("A and M", "A and M"),
+        ("A&amp;amp;M", "A and M"),
+        ("Caf&eacute; &#38; M&#xFC;nchen", "Cafe and Munchen"),
+        ("A&amp;#x26;M", "A and M"),
         (None, ""),
     ],
 )

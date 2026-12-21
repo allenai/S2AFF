@@ -6,6 +6,25 @@ from s2aff.rust_backend import get_rust_backend, rust_available
 from s2aff.text import fix_text
 
 
+@pytest.mark.requires_models
+def test_rust_normalization_parity(ror_index):
+    if not rust_available():
+        pytest.skip("rust backend not available")
+    index = get_rust_backend(ror_index)._inner
+    for raw in ("A&M", "A & M", "A and M", "A&amp;amp;M", "Caf&eacute; &#38; M&#xFC;nchen", "A&amp;#38;M"):
+        assert index.debug_fix_text(raw) == fix_text(raw)
+        assert index.debug_fix_text_steps(raw)[-1] == fix_text(raw)
+
+
+@pytest.mark.requires_models
+def test_normalization_invalidates_release_index(ror_index, monkeypatch):
+    from s2aff import rust_backend
+
+    current = rust_backend._rust_cache_path(ror_index)
+    monkeypatch.setattr(rust_backend, "RUST_INDEX_CACHE_VERSION", 9)
+    assert rust_backend._rust_cache_path(ror_index) != current
+
+
 def _assert_rank_parity(py_candidates, py_scores, rust_candidates, rust_scores, atol=1e-9):
     assert len(py_candidates) == len(rust_candidates)
     assert set(py_candidates) == set(rust_candidates)

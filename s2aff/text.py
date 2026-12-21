@@ -1,3 +1,4 @@
+import html
 import re
 import numpy as np
 from text_unidecode import unidecode
@@ -99,7 +100,15 @@ def fix_text(s):
     if pd.isnull(s) or len(s) == 0:
         return ""
 
-    s = unidecode(s).replace("#TAB#", "").replace(".", "").replace(" & ", " and ").replace("&", "n")
+    for _ in range(5):
+        if "&" not in s:
+            break
+        decoded = html.unescape(s)
+        if decoded == s:
+            break
+        s = decoded
+
+    s = unidecode(s).replace("#TAB#", "").replace(".", "").replace("&", " and ")
     s = RE_APOSTRAPHE_S.sub(r"\1s", s)
     s = RE_BASIC.sub(" ", s)
     s = re.sub(r"\s+", " ", s).strip()

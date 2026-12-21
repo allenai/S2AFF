@@ -18,7 +18,7 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     s2aff_rust = None
 
-RUST_INDEX_CACHE_VERSION = 9
+RUST_INDEX_CACHE_VERSION = 12
 FEATURE_LEN = len(FEATURE_NAMES)
 
 
@@ -225,9 +225,30 @@ class RustBackend:
         return np.array(X_all), split_indices
 
 
+def check_rust_module_version() -> None:
+    """Raise if the installed s2aff_rust was built for a different index format.
+
+    Python and Rust normalize text separately. A stale extension would build the
+    ROR index with its own rules while Python normalizes queries with the current
+    ones, losing matches without any error.
+
+    Raises:
+        RuntimeError: If the extension's cache version differs from
+            ``RUST_INDEX_CACHE_VERSION`` or is missing.
+    """
+    version = getattr(s2aff_rust, "CACHE_VERSION", None)
+    if version != RUST_INDEX_CACHE_VERSION:
+        raise RuntimeError(
+            f"s2aff_rust index format {version} does not match s2aff's {RUST_INDEX_CACHE_VERSION}. "
+            "Reinstall the s2aff_rust build that matches this s2aff release, "
+            "or set S2AFF_PIPELINE=python."
+        )
+
+
 def get_rust_backend(ror_index) -> Optional[RustBackend]:
     if not rust_available():
         return None
+    check_rust_module_version()
     key = (
         ror_index.ror_data_path,
         ror_index.ror_edits_path,

@@ -120,16 +120,69 @@ fn rust_log_elapsed(label: &str, start: Instant) {
     }
 }
 
+// Copy the standard HTML5 table at module initialization so Rayon workers
+// can decode ROR names without acquiring the Python GIL.
+static HTML_NAMES: once_cell::sync::OnceCell<HashMap<String, String>> = once_cell::sync::OnceCell::new();
+static HTML_REFERENCE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"&(#(?:[xX][a-fA-F0-9]+|[0-9]+);?|[a-zA-Z][a-zA-Z0-9]{0,31};?)").unwrap()
+});
+
+fn decode_reference(caps: &regex::Captures) -> String {
+    let name = &caps[1];
+    // The table is filled when Python imports the module. Without it (pure-Rust
+    // callers such as cargo tests) leave references undecoded instead of panicking.
+    let Some(names) = HTML_NAMES.get() else {
+        return caps[0].to_string();
+    };
+    if let Some(number) = name.strip_prefix('#') {
+        let digits = number.trim_end_matches(';');
+        let value = match digits.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => digits.parse::<u32>(),
+        };
+        let code = value.unwrap_or(u32::MAX);
+        // HTML5 remaps C0/C1 controls and drops noncharacters.
+        if code < 160 {
+            return names[&format!("#{code}")].clone();
+        }
+        if (0xfdd0..=0xfdef).contains(&code) || (code <= 0x10ffff && code & 0xffff >= 0xfffe) {
+            return String::new();
+        }
+        return char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER).to_string();
+    }
+    // Legacy names can match a prefix without a semicolon.
+    for end in (2..=name.len()).rev() {
+        if let Some(value) = names.get(&name[..end]) {
+            return format!("{}{}", value, &name[end..]);
+        }
+    }
+    caps[0].to_string()
+}
+
+fn decode_and_transliterate(input: &str) -> String {
+    let mut text = std::borrow::Cow::Borrowed(input);
+    for _ in 0..5 {
+        if !text.contains('&') {
+            break;
+        }
+        let decoded = HTML_REFERENCE.replace_all(&text, decode_reference);
+        if decoded == text {
+            break;
+        }
+        text = std::borrow::Cow::Owned(decoded.into_owned());
+    }
+    text_unidecode(&text)
+}
+
 fn fix_text(input: &str) -> String {
     if input.is_empty() {
         return "".to_string();
     }
-    let mut s = text_unidecode(input);
+    let mut s = decode_and_transliterate(input);
     s = s
         .replace("#TAB#", "")
         .replace(".", "")
-        .replace(" & ", " and ")
-        .replace("&", "n");
+        .replace("&", " and ");
     s = RE_APOSTROPHE_S
         .replace_all(&s, |caps: &regex::Captures| format!("{}s", &caps[1]))
         .to_string();
@@ -216,7 +269,7 @@ struct CandidateMatch {
     matched_split_set: Vec<String>,
 }
 
-const RUST_CACHE_VERSION: u32 = 9;
+const RUST_CACHE_VERSION: u32 = 12;
 
 #[derive(Serialize, Deserialize, Archive, RkyvSerialize)]
 struct RustIndexState {
@@ -3040,13 +3093,12 @@ impl RorIndex {
         &self,
         input: String,
     ) -> PyResult<(String, String, String, String, String)> {
-        let mut s = text_unidecode(&input);
+        let mut s = decode_and_transliterate(&input);
         let step1 = s.clone();
         s = s
             .replace("#TAB#", "")
             .replace(".", "")
-            .replace(" & ", " and ")
-            .replace("&", "n");
+            .replace("&", " and ");
         let step2 = s.clone();
         s = RE_APOSTROPHE_S
             .replace_all(&s, |caps: &regex::Captures| format!("{}s", &caps[1]))
@@ -3080,7 +3132,17 @@ impl RorIndex {
 }
 
 #[pymodule]
-fn s2aff_rust(_py: Python, m: &PyModule) -> PyResult<()> {
+fn s2aff_rust(py: Python, m: &PyModule) -> PyResult<()> {
+    let mut names: HashMap<String, String> = py.import("html.entities")?.getattr("html5")?.extract()?;
+    let unescape = py.import("html")?.getattr("unescape")?;
+    for code in 0..160 {
+        let value = unescape.call1((format!("&#{code};"),))?.extract()?;
+        names.insert(format!("#{code}"), value);
+    }
+    HTML_NAMES.get_or_init(|| names);
+    // s2aff checks this against its own constant so a stale build can't pair
+    // queries and an index normalized by different rules.
+    m.add("CACHE_VERSION", RUST_CACHE_VERSION)?;
     m.add_class::<RorIndex>()?;
     m.add_class::<CandidateMatch>()?;
     Ok(())
