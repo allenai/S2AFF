@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import update_ror
+from s2aff.v2._batching import fixed_batches
 from s2aff.v2.io import digest, rows
 from s2aff.v2.retriever import (
     CARD_LIMIT,
@@ -75,6 +76,38 @@ def test_round_robin():
     parts[2, [9, 10]] = torch.tensor([10.0, 7.0])
     _, hits = merge_rr(full, parts, 10)
     assert hits == [0, 1, 2, 3, 9, 8, 11, 6, 10, 4]
+
+
+def test_fixed_batch_shapes_ignore_neighbors():
+    # An all-valid mask and a padded mask may use different attention kernels.
+    inputs = [(64, 1), (63, 1), (32, 1), (64, 2), (31, 1), (63, 1), (63, 1)]
+    groups = list(fixed_batches(inputs, multiple=32, budget=192, size=3, limit=64))
+    assert groups == [
+        ([0], 3, 64),
+        ([1, 2, 5], 3, 64),
+        ([6], 3, 64),
+        ([3], 3, 64),
+        ([4], 3, 32),
+    ]
+    assert list(fixed_batches([(512, 1)], multiple=32, budget=192, size=3)) == [([0], 1, 512)]
+
+
+@torch.inference_mode()
+def test_fixed_search_keeps_real_rows_and_order():
+    torch.manual_seed(0)
+    matrix = torch.nn.functional.normalize(torch.randn(73, 32), dim=1)
+    index = Index(encoder(), tokenizer(), [str(i) for i in range(73)], matrix)
+    index._fixed_shapes = True  # Exercise the GPU grouping on an offline CPU fixture.
+    cases = ["North", "South " * 600, "North University City; South University City", "North " * 30]
+    texts = [cases[0]] * 65 + cases[1:] + [cases[0]]
+    queries = index._queries(texts)
+    assert queries.shape == (len(texts), 32)
+    assert torch.equal(queries[64:68], torch.cat([index._queries([s]) for s in cases]))
+    assert index._top(queries, 12) == (queries @ matrix.T).topk(12, dim=1).indices.tolist()
+    for rr in (True, False):
+        result = index.search(texts, rr=rr)
+        singles = [index.search([s], rr=rr)[0] for s in cases]
+        assert result == [singles[0]] * 65 + singles[1:] + [singles[0]]
 
 
 def test_limits_folds_and_fp32():

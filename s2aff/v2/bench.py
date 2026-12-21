@@ -80,6 +80,8 @@ def measure(
         current = batch(pipeline, texts)
         torch.cuda.synchronize()
         rates.append(len(texts) / (time.perf_counter() - start))
+        if len(texts) >= 2048:
+            print(f"Batched pass {len(rates)}/{repeats} complete ({len(texts)} rows)", flush=True)
         if predictions and parity(predictions, current)["answers_equal"] != len(texts):
             raise ValueError("Nondeterministic repeated batched answers")
         predictions = current
@@ -91,6 +93,8 @@ def measure(
         torch.cuda.synchronize()
         latency.append((time.perf_counter() - start) * 1000)
         singles.append(single)
+        if len(singles) % 2048 == 0:
+            print(f"Batch 1 complete for {len(singles)}/{len(texts)} rows", flush=True)
     live = parity(predictions, reference)
     one = parity(predictions, singles)
     return predictions, {

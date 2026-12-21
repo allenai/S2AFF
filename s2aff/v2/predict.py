@@ -28,11 +28,13 @@ def load_scorer(
     merge: bool = True,
     live: bool = False,
 ) -> Scorer:
-    """Construct one scorer. The live benchmark uses larger, serving-sized batches."""
+    """Use identical CUDA shapes for the offline reference and the live service."""
     reader, builder = Reader.load(model, base, table, checkpoint, merge=merge)
-    return Scorer(
-        reader, builder, device, fp16=device == "cuda", budget=16384 if live else 4096, size=64 if live else 8
-    )
+    if device == "cuda":
+        budget, size = (1024, 8) if model == QWEN else (4096, 16)
+    else:
+        budget, size = (16384, 64) if live else (4096, 8)
+    return Scorer(reader, builder, device, fp16=device == "cuda", budget=budget, size=size)
 
 
 def predict(scorer: Scores, data: Sequence[Row]) -> Iterator[Prediction]:

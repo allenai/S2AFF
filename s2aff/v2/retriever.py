@@ -16,6 +16,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
+from ._batching import fixed_batches
 from .io import Row, digest, rows, unique
 
 QUERY_LIMIT = 512
@@ -239,6 +240,7 @@ class Index:
         self.successors = successors or {}
         self.grid = grid or {}
         self.matrix = matrix.to(next(model.parameters()).device)
+        self._fixed_shapes = self.matrix.is_cuda
 
     def written(self, text: str) -> Iterator[str]:
         """Prioritize explicit identifiers in text order, resolving withdrawn successors."""
@@ -300,6 +302,32 @@ class Index:
             successors=state["successors"],
         )
 
+    def _queries(self, texts: Sequence[str]) -> Tensor:
+        """Keep query shapes independent of neighboring requests, including the final short batch."""
+        seqs = tokenize(self.tokenizer, texts, INSTRUCT, QUERY_LIMIT)
+        if not self._fixed_shapes:
+            return self.model.encode(seqs, 4096)
+        device = self.matrix.device
+        vectors = self.matrix.new_empty(len(seqs), self.matrix.shape[1])
+        shapes = ((len(s), 1) for s in seqs)
+        for group, height, width in fixed_batches(shapes, multiple=32, budget=2048, size=64, limit=QUERY_LIMIT):
+            padded = group + [group[-1]] * (height - len(group))
+            ids = torch.tensor([seqs[i] + [self.model.pad] * (width - len(seqs[i])) for i in padded], device=device)
+            lengths = torch.tensor([len(seqs[i]) for i in padded], device=device)
+            mask = torch.arange(width, device=device) < lengths[:, None]
+            vectors[torch.tensor(group, device=device)] = self.model(ids, mask)[: len(group)]
+        return vectors
+
+    def _top(self, queries: Tensor, depth: int) -> list[list[int]]:
+        """Use the same dot-product reduction for single requests and full GPU batches."""
+        block = 32 if self._fixed_shapes else len(queries)
+        hits = []
+        for part in queries.split(block):
+            padded = F.pad(part, (0, 0, 0, block - len(part))) if len(part) < block else part
+            scores = padded @ self.matrix.T
+            hits.append(scores.topk(depth, dim=1).indices[: len(part)])
+        return torch.cat(hits).tolist()
+
     @torch.inference_mode()
     def search(self, texts: Sequence[str], k: int = 12, *, rr: bool = True) -> list[list[str]]:
         """Search in bounded score blocks and keep one answer per input in original order."""
@@ -311,11 +339,10 @@ class Index:
             batch = texts[start : start + 256]
             parts = [segments(s) if rr else [] for s in batch]
             flat = [s for group in parts for s in group]
-            queries = self.model.encode(tokenize(self.tokenizer, batch, INSTRUCT, QUERY_LIMIT), 4096)
-            scores = queries @ self.matrix.T
-            hits = scores.topk(depth, dim=1).indices.tolist()
+            queries = self._queries(batch)
+            hits = self._top(queries, depth)
             if flat:
-                vecs = self.model.encode(tokenize(self.tokenizer, flat, INSTRUCT, QUERY_LIMIT), 4096)
+                vecs = self._queries(flat)
                 offset = 0
                 for i, group in enumerate(parts):
                     if group:

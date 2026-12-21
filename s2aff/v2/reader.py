@@ -13,6 +13,7 @@ from torch import Tensor, nn
 from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
 from . import CARD_TOKENS, LIST_SIZES, adapters, qcards
+from ._batching import fixed_batches
 from .io import Row, candidates
 
 MMBERT = "base"
@@ -179,8 +180,11 @@ class Reader(nn.Module):
 
     def forward(self, batch: list[ListInput]) -> Tensor:
         """Return a flat vector of logits in row order then candidate order."""
+        width = (max(len(x.tokens) for x in batch) + 7) // 8 * 8
+        return self._logits(batch, width)
+
+    def _logits(self, batch: list[ListInput], width: int) -> Tensor:
         lengths = np.array([len(x.tokens) for x in batch])
-        width = (int(lengths.max()) + 7) // 8 * 8
         ids = np.full((len(batch), width), self.pad, dtype=np.int64)
         for i, x in enumerate(batch):
             ids[i, : len(x.tokens)] = x.tokens
@@ -268,14 +272,29 @@ class Scorer:
         self.reader.to(device)
         self.builder = builder
         self.budget, self.size = budget, size
+        self._fixed_shapes = fp16 and self.reader.head.weight.is_cuda
+
+    def _scores(self, inputs: Inputs) -> Iterator[tuple[list[ListInput], Tensor]]:
+        if not self._fixed_shapes:
+            for batch in batches(inputs, self.budget, self.size):
+                yield batch, self.reader(batch).sigmoid()
+            return
+        # Serving and saved predictions must use the same shapes. Repeated rows
+        # fill the GPU batch only; no extra readouts reach a decision or a loss.
+        items = [inputs.pack(i) for i in range(len(inputs.rows))]
+        shapes = ((len(x.tokens), len(x.ends)) for x in items)
+        for group, height, width in fixed_batches(shapes, multiple=64, budget=self.budget, size=self.size):
+            real = [items[i] for i in group]
+            padded = real + [real[-1]] * (height - len(real))
+            values = self.reader._logits(padded, width).sigmoid()
+            yield real, values[: len(real) * len(real[0].ends)]
 
     @torch.inference_mode()
     def score(self, texts: Sequence[str], lists: Sequence[list[str]]) -> list[list[float]]:
         """Score only the supplied candidates. Never pass labels into prediction."""
         inputs = Inputs(self.builder, [{"string": s, "candidates": c} for s, c in zip(texts, lists, strict=True)])
         result: list[list[float]] = [[] for _ in texts]
-        for batch in batches(inputs, self.budget, self.size):
-            scores = self.reader(batch).sigmoid()
+        for batch, scores in self._scores(inputs):
             if not torch.isfinite(scores).all():
                 raise FloatingPointError("Nonfinite reader score")
             for x, part in zip(batch, scores.split([len(x.ends) for x in batch]), strict=True):

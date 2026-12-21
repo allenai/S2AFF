@@ -97,6 +97,24 @@ def test_live_and_replayed_files(tmp_path, monkeypatch, preset):
     assert not bench.measure(pipeline, texts, ref, 1)[1]["pass"]
 
 
+def test_long_benchmark_reports_progress_outside_timings(monkeypatch, capsys):
+    for name in (
+        "synchronize",
+        "reset_peak_memory_stats",
+        "memory_allocated",
+        "max_memory_allocated",
+        "max_memory_reserved",
+    ):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    item = Prediction(IDS[:8], [0.01] * 8)
+    pipeline = Cascade(Search(), Scores(0.01), preset="fast")
+    _, report = bench.measure(pipeline, ["North"] * 2049, [item] * 2049, 1)
+    progress = capsys.readouterr().out
+    assert "Batched pass 1/1 complete (2049 rows)" in progress
+    assert "Batch 1 complete for 2048/2049 rows" in progress
+    assert report["rows"] == 2049 and report["pass"]
+
+
 def test_evaluation_lists_include_validation(tmp_path, monkeypatch):
     data = [{"string": "A", "id": "a", "required": []}]
     monkeypatch.setattr(lists, "load_index", lambda *a: Search())

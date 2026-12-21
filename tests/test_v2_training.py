@@ -167,6 +167,25 @@ def tiny(tmp_path):
     )
 
 
+@pytest.mark.parametrize("name", [QWEN, MMBERT])
+def test_fixed_scoring_preserves_positions_and_decisions(tiny, tmp_path, name):
+    if name == MMBERT:
+        snapshot(tmp_path / name, name)
+    model, builder = Reader.load(name, tmp_path / name, qcards.Table(tiny.rich))
+    budget, size = (1024, 8) if name == QWEN else (4096, 16)
+    scorer = Scorer(model, builder, "cpu", fp16=False, budget=budget, size=size)
+    texts = ["North University"] * 9 + ["South University", "City " * 80, "North University"]
+    lists = [IDS[:8]] * 9 + [IDS[:12], IDS[:8], IDS[:8]]
+    expected = scorer.score(texts, lists)
+    scorer._fixed_shapes = True
+    scores = scorer.score(texts, lists)
+    for i in (0, 8, 9, 10, 11):
+        assert scores[i] == scorer.score([texts[i]], [lists[i]])[0]
+    assert [len(x) for x in scores] == [len(ids) for ids in lists]
+    assert all(x == pytest.approx(y, abs=1e-5) for x, y in zip(scores, expected, strict=True))
+    assert scores == scorer.score(texts[::-1], lists[::-1])[::-1]
+
+
 def test_clean_trainer_boundaries(tiny):
     tiny.clean_provenance = False
     with pytest.raises(ValueError, match="provenance"):

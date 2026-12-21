@@ -86,6 +86,10 @@ After Gate B, run the reader command with `--arm clean_no_s2` or `--arm clean_h1
 
 `predict` generates one directory per reader and retrieval variant. Run the Qwen example with `--verify-merge` and a separate output directory to check 200 seed-0 `t2_dev` answers before using the merged reader. The merge is computed in fp32. CUDA serving uses an fp16 backbone and an fp32 head.
 
+CUDA inference groups requests by padded length, number of readouts and whether the attention mask contains padding. This keeps the GPU reduction shapes stable when the same string appears alone or in a batch. Queries use 32-token buckets with up to 2,048 tokens per group. Readers use 64-token buckets. Qwen groups have up to 8 lists and 1,024 tokens, mmBERT groups up to 16 lists and 4,096 tokens. A longer list runs alone. Partial groups repeat their last row internally and discard the extra outputs. Padding costs extra computation for small requests. The optimizer and passage index builder keep their original batching.
+
+Use the same software revision and GPU type for the saved and live paths when checking numerical agreement. Record any comparison to older rankings separately, since a different kernel or GPU can change scores near a decision threshold. Keep the original rankings with their training run.
+
 ```bash
 python -m s2aff.v2.predict --bench "$B" --model qwen3-1.7b --base "$M/Qwen3-1.7B-Base" \
   --checkpoint "$Q1" --rich "$RELEASE/ror_rich.jsonl" --lists "$EVAL5/rr" --out "$Q1_OUT"
