@@ -48,6 +48,11 @@ jobs:
       - name: Build Rust extension
         run: uv pip install -e s2aff_rust
 
+      - name: Run Rust unit tests
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: s2aff_rust
+        run: PYO3_PYTHON=$GITHUB_WORKSPACE/.venv/bin/python cargo test --release
+
       - name: Install dependencies
         run: uv pip install -e .
 
