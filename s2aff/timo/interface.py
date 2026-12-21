@@ -7,7 +7,7 @@ as a definition of the objects it expects, and those it returns.
 """
 
 import logging
-from typing import List
+from typing import List, Optional
 from os.path import join, basename, exists
 import torch
 
@@ -53,6 +53,9 @@ class Prediction(BaseModel):
     main: List[str] = Field(description="Main affiliation strings from NER step")
     child: List[str] = Field(description="Child affiliation strings from NER step")
     address: List[str] = Field(description="Address affiliation strings from NER step")
+    ror_version: Optional[str] = Field(
+        default=None, description="ROR data version the answer was computed with, also set for no-matches"
+    )
 
 class PredictorConfig(BaseSettings):
     """
@@ -138,7 +141,15 @@ class Predictor:
     @staticmethod
     def convert_raw_prediction_to_Prediction(prediction) -> Prediction:
         if len(prediction["stage2_candidates"]) == 0:
-            prediction_instance = Prediction(ror_id="", display_name="", score=0, main=[], child=[], address=[])
+            prediction_instance = Prediction(
+                ror_id="",
+                display_name="",
+                score=0,
+                main=[],
+                child=[],
+                address=[],
+                ror_version=prediction.get("ror_version"),
+            )
         else:
             prediction_instance = Prediction(
                 ror_id=prediction["stage2_candidates"][0],
@@ -147,6 +158,7 @@ class Predictor:
                 main=prediction["main_from_ner"],
                 child=prediction["child_from_ner"],
                 address=prediction["address_from_ner"],
+                ror_version=prediction.get("ror_version"),
             )
 
         return prediction_instance

@@ -63,7 +63,7 @@ def main():
 
     print("Downloaded this file: " + json_files[0])
     print("Make sure to do these things and open a PR:")
-    print("(1) Update s2aff/consts.py with the new ROR version (or set S2AFF_ROR_VERSION).")
+    print("(1) After the upload, S2AFF picks the new version up at startup; set S2AFF_ROR_VERSION to use it before then.")
     print(
         f"(2) Upload to the S3 bucket with the new ROR json file: aws s3 cp {json_files[0]} s3://ai2-s2-research-public/s2aff-release/"
     )

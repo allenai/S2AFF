@@ -1,3 +1,4 @@
+import os
 import re
 from typing import Optional, Tuple, Iterable, Dict, Any
 
@@ -39,12 +40,34 @@ def _iter_s3_objects(s3, bucket: str, prefix: str) -> Iterable[Dict[str, Any]]:
             break
         continuation = response.get("NextContinuationToken")
 
+def ror_version_from_path(path) -> Optional[str]:
+    suffix = "-ror-data.json"
+    name = os.path.basename(str(path))
+    if name.endswith(suffix):
+        stem = name[: -len(suffix)]
+    else:
+        stem = os.path.splitext(name)[0]
+    return stem or None
+
+
+def is_standard_ror_version(version) -> bool:
+    return bool(version) and _parse_ror_version(version) is not None
+
+
+_LISTING_CONFIG = Config(
+    signature_version=UNSIGNED,
+    connect_timeout=5,
+    read_timeout=10,
+    retries={"total_max_attempts": 2},
+)
+
+
 def get_ror_version():
-    s3 = boto3.client("s3", config=Config(signature_version=UNSIGNED))
     suffix = "-ror-data.json"
     bucket = "ai2-s2-research-public"
     prefix = "s2aff-release"
     try:
+        s3 = boto3.client("s3", config=_LISTING_CONFIG)
         files = [obj for obj in _iter_s3_objects(s3, bucket=bucket, prefix=prefix) if obj["Key"].endswith(suffix)]
     except (BotoCoreError, ClientError):
         return None
