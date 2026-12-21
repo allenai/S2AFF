@@ -131,3 +131,7 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Local v2 audit inputs, checkpoints, indexes and run evidence
+/scratch/
+/.ruff_cache/

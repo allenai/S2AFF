@@ -33,13 +33,21 @@ dependencies = [
   "setuptools==71.1.0",
 ]
 
+[project.optional-dependencies]
+v2 = [
+  "ijson>=3.3",
+  "transformers>=4.57.6,<5",
+  "tokenizers>=0.22.2",
+]
+
 [project.urls]
 Homepage = "https://github.com/allenai/S2AFF"
 
 [tool.setuptools]
-packages = {find = {where = ["."]}}
+packages = {find = {where = ["."], exclude = ["scratch", "scratch.*", "build", "build.*", "dist", "dist.*"]}}
 
 [tool.uv.sources]
+s2aff-rust = { path = "s2aff_rust", editable = true }
 torch = { index = "pytorch-cu126" }
 
 [[tool.uv.index]]

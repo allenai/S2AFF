@@ -1,0 +1,328 @@
+"""SPECTER3-base retrieval, exact vector search and round-robin segment search."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from collections.abc import Iterator, Sequence
+from itertools import pairwise
+from pathlib import Path
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokenizerBase
+
+from .io import Row, digest, rows, unique
+
+QUERY_LIMIT = 512
+CARD_LIMIT = 256
+REVISION = "4aee61ee243aa30347927735812b2748cd159b2d"
+INSTRUCT = "Instruct: Given an affiliation string, retrieve the research organizations it names\nQuery: "
+Tokens = list[int]
+
+MARKER = re.compile(r"(?:^|(?<=\s))\(?\d{1,2}[.)](?=\s)")
+SEPARATORS = re.compile(r"[;；|\n\r]+")
+LEAD = re.compile(r"^\(?\d{1,2}[.)]\s*")
+MIN_CHARS, MAX_SEGMENTS = 15, 12
+RR_FULL, RR_ROUNDS = 4, 2
+WRITTEN = re.compile(r"ror\.org/(0[a-z0-9]{6}\d{2})|grid\.\d{4,6}\.[0-9a-f]{1,2}", re.IGNORECASE)
+
+
+def segments(text: str) -> list[str]:
+    """Return the segments of a multi-org string, or an empty list when it should not be split."""
+    numbered = len(MARKER.findall(text)) >= 2
+    if not numbered and not SEPARATORS.search(text):
+        return []
+    parts: list[str] = []
+    for chunk in SEPARATORS.split(text):
+        if numbered:
+            cuts = [m.start() for m in MARKER.finditer(chunk)]
+            bounds = [0, *[c for c in cuts if c > 0], len(chunk)]
+            parts.extend(chunk[a:b] for a, b in pairwise(bounds))
+        else:
+            parts.append(chunk)
+    kept: list[str] = []
+    for part in parts:
+        part = LEAD.sub("", part.strip()).strip(" \t,.;:-")
+        if len(part) >= MIN_CHARS and part not in kept and part != text.strip():
+            kept.append(part)
+    return kept[:MAX_SEGMENTS] if len(kept) >= 2 else []
+
+
+def merge_rr(full: Tensor, segs: Tensor, depth: int) -> tuple[list[float], list[int]]:
+    """First RR_FULL of the full list, then RR_ROUNDS rounds of each segment's next new card by score, then fill."""
+    fv, fh = full.topk(depth)
+    fv, fh = fv.tolist(), fh.tolist()
+    sv, sh = segs.topk(depth, dim=1)
+    sv, sh = sv.tolist(), sh.tolist()
+    out: dict[int, float] = dict(zip(fh[:RR_FULL], fv[:RR_FULL], strict=True))
+    pointer = [0] * len(sh)
+    for _ in range(RR_ROUNDS):
+        picks: list[tuple[float, int]] = []
+        for j, (vals, hits) in enumerate(zip(sv, sh, strict=True)):
+            while pointer[j] < depth and hits[pointer[j]] in out:
+                pointer[j] += 1
+            if pointer[j] < depth:
+                picks.append((vals[pointer[j]], hits[pointer[j]]))
+                pointer[j] += 1
+        # Two segments may share their next card: keep the first (higher score) only.
+        for value, hit in sorted(picks, key=lambda p: -p[0]):
+            out.setdefault(hit, value)
+    for value, hit in zip(fv, fh, strict=True):
+        out.setdefault(hit, value)
+    items = list(out.items())[:depth]
+    return [v for _, v in items], [h for h, _ in items]
+
+
+def fold_key(text: str) -> str:
+    """Canonical v2 fold key, including non-Latin letters and digits."""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+
+
+def row_fold(row: Row, n: int = 2) -> int:
+    """Assign all names of a ROR record, or variants of a query, to one fold."""
+    value = "record:" + " ".join(sorted(row["required"])) if row["_source"] == "ror_train" else fold_key(row["string"])
+    return int.from_bytes(hashlib.sha256(value.encode("utf8")).digest()[:8], "big") % n
+
+
+def tokenize(tok: PreTrainedTokenizerBase, texts: Sequence[str], prefix: str, limit: int) -> list[Tokens]:
+    """Use each checkpoint's own special tokens and truncate including the prompt."""
+    result: list[Tokens] = []
+    for i in range(0, len(texts), 2048):
+        batch = tok(
+            [prefix + s for s in texts[i : i + 2048]],
+            truncation=True,
+            max_length=limit,
+            padding=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+        )
+        result.extend(batch["input_ids"])
+    if any(not x for x in result):
+        raise ValueError("Tokenizer produced an empty sequence")
+    return result
+
+
+def batches(seqs: Sequence[Tokens], budget: int) -> Iterator[list[int]]:
+    """Bucket by length under a padded token budget, allowing singleton overflow."""
+    order = sorted(range(len(seqs)), key=lambda i: len(seqs[i]), reverse=True)
+    i = 0
+    while i < len(order):
+        size = max(1, budget // len(seqs[order[i]]))
+        yield order[i : i + size]
+        i += size
+
+
+class Retriever(nn.Module):
+    """Share one fp32 encoder across queries and registry passages."""
+
+    def __init__(self, encoder: nn.Module, pad: int) -> None:
+        super().__init__()
+        self.encoder = encoder
+        self.pad = pad
+        self.check_precision()
+
+    def check_precision(self) -> None:
+        """Reject reduced-precision masters even if a caller converted an enclosing model."""
+        if any(p.dtype != torch.float32 for p in self.encoder.parameters()):
+            raise ValueError("SPECTER3 requires fp32 weights with bf16 autocast")
+
+    @classmethod
+    def load(cls, base: Path, weights: Path | None = None) -> tuple[Retriever, PreTrainedTokenizerBase]:
+        """Read only local files. A weights-only checkpoint needs just the base config and tokenizer."""
+        api = {"local_files_only": True, "trust_remote_code": False}
+        tok = AutoTokenizer.from_pretrained(str(base), **api)
+        cfg = AutoConfig.from_pretrained(str(base), **api)
+        if cfg.model_type != "qwen3" or tok.pad_token_id is None:
+            raise ValueError("Expected a local SPECTER3-base snapshot and tokenizer")
+        cfg.use_cache = False
+        # SPECTER3 stores theta in the Transformers 5 nested config. Legacy
+        # Transformers 4 expects a flat value, whose default would be 10,000.
+        if hasattr(cfg, "rope_theta") and getattr(cfg, "rope_parameters", None):
+            cfg.rope_theta = cfg.rope_parameters["rope_theta"]
+        if weights is None:
+            encoder = AutoModel.from_pretrained(
+                str(base), config=cfg, dtype=torch.float32, attn_implementation="sdpa", **api
+            )
+            return cls(encoder, tok.pad_token_id), tok
+        state = torch.load(weights, map_location="cpu", mmap=True, weights_only=True)
+        config = state["config"]
+        expected = {
+            "base": "specter3-base",
+            "query_limit": QUERY_LIMIT,
+            "card_limit": CARD_LIMIT,
+            "amp": "bf16",
+            "fold_key": "v2",
+            "withdrawn": "drop",
+        }
+        if any(config.get(name) != value for name, value in expected.items()):
+            raise ValueError("Incompatible SPECTER3 checkpoint configuration")
+        if config.get("spec", {}).get("revision", REVISION) != REVISION:
+            raise ValueError("SPECTER3 revision mismatch")
+        if any(t.is_floating_point() and t.dtype != torch.float32 for t in state["model"].values()):
+            raise ValueError("Retriever checkpoint must contain fp32 weights")
+        model = cls(AutoModel.from_config(cfg, attn_implementation="sdpa", dtype=torch.float32), tok.pad_token_id)
+        model.load_state_dict(state["model"])
+        return model.eval(), tok
+
+    def forward(self, ids: Tensor, mask: Tensor) -> Tensor:
+        """Last non-padding token, normalized in fp32 outside mixed precision."""
+        self.check_precision()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=ids.is_cuda):
+            hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
+        last = mask.shape[1] - 1 - mask.flip(1).long().argmax(1)
+        vectors = hidden[torch.arange(len(ids), device=ids.device), last].float()
+        return F.normalize(vectors, dim=-1)
+
+    def encode(self, seqs: Sequence[Tokens], budget: int) -> Tensor:
+        """Restore input order and retain a single contrastive batch across microbatches."""
+        device = next(self.parameters()).device
+        order: list[int] = []
+        vectors: list[Tensor] = []
+        for group in batches(seqs, budget):
+            width = len(seqs[group[0]])
+            # Right padding keeps real tokens at identical positions in every batch.
+            ids = torch.tensor([seqs[i] + [self.pad] * (width - len(seqs[i])) for i in group], device=device)
+            lengths = torch.tensor([len(seqs[i]) for i in group], device=device)
+            mask = torch.arange(width, device=device) < lengths[:, None]
+            if self.training and len(group) < len(seqs):
+                # Recompute with the same dropout masks so the token cap also bounds saved activations.
+                vectors.append(checkpoint(self, ids, mask, use_reentrant=False))
+            else:
+                vectors.append(self(ids, mask))
+            order.extend(group)
+        inverse = torch.tensor(order, device=device).argsort()
+        return torch.cat(vectors).index_select(0, inverse)
+
+
+def registry_passages(path: Path) -> dict[str, Row]:
+    """Join dense text to ROR status before building the index or sampling negatives."""
+    meta = unique(rows(path.parent / "ror_meta.jsonl"))
+    if any(r["status"] not in ("active", "inactive", "withdrawn") for r in meta.values()):
+        raise ValueError("Unknown ROR status")
+    active = {rid for rid, r in meta.items() if r["status"] != "withdrawn"}
+    cards = unique(rows(path))
+    if not active or not active <= cards.keys() <= meta.keys():
+        raise ValueError("Passage and ROR metadata coverage differ")
+    if any(r.get("status", meta[rid]["status"]) != meta[rid]["status"] or not r["text"] for rid, r in cards.items()):
+        raise ValueError("Invalid ROR passage or inconsistent status")
+    return {rid: r for rid, r in cards.items() if rid in active}
+
+
+class Index:
+    """Exact search over an ordered registry, with optional query segmentation."""
+
+    def __init__(
+        self,
+        model: Retriever,
+        tokenizer: PreTrainedTokenizerBase,
+        ids: list[str],
+        matrix: Tensor,
+        *,
+        successors: dict[str, str] | None = None,
+        grid: dict[str, str] | None = None,
+    ) -> None:
+        if not ids or len(ids) != len(set(ids)) or matrix.ndim != 2 or len(matrix) != len(ids):
+            raise ValueError("Invalid registry coverage or embedding shape")
+        if matrix.dtype != torch.float32 or not torch.allclose(
+            matrix.norm(dim=1), matrix.new_ones(len(ids)), atol=1e-4
+        ):
+            raise ValueError("Expected finite normalized fp32 card vectors")
+        self.model = model.eval()
+        self.tokenizer = tokenizer
+        self.ids = ids
+        self.known = set(ids)
+        self.successors = successors or {}
+        self.grid = grid or {}
+        self.matrix = matrix.to(next(model.parameters()).device)
+
+    def written(self, text: str) -> Iterator[str]:
+        """Prioritize explicit identifiers in text order, resolving withdrawn successors."""
+        for match in WRITTEN.finditer(text.lower()):
+            code = match[0]
+            rid = "https://ror.org/" + match[1] if match[1] else self.grid.get(code) or self.grid.get(code[:-1])
+            if rid:
+                rid = self.successors.get(rid, rid)
+                if rid in self.known:
+                    yield rid
+
+    @classmethod
+    @torch.inference_mode()
+    def build(cls, model: Retriever, tokenizer: PreTrainedTokenizerBase, passages: Path) -> Index:
+        """Encode in bounded chunks, preserving ROR dump order."""
+        cards = registry_passages(passages)
+        model.eval()
+        texts = [r["text"] for r in cards.values()]
+        matrix = model.encode(tokenize(tokenizer, texts, "", CARD_LIMIT), 4096)
+        return cls(
+            model,
+            tokenizer,
+            list(cards),
+            matrix,
+            successors=json.loads((passages.parent / "successors.json").read_bytes()),
+            grid=json.loads((passages.parent / "grid.json").read_bytes()),
+        )
+
+    def save(self, path: Path, checkpoint: Path, rich: Path) -> None:
+        """Bind the matrix to its exact retriever and matching reader table."""
+        torch.save(
+            {
+                "ids": self.ids,
+                "matrix": self.matrix.cpu(),
+                "checkpoint": digest(checkpoint),
+                "rich": digest(rich),
+                "grid": self.grid,
+                "successors": self.successors,
+            },
+            path,
+        )
+
+    @classmethod
+    def load(cls, base: Path, checkpoint: Path, directory: Path, device: str) -> Index:
+        """Reject mismatched releases or checkpoint changes before searching."""
+        manifest = json.loads((directory / "manifest.json").read_bytes())
+        if manifest["files"]["index.pt"] != digest(directory / "index.pt"):
+            raise ValueError("Index checksum mismatch")
+        state = torch.load(directory / "index.pt", weights_only=True, mmap=True, map_location="cpu")
+        if state["checkpoint"] != digest(checkpoint) or state["rich"] != digest(directory / "ror_rich.jsonl"):
+            raise ValueError("Index checksum mismatch")
+        model, tok = Retriever.load(base, checkpoint)
+        return cls(
+            model.to(device),
+            tok,
+            state["ids"],
+            state["matrix"],
+            grid=state["grid"],
+            successors=state["successors"],
+        )
+
+    @torch.inference_mode()
+    def search(self, texts: Sequence[str], k: int = 12, *, rr: bool = True) -> list[list[str]]:
+        """Search in bounded score blocks and keep one answer per input in original order."""
+        if not 0 < k <= len(self.ids):
+            raise ValueError("Invalid retrieval depth")
+        output = []
+        depth = min(len(self.ids), max(50, k))
+        for start in range(0, len(texts), 256):
+            batch = texts[start : start + 256]
+            parts = [segments(s) if rr else [] for s in batch]
+            flat = [s for group in parts for s in group]
+            queries = self.model.encode(tokenize(self.tokenizer, batch, INSTRUCT, QUERY_LIMIT), 4096)
+            scores = queries @ self.matrix.T
+            hits = scores.topk(depth, dim=1).indices.tolist()
+            if flat:
+                vecs = self.model.encode(tokenize(self.tokenizer, flat, INSTRUCT, QUERY_LIMIT), 4096)
+                offset = 0
+                for i, group in enumerate(parts):
+                    if group:
+                        extra = vecs[offset : offset + len(group)] @ self.matrix.T
+                        _, hits[i] = merge_rr(queries[i] @ self.matrix.T, extra, depth)
+                        offset += len(group)
+            for text, order in zip(batch, hits, strict=True):
+                ranked = dict.fromkeys([*self.written(text), *(self.ids[i] for i in order)])
+                output.append(list(ranked)[:k])
+        return output

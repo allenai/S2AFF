@@ -1,9 +1,24 @@
 import logging
 import os
+from functools import partial
 
 from s2aff.flags import _normalize_pipeline
-from s2aff.model import parse_ner_prediction
-from s2aff.rust_backend import rust_available
+
+
+# Keep importing s2aff.v2 independent of the legacy model stack and S3 discovery.
+def parse_ner_prediction(ner_prediction, ror_index):
+    """Parse a legacy NER prediction with the v0.300 model."""
+    from s2aff.model import parse_ner_prediction as parse
+
+    return parse(ner_prediction, ror_index)
+
+
+def rust_available() -> bool:
+    """Check for the optional legacy backend on first use."""
+    from s2aff.rust_backend import rust_available as available
+
+    return available()
+
 
 logger = logging.getLogger("s2aff")
 logger.setLevel(logging.WARNING)
@@ -345,7 +360,10 @@ class S2AFF:
                 output_scores_and_thresh = self._apply_thresholds(
                     candidates,
                     scores,
-                    lambda: (reranked_candidates_map.get(i, candidates), reranked_scores_map.get(i, scores)),
+                    lambda i=i, candidates=candidates, scores=scores: (
+                        reranked_candidates_map.get(i, candidates),
+                        reranked_scores_map.get(i, scores),
+                    ),
                 )
 
                 display_name = self._display_name(output_scores_and_thresh[0][0])
@@ -403,7 +421,7 @@ class S2AFF:
                     )
 
             output_scores_and_thresh = self._apply_thresholds(
-                candidates, scores, lambda: self._rerank_one(raw_affiliation, candidates, scores)
+                candidates, scores, partial(self._rerank_one, raw_affiliation, candidates, scores)
             )
 
             display_name = self._display_name(output_scores_and_thresh[0][0])

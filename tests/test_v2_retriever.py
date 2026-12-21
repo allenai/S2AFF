@@ -1,0 +1,186 @@
+"""Unit and offline release tests for SPECTER3, the ROR graph and list construction."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import patch
+
+import pytest
+import torch
+import update_ror
+from s2aff.v2.io import digest, rows
+from s2aff.v2.retriever import (
+    CARD_LIMIT,
+    INSTRUCT,
+    QUERY_LIMIT,
+    Index,
+    Retriever,
+    merge_rr,
+    row_fold,
+    segments,
+    tokenize,
+)
+from s2aff.v2.ror_rich import ancestors, build
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3Model
+
+
+def tokenizer():
+    vocab = {"[PAD]": 0, "[UNK]": 1, "North": 2, "South": 3, "West": 4, "East": 5}
+    tok = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    tok.pre_tokenizer = Whitespace()
+    return PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="[PAD]", unk_token="[UNK]")
+
+
+def encoder():
+    cfg = Qwen3Config(
+        vocab_size=6,
+        hidden_size=32,
+        intermediate_size=64,
+        head_dim=8,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        pad_token_id=0,
+        use_cache=False,
+    )
+    return Retriever(Qwen3Model(cfg), 0).eval()
+
+
+def entry(rid, name, links=(), status="active"):
+    return {
+        "id": rid,
+        "names": [{"types": ["ror_display"], "value": name}],
+        "locations": [],
+        "status": status,
+        "relationships": [{"type": t, "id": x} for t, x in links],
+    }
+
+
+@pytest.mark.parametrize("sep", [";", "|", "；", "\n"])
+def test_segments(sep):
+    left, right = "North University Center", "South University Center"
+    assert segments(f" {left}{sep} {right}{sep}{left}") == [left, right]
+    assert segments(f"1. {left} (2) {right}") == [left, right]
+    assert segments(left + sep + "too short") == []
+
+
+def test_round_robin():
+    full = torch.arange(12, 0, -1, dtype=torch.float)
+    parts = torch.zeros(3, 12)
+    parts[0, [0, 8, 6]] = torch.tensor([12.0, 10.0, 8.0])
+    parts[1, [9, 11]] = torch.tensor([11.0, 9.0])
+    parts[2, [9, 10]] = torch.tensor([10.0, 7.0])
+    _, hits = merge_rr(full, parts, 10)
+    assert hits == [0, 1, 2, 3, 9, 8, 11, 6, 10, 4]
+
+
+def test_limits_folds_and_fp32():
+    tok = tokenizer()
+    model = encoder()
+    text = "North " * 600
+    assert len(tokenize(tok, [text], INSTRUCT, QUERY_LIMIT)[0]) == 512
+    assert len(tokenize(tok, [text], "", CARD_LIMIT)[0]) == 256
+    row = {"_source": "train_public", "string": "A—Ｂ", "required": ["a"]}
+    assert row_fold(row, 100) == row_fold(dict(row, string="ab"), 100)
+    ror = dict(row, _source="ror_train")
+    assert row_fold(ror, 100) == row_fold(dict(ror, string="different name"), 100)
+    with patch("torch.autocast", wraps=torch.autocast) as amp:
+        vectors = model.encode([[2, 3], [2], [5, 4, 3]], 4)
+    amp.assert_any_call("cuda", dtype=torch.bfloat16, enabled=False)
+    assert vectors.dtype == torch.float32
+    assert torch.allclose(vectors.norm(dim=1), torch.ones(3))
+    assert torch.allclose(vectors[1], model.encode([[2]], 4)[0], atol=1e-6)
+    with pytest.raises(ValueError, match="fp32"):
+        model.bfloat16().encode([[2]], 4)
+
+
+def test_graph_and_refresh_without_training(tmp_path, monkeypatch):
+    active = "https://ror.org/012345678"
+    old = "https://ror.org/098765432"
+    raw = [
+        entry(active, "North", [("parent", "b"), ("related", "c"), ("parent", old)]),
+        entry("b", "South", [("parent", "c")]),
+        entry("c", "West", status="inactive"),
+        entry("d", "East"),
+        entry(old, "Old", [("Successor", "w")], "withdrawn"),
+        entry("w", "Old2", [("successor", active)], "withdrawn"),
+        entry("cycle", "Cycle", [("successor", "cycle")], "withdrawn"),
+        entry("fork", "Fork", [("successor", "b"), ("successor", "c")], "withdrawn"),
+    ]
+    raw[4]["external_ids"] = [{"type": "grid", "all": ["grid.1234.a"]}]
+    dump = tmp_path / "v2.17-2026-12-14-ror-data.json"
+    dump.write_text(json.dumps(raw))
+    base = tmp_path / "snapshot"
+    model = encoder()
+    model.encoder.config.save_pretrained(base)
+    tokenizer().save_pretrained(base)
+    ckpt = tmp_path / "retriever.pt"
+    torch.save(
+        {
+            "config": {
+                "base": "specter3-base",
+                "query_limit": 512,
+                "card_limit": 256,
+                "withdrawn": "drop",
+                "amp": "bf16",
+                "fold_key": "v2",
+            },
+            "model": model.state_dict(),
+        },
+        ckpt,
+    )
+    old_hash = digest(ckpt)
+    out = tmp_path / "release"
+    monkeypatch.setattr(update_ror, "_publish_latest", lambda: pytest.fail("Publication attempted"))
+    args = ["v2", "--dump", str(dump), "--base", str(base), "--checkpoint", str(ckpt), "--out", str(out)]
+    update_ror.main(args)
+    assert old_hash == digest(ckpt)
+    manifest = json.loads((out / "manifest.json").read_bytes())
+    assert manifest["ror_version"] == "v2.17-2026-12-14"
+    assert [manifest[k] for k in ("indexed", "withdrawn", "resolved")] == [4, 4, 2]
+    assert manifest["files"] == {name: digest(out / name) for name in manifest["files"]}
+    table = {r["id"]: r for r in rows(out / "ror_rich.jsonl")}
+    assert list(table) == [active, "b", "c", "d"]
+    assert table["b"]["children"] == [active]
+    assert table["c"]["related"] == [active]
+    assert table[active]["parents"] == ["b"]
+    assert next(rows(out / "ror_meta.jsonl"))["ancestors"] == ["b", "c"]
+    assert ancestors("a", {"a": ["b"], "b": ["a", "z"]}) == ["b"]
+    index = Index.load(base, ckpt, out, "cpu")
+    assert index.ids == list(table)
+    assert index.successors == {old: active, "w": active}
+    texts = ["South", f"{old} North", "West grid.1234.a9"]
+    for rr in (False, True):
+        predictions = index.search(texts, k=4, rr=rr)
+        assert predictions == [index.search([x], k=4, rr=rr)[0] for x in texts]
+        assert predictions[1][0] == predictions[2][0] == active
+        assert all(len(ids) == 4 and set(ids) == set(table) for ids in predictions)
+    with pytest.raises(FileExistsError):
+        update_ror.main(args)
+    with (out / "ror_rich.jsonl").open("a") as stream:
+        stream.write("\n")
+    with pytest.raises(ValueError, match="checksum"):
+        Index.load(base, ckpt, out, "cpu")
+
+
+def test_reject_duplicate_dump(tmp_path):
+    with pytest.raises(ValueError, match="duplicate"):
+        build([entry("a", "North")] * 2, {}, tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_withdrawn_status_required_for_unannotated_passages(tmp_path):
+    from s2aff.v2.io import write_rows
+    from s2aff.v2.retriever import registry_passages
+
+    path = tmp_path / "passages.jsonl"
+    meta = tmp_path / "ror_meta.jsonl"
+    write_rows(path, [{"id": "a", "text": "North"}, {"id": "w", "text": "Withdrawn"}])
+    write_rows(meta, [{"id": "a", "status": "inactive"}, {"id": "w", "status": "withdrawn"}])
+    assert list(registry_passages(path)) == ["a"]
+    write_rows(meta, [{"id": "a", "status": "active"}])
+    with pytest.raises(ValueError, match="coverage"):
+        registry_passages(path)

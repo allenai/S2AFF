@@ -54,7 +54,7 @@ jobs:
         run: PYO3_PYTHON=$GITHUB_WORKSPACE/.venv/bin/python cargo test --release
 
       - name: Install dependencies
-        run: uv pip install -e .
+        run: uv pip install -e ".[v2]"
 
       - name: Run fast tests (no model downloads)
         env:
@@ -106,7 +106,7 @@ jobs:
         run: uv pip install -e s2aff_rust
 
       - name: Install dependencies
-        run: uv pip install -e .
+        run: uv pip install -e ".[v2]"
 
       - name: Download models from S3
         run: |
@@ -164,7 +164,7 @@ jobs:
         run: uv pip install -e s2aff_rust
 
       - name: Install dependencies
-        run: uv pip install -e .
+        run: uv pip install -e ".[v2]"
 
       - name: Run tests with coverage threshold
         env:
