@@ -23,10 +23,24 @@ def test_parse_ner_prediction_handles_split_token():
         {"Beta": "I-MAIN"},
     ]
     main, child, address, early = parse_ner_prediction(ner_prediction, make_dummy_index())
-    assert main == ["Alpha Institute"]
+    assert main == ["Alpha Institute", "Beta"]
     assert child == []
     assert address == []
     assert early == []
+
+
+def test_split_and_keeps_later_child_and_address():
+    tags = [
+        {"Alpha": "B-MAIN"},
+        {"and": "I-SPLIT"},
+        {"Child": "B-CHILD"},
+        {"Lab": "I-CHILD"},
+        {"and": "B-SPLIT"},
+        {"Seattle": "B-ADDRESS"},
+    ]
+    main, child, address, early = parse_ner_prediction(tags, make_dummy_index())
+    assert (main, child, address) == (["Alpha"], ["Child Lab"], ["Seattle"])
+    assert early == ["https://ror.org/child-lab"]
 
 
 def test_parse_ner_prediction_promotes_certainly_main_child_and_collects_candidates():

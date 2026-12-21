@@ -54,11 +54,7 @@ def parse_ner_prediction(ner_prediction, ror_index):
     previous_tag_suffix = "not a tag"
     for d in ner_prediction:
         word, tag = list(d.items())[0]
-        # if a second affiliation starts, we'll just take the first one only
-        # TODO: actually return the second affiliation?
-        if "SPLIT" in tag and word == "and":  # sometimes the model decides other words are split words
-            break
-        elif "SPLIT" in tag:
+        if "SPLIT" in tag:
             tag = "O"
         if tag != "O":
             tag_suffix = tag.split("-")[1]
