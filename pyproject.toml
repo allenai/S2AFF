@@ -22,7 +22,7 @@ dependencies = [
   "boto3",
   "nltk",
   "camel-kenlm==2025.9.16",
-  "hyperopt",
+  "hyperopt>=0.3",
   "lightgbm==4.6.0",
   "torch>=2.6",
   "pydantic",
@@ -30,7 +30,6 @@ dependencies = [
   "pytest-cov",
   "pyarrow>=26.0.1,<27",
   "s2aff_rust==0.301",
-  "setuptools==71.1.0",
 ]
 
 [project.urls]
