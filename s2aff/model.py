@@ -192,6 +192,7 @@ class NERPredictor:
                 "use_multiprocessing_for_evaluation": False,
                 "process_count": 1,
                 "eval_batch_size": 8,
+                "silent": True,
             },
         )
 

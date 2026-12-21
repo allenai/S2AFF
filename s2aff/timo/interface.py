@@ -6,6 +6,7 @@ You must provide a wrapper around your model, as well
 as a definition of the objects it expects, and those it returns.
 """
 
+import logging
 from typing import List
 from os.path import join, basename, exists
 import torch
@@ -16,6 +17,8 @@ from s2aff import S2AFF
 from s2aff.ror import RORIndex
 from s2aff.model import NERPredictor, PairwiseRORLightGBMReranker
 from s2aff.consts import PATHS
+
+logger = logging.getLogger("s2aff")
 
 
 class Instance(BaseModel):
@@ -96,9 +99,30 @@ class Predictor:
         model ready for inference. This operation is performed only once
         during the application life-cycle.
         """
-        ner_predictor = NERPredictor(
-            model_path=self._get_artifact_path("ner_model"), use_cuda=torch.cuda.is_available()
-        )
+        # NERModel raises if use_cuda=True and cuda is unavailable, so this has to
+        # degrade rather than pass the request through. NER still works on CPU, just
+        # far slower, and nothing else surfaces the demotion.
+        use_cuda = torch.cuda.is_available()
+        if use_cuda:
+            logger.info("CUDA available - running NER on %s", torch.cuda.get_device_name(0))
+        else:
+            # is_available() reports False without saying why; init() raises the
+            # underlying CUDA error, which names a driver/runtime mismatch outright.
+            try:
+                torch.cuda.init()
+                reason = "no reason reported"
+            except Exception as e:
+                reason = str(e)
+            logger.warning(
+                "CUDA unavailable - running NER on CPU (torch %s, built against CUDA %s): %s",
+                torch.__version__,
+                torch.version.cuda,
+                reason,
+            )
+        # simpletransformers logs " Converting to features started." at INFO on every
+        # predict() call. Set here, not on import, so library users and fit() keep it.
+        logging.getLogger("simpletransformers").setLevel(logging.WARNING)
+        ner_predictor = NERPredictor(model_path=self._get_artifact_path("ner_model"), use_cuda=use_cuda)
         ror_index = RORIndex(
             ror_data_path=self._get_artifact_path("ror_data"),
             country_info_path=self._get_artifact_path("country_info"),
