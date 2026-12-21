@@ -335,18 +335,8 @@ class PairwiseRORLightGBMReranker:
         ]
         self.city_ind = FEATURE_NAMES.index("city_frac_of_query_matched_in_text")
         self.num_threads = num_threads
-        self._cached_ror_entries = None
-        self._build_cached_ror_entries()
+        self._cached_ror_entries = None if ror_index is None else {}
         self._rust_backend = None
-
-    def _build_cached_ror_entries(self):
-        if self.ror_index is None:
-            return
-        self._cached_ror_entries = {}
-        for ror_id in self.ror_index.ror_dict.keys():
-            self._cached_ror_entries[ror_id] = parse_ror_entry_into_single_string_lightgbm(
-                ror_id, self.ror_index
-            )
 
     def _get_cached_ror_entry(self, ror_id_or_other_affiliation):
         if self._cached_ror_entries is None:
@@ -354,7 +344,10 @@ class PairwiseRORLightGBMReranker:
         cached = self._cached_ror_entries.get(ror_id_or_other_affiliation)
         if cached is not None:
             return cached
-        return parse_ror_entry_into_single_string_lightgbm(ror_id_or_other_affiliation, self.ror_index)
+        entry = parse_ror_entry_into_single_string_lightgbm(ror_id_or_other_affiliation, self.ror_index)
+        if ror_id_or_other_affiliation in self.ror_index.ror_dict:
+            self._cached_ror_entries[ror_id_or_other_affiliation] = entry
+        return entry
 
     def _get_rust_backend(self):
         if self._rust_backend is not None:
