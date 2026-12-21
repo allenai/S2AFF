@@ -1,9 +1,9 @@
 {
- "s2aff_version": "0.203",
- "s2aff_rust_version": "0.203",
+ "s2aff_version": "0.301",
+ "s2aff_rust_version": "0.301",
  "git": {
-  "commit": null,
-  "dirty": null
+  "commit": "1521bc85b01e464d752ca497acb0e2c0ba4bd827",
+  "dirty": false
  },
  "ror_version": "v2.15-2026-10-20",
  "ror_data_sha256": "16b2ec951d498848bf44f6a53e17fdacbcbba22b7b0d921d93a829e5d36b9930",
@@ -11,17 +11,17 @@
  "stage1_pipeline": "rust",
  "stage2_pipeline": "rust",
  "use_cuda": false,
- "torch_version": "2.8.0+cu128",
- "python_version": "3.11.18",
+ "torch_version": "2.14.1+cu126",
+ "python_version": "3.11.15",
  "machine": "x86_64",
  "batch_size": 100,
  "python_hash_seed": 0,
  "inputs": [
-  "gold_subset.txt"
+  "replay_gold_subset.jsonl"
  ],
  "n_read": 106,
  "n_predicted": 106,
- "load_seconds": 80.47,
- "predict_seconds": 57.8,
- "ms_per_affiliation": 545.24
+ "load_seconds": 24.26,
+ "predict_seconds": 76.45,
+ "ms_per_affiliation": 721.27
 }
