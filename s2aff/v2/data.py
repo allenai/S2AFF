@@ -12,6 +12,10 @@ from .io import Row, candidates, check_input, digest, rows, unique
 
 GOLD = ("train_public", "train_prod", "t2_train", "t3_train", "t4_train", "ror_train")
 GAP = ("s2gap_pilot", "s2gap_target")
+BALANCE = "s2gap_balance"
+CONTEXT = "s2gap_context_empty"
+KNOWLEDGE = "s2gap_knowledge"
+H2_EXTRA = (BALANCE, CONTEXT, KNOWLEDGE)
 TEACHER = (*GOLD, "synth_former", *GAP)
 UNLABELED = ("t3_unlabeled", "t4_unlabeled")
 LABELS = ("required", "optional", "former")
@@ -38,7 +42,7 @@ def raw_strings(path: Path) -> Iterator[Row]:
             yield {"id": match[1], "string": text, "_source": path.stem.replace("silver", "unlabeled")}
 
 
-def validate(records: Iterable[Row], *, unlabeled: bool = False) -> list[Row]:
+def validate(records: Iterable[Row], *, unlabeled: bool = False, balanced: bool = False) -> list[Row]:
     """Allow only explicit gold, former-only synthetic rows and two-teacher hard labels."""
     result = list(unique(records).values())
     for r in result:
@@ -49,7 +53,7 @@ def validate(records: Iterable[Row], *, unlabeled: bool = False) -> list[Row]:
             if source not in UNLABELED or set(r) != {"id", "string", "_source"}:
                 raise ValueError("Unexpected source or label fields in unlabeled data")
             continue
-        if source not in (*TEACHER, "pseudo_clean") or set(r) - ALLOWED:
+        if (source not in (*TEACHER, "pseudo_clean") and not (balanced and source in H2_EXTRA)) or set(r) - ALLOWED:
             raise ValueError("Disallowed source or fields in clean training data")
         if any(not isinstance(r.get(k), list) for k in LABELS):
             raise ValueError("Missing label tier")
@@ -62,12 +66,12 @@ def validate(records: Iterable[Row], *, unlabeled: bool = False) -> list[Row]:
             source != "synth_former" or not r["id"].startswith("synth|former") or not r["former"]
         ):
             raise ValueError("Only synthetic former rows are allowed")
-        if source in GAP:
+        if source in GAP or (balanced and source in H2_EXTRA):
             w = r.get("_sample_weight")
             if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w <= 0:
-                raise ValueError("Missing or invalid H1 weight")
+                raise ValueError("Missing or invalid H1 or H2 weight")
         elif "_sample_weight" in r:
-            raise ValueError("Only S2 gap gold carries an H1 weight")
+            raise ValueError("Only S2 gap gold carries an H1 or H2 weight")
         candidates(r, 24)
         if source == "pseudo_clean" and (r["former"] or not set(r["required"]) <= set(r["candidates"])):
             raise ValueError("Unexpected pseudo-labels")

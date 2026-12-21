@@ -42,7 +42,7 @@ def sample_ids(row: Row, rng: random.Random, list_sizes: Sequence[int] = LIST_SI
 
 @dataclass
 class ListInput:
-    """One packed list with readout positions, training targets and optional H1 row weight."""
+    """One packed list with readout positions, training targets and an optional S2 row weight."""
 
     index: int
     tokens: list[int]

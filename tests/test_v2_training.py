@@ -6,16 +6,18 @@ import argparse
 import json
 import math
 import random
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
-from s2aff.v2 import SEED, pseudo, qcards, train_reader, train_retriever, training
+from s2aff.v2 import SEED, h2, pseudo, qcards, train_reader, train_retriever, training
 from s2aff.v2.cascade import Prediction
 from s2aff.v2.data import load_clean, training_data
 from s2aff.v2.io import digest, rows, write_rows
-from s2aff.v2.reader import MMBERT, QWEN, Inputs, ListInput, Reader, Scorer, steps
+from s2aff.v2.provenance import COUNTS, SEALED
+from s2aff.v2.reader import MMBERT, QWEN, Inputs, ListInput, Reader, Scorer, sample_ids, steps
 from s2aff.v2.retriever import Index, Retriever, row_fold
 from s2aff.v2.ror_rich import build
 from tokenizers import Tokenizer
@@ -197,6 +199,114 @@ def test_clean_trainer_boundaries(tiny):
     with pytest.raises(ValueError, match="pseudo"):
         train_reader.train(tiny)
     assert not tiny.out.exists()
+
+
+def test_h2_rejects_cross_arm_rows_and_unretrieved_knowledge(tiny):
+    row = dict(next(rows(tiny.gold)), _source="s2gap_knowledge", _sample_weight=1.0)
+    with pytest.raises(ValueError, match="Arm 2"):
+        h2._check_row(row, None, h2.ARMS[0])
+    with pytest.raises(ValueError, match="unretrieved"):
+        h2._check_row(dict(row, required=["missing"]), None, h2.ARMS[1])
+    with pytest.raises(ValueError, match="empty"):
+        h2._check_row(dict(row, _source="s2gap_context_empty"), None, h2.ARMS[1])
+    with pytest.raises(ValueError, match="overlaps"):
+        h2._check_row(row, row, h2.ARMS[1])
+    tiny.arm = h2.ARMS[0]
+    tiny.pseudo = tiny.gold
+    with pytest.raises(ValueError, match="--h2"):
+        train_reader.train(tiny)
+    tiny.h2 = tiny.gold
+    with pytest.raises(ValueError, match="normalization"):
+        train_reader.train(tiny)
+    assert not tiny.out.exists()
+
+
+@pytest.mark.parametrize("arm,model", [(h2.ARMS[0], QWEN), (h2.ARMS[1], QWEN), (h2.ARMS[1], MMBERT)])
+def test_h2_balanced_round_trip_and_guard(tiny, tmp_path, arm, model):
+    root = tmp_path / "balanced"
+    root.mkdir()
+    gold = load_clean(tiny.gold)
+    weighted = dict(gold[1], _sample_weight=1.2)
+    target = dict(weighted, id="t", _source="s2gap_target")
+    write_rows(tiny.gold, [*gold, target])
+    manifest = json.loads((tmp_path / "manifest.json").read_bytes())
+    manifest["files"][tiny.gold.name] = {"sha256": digest(tiny.gold), "rows": 3}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    pseudo_row = dict(gold[0], id="u", string="South University", _source="pseudo_clean")
+    tiny.pseudo = root / "pseudo.jsonl"
+    write_rows(tiny.pseudo, [pseudo_row])
+    teachers = {
+        "gold_sha256": digest(tiny.gold),
+        "unlabeled_sha256": digest(tmp_path / "raw.jsonl"),
+        "teachers": ["a", "b"],
+        "set_point_labels_used": 0,
+        "overlaps_after": 0,
+        "files": {tiny.pseudo.name: {"rows": 1, "sha256": digest(tiny.pseudo)}},
+    }
+    (root / "manifest.json").write_text(json.dumps(teachers))
+    missed = dict(pseudo_row, candidates=[*IDS[1:], "extra"])
+    cohort = [gold[0], weighted, target, dict(weighted, id="b", _source="s2gap_balance"), missed]
+    if arm == h2.ARMS[1]:
+        cohort.append(dict(weighted, id="c", _source="s2gap_context_empty", _sample_weight=1.0, required=[]))
+        cohort.append(dict(weighted, id="k", _source="s2gap_knowledge", _sample_weight=1.0))
+    tiny.arm, tiny.h2, tiny.lists = arm, root / f"{arm}.jsonl", root / "h2.lists"
+    write_rows(tiny.h2, cohort)
+    write_rows(tiny.lists, ({"id": r["id"], "candidates": r["candidates"]} for r in cohort))
+    (root / "provenance.json").write_text("{}")
+    meta = {
+        "rows": len(cohort),
+        "sha256": digest(tiny.h2),
+        "lists_sha256": digest(tiny.lists),
+        "overlap": {"excluded": 0},
+        "sources": Counter(r["_source"] for r in cohort),
+    }
+    guard = {
+        "arms": {arm: meta},
+        "holdouts": {**COUNTS, SEALED: 29000, "s2_gap_full": 1945},
+        "set_point_labels_used": 0,
+        "silver_label_fields_read_into_outputs": 0,
+        "overlaps_after": 0,
+        "gold_sha256": digest(tiny.gold),
+        "pseudo_sha256": digest(tiny.pseudo),
+        "provenance_sha256": digest(root / "provenance.json"),
+        "extra_lists_applied": True,
+        "extra_lists_sha256": "a" * 64,
+        "crossfit_sha256": "b" * 64,
+    }
+    gpath = root / "guard.json"
+    gpath.write_text(json.dumps(guard))
+    args = (tiny.h2, arm, tiny.gold, tiny.pseudo, tiny.lists)
+    verified = h2.load(*args)
+    assert verified == cohort and verified[1]["_sample_weight"] == 1.2
+    assert "r0" in sample_ids(verified[4], random.Random(0)) and "r0" not in verified[4]["candidates"]
+    if model == MMBERT:
+        tiny.base = tmp_path / MMBERT
+        tiny.model = model
+        snapshot(tiny.base, model)
+    else:
+        tiny.bce_norm = "candidates"
+    # Use valid registry candidates for the actual optimizer smoke.
+    cohort[4] = pseudo_row
+    write_rows(tiny.h2, cohort)
+    meta["sha256"] = digest(tiny.h2)
+    gpath.write_text(json.dumps(guard))
+    with pytest.raises(ValueError, match="order"):
+        h2.load(*args)
+    write_rows(tiny.lists, ({"id": r["id"], "candidates": r["candidates"]} for r in cohort))
+    meta["lists_sha256"] = digest(tiny.lists)
+    gpath.write_text(json.dumps(guard))
+    train_reader.train(tiny)
+    config = json.loads((tiny.out / "run.json").read_bytes())["config"]
+    assert config["h2_sha256"] == digest(tiny.h2) and config["guard_sha256"] == digest(gpath)
+    gpath.write_text(json.dumps(dict(guard, extra_lists_applied=False)))
+    with pytest.raises(ValueError, match="provenance"):
+        h2.load(*args)
+    gpath.write_text(json.dumps(guard))
+    write_rows(tiny.lists, [])
+    with pytest.raises(ValueError, match="provenance"):
+        h2.load(*args)
+    with pytest.raises(ValueError, match="teacher labels"):
+        h2._check_row(dict(pseudo_row, required=[]), pseudo_row, arm)
 
 
 def test_training_and_generation_round_trip(tiny, tmp_path, monkeypatch):

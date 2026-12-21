@@ -11,7 +11,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from . import CARD_TOKENS, LIST_SIZES, SEED, adapters, qcards, training
+from . import CARD_TOKENS, LIST_SIZES, SEED, adapters, h2, qcards, training
 from .data import training_data
 from .io import attach_lists, digest
 from .reader import MMBERT, QWEN, Inputs, ListInput, Reader, batches, steps
@@ -29,7 +29,7 @@ def denominator(groups: list[list[ListInput]], norm: str) -> float:
 def loss_sum(logits: Tensor, batch: list[ListInput], norm: str) -> Tensor:
     """Former links weigh twice as much as negatives and optional links carry zero loss.
 
-    Apply H1 outside each per-list mean so its weight does not cancel.
+    Apply the S2 weight outside each per-list mean so it does not cancel.
     """
     targets = logits.new_tensor([y for x in batch for y in x.targets], dtype=torch.float32)
     if norm == "candidates":
@@ -82,15 +82,26 @@ def update(
 def train(args: argparse.Namespace) -> None:
     """Run the requested seed and save only its final weights."""
     lora = args.model == QWEN
-    if args.arm not in ("teacher", "clean_no_s2", "clean_h1_s2") or (args.arm == "teacher") != (args.pseudo is None):
+    if args.arm not in ("teacher", "clean_no_s2", "clean_h1_s2", *h2.ARMS) or (args.arm == "teacher") != (
+        args.pseudo is None
+    ):
         raise ValueError("Only the Stage-0 teacher is trained without clean pseudo-labels")
+    balanced = getattr(args, "h2", None)
+    if (args.arm in h2.ARMS) != (balanced is not None):
+        raise ValueError("Balanced reader arms require their own --h2 file")
+    if balanced is not None and (args.seed not in (SEED, SEED + 1) or (lora and args.bce_norm != "candidates")):
+        raise ValueError("Invalid H2 seed or Qwen normalization")
     if (args.arm == "teacher" and not lora) or (args.arm == "teacher" or not lora) and args.seed == SEED + 2:
         raise ValueError("Invalid model or seed for the selected arm")
     if not lora and args.bce_norm != "lists":
         raise ValueError("mmBERT uses per-list BCE")
     cfg = training.start(args, args.seed)
-    data = training_data(args.gold, args.pseudo, include_s2=args.arm != "clean_no_s2")
-    data = attach_lists(data, args.lists)
+    if balanced is None:
+        data = training_data(args.gold, args.pseudo, include_s2=args.arm != "clean_no_s2")
+        data = attach_lists(data, args.lists)
+    else:
+        data = h2.load(balanced, args.arm, args.gold, args.pseudo, args.lists)
+        cfg.update(h2_sha256=digest(balanced), guard_sha256=digest(balanced.parent / "guard.json"))
     if args.smoke:
         data = random.Random(args.seed).sample(data, args.smoke)
     needed = {c for r in data for c in r["candidates"] + r["required"]}
@@ -146,7 +157,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     training.common(parser)
     parser.add_argument("--model", choices=(QWEN, MMBERT), required=True)
-    parser.add_argument("--arm", choices=("teacher", "clean_no_s2", "clean_h1_s2"), required=True)
+    parser.add_argument("--arm", choices=("teacher", "clean_no_s2", "clean_h1_s2", *h2.ARMS), required=True)
+    parser.add_argument("--h2", type=Path, help="Audited H2 arm file next to guard.json and provenance.json")
     parser.add_argument("--seed", type=int, choices=(SEED, SEED + 1, SEED + 2), required=True)
     parser.add_argument("--bce-norm", choices=("lists", "candidates"), required=True)
     parser.add_argument("--rich", type=Path, required=True)

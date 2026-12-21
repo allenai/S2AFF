@@ -80,7 +80,21 @@ python -m s2aff.v2.eval --bench "$B" --retrieval --successors "$RELEASE/successo
 
 The Gate B command exits unsuccessfully on a regression exceeding 0.05 points on `old_test` K=8 or no improvement on PDF K=8. It compares unrounded paired counts. Completeness at 8, 12 and 24 includes empty gold sets. First and deepest MRR at 24 use only nonempty gold. Results include the comparable `+rr` baseline separately.
 
-After Gate B, run the reader command with `--arm clean_no_s2` or `--arm clean_h1_s2`, `--pseudo "$P"` and the corresponding `$XFIT5/ARM.jsonl` file for seeds 20261216–20261218. H1 weights multiply per-list means under `lists` and candidate weights under `candidates`. Optional links have zero loss. Former links have weight two. For mmBERT use `--model base`, the mmBERT snapshot, `--bce-norm lists`, the selected arm and the first two seeds. Regenerate the rankings for retained rows if refreshed pseudo-labels change the cohort.
+### Balanced S2 readers
+
+After Gate B, use the winning Qwen recipe from the final ablation and Arm 2 for mmBERT. The earlier `clean_no_s2` and `clean_h1_s2` commands remain available for reproducing the initial study. The amended training run uses seeds 20261216 and 20261217 and the original audited teacher pair.
+
+Build the balanced arms with the ablation data builder, the corrected hard pseudo-labels, certified cross-fit rankings and audited gold patches. Rank the additional S2 inputs with the full certified retriever and `+rr` before filtering the knowledge examples. Recheck all holdouts including the extended S2 development set and the blind hash guard. The arm file, `guard.json` and `provenance.json` go under `$H2/data`. Put the ID-only top-24 lists in matching row order under `$H2/xfit5_wdx`. The guard binds the arm, input gold, teacher output, ranking file and provenance to their SHA-256 digests.
+
+```bash
+ARM=arm2_h2_abstain_know
+python -m s2aff.v2.train_reader --clean-provenance --model base --base "$M/mmBERT-base" \
+  --arm "$ARM" --h2 "$H2/data/$ARM.jsonl" --bce-norm lists --seed 20261216 \
+  --gold "$G" --pseudo "$P" --lists "$H2/xfit5_wdx/$ARM.jsonl" \
+  --rich "$R/ror_rich.jsonl" --out "$MM16"
+```
+
+For Qwen use `--model qwen3-1.7b`, the Qwen snapshot and `--bce-norm candidates`. The balanced row weight scales the per-list mean for mmBERT and the candidate weights for Qwen. Optional links carry zero loss and former links have weight two. Training restores missing required targets before shuffling. Evaluation uses the retrieved lists as supplied.
 
 ## Evaluation and live parity
 
