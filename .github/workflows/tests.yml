@@ -157,14 +157,12 @@ jobs:
       - name: Create venv
         run: uv venv --python 3.11
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build Rust extension
-        run: uv pip install -e s2aff_rust
-
-      - name: Install dependencies
-        run: uv pip install -e .
+      - name: Verify the default wheel works without Rust
+        env:
+          S2AFF_ROR_VERSION: v2.15-2026-10-20
+        run: |
+          uv pip install .
+          .venv/bin/python -I -c "from s2aff.rust_backend import rust_available; assert not rust_available()"
 
       - name: Run tests with coverage threshold
         env:
