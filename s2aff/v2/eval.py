@@ -1,4 +1,4 @@
-"""Fixed-threshold reader and retrieval evaluation on the four unsealed suites."""
+"""Fixed-threshold reader and retrieval evaluation on the unsealed Gate 1 suites."""
 
 from __future__ import annotations
 
@@ -14,11 +14,26 @@ from numpy.typing import NDArray
 
 from . import TAU
 from .cascade import PRESETS, Prediction, average, offline
-from .io import Row, candidates, rows, unique
+from .io import Row, candidates, check_input, digest, rows, unique
 from .provenance import COUNTS, SUITES
 
 DRAWS = 2000
 KS = (8, 12, 24)
+# Use the audit's source order for reproducible stratified bootstrap draws.
+OLD_SOURCES = {
+    "bench:s2aff_gold": 613,
+    "bench:openalex_test_v2": 17296,
+    "bench:crossref_2024": 2829,
+    "bench:springer_nature_2023": 2922,
+    "bench:cwts": 864,
+    "bench:ror_api_logs_2023": 632,
+    "bench:crossref_publisher_2023": 6331,
+    "bench:affrodb": 1349,
+    "final:openalex_test_v1": 17191,
+    "final:setpoint_affiliations": 1794,
+    "final:setpoint_datacite": 2795,
+}
+FULL_SLICES = {"gold": COUNTS["s2_gap_dev"], "knowledge": 106, "context_empty": 22}
 Vector = NDArray[np.float64]
 Mask = NDArray[np.intp]
 Groups = list[Mask]
@@ -44,11 +59,35 @@ def inputs(root: Path, name: str) -> list[Row]:
     return gold
 
 
-def suite(root: Path, name: str) -> Suite:
+def _full_gold(root: Path, path: Path) -> list[Row]:
+    """Accept only the development extension of the same adjudicated S2 rows."""
+    gold = list(rows(path))
+    if len(unique(gold)) != sum(FULL_SLICES.values()):
+        raise ValueError("Incomplete s2_gap_full gold")
+    dev = unique(inputs(root, "s2_gap_dev"))
+    for row in gold:
+        if row.get("_slice") not in FULL_SLICES:
+            raise ValueError("Unknown s2_gap_full slice")
+        original = dev.get(row["id"])
+        if (original is not None) != (row["_slice"] == "gold") or (
+            original is not None
+            and (
+                row["string"] != original["string"]
+                or any(set(row[key]) != set(original[key]) for key in ("required", "optional"))
+            )
+        ):
+            raise ValueError("s2_gap_full gold differs from s2_gap_dev")
+    return gold
+
+
+def suite(root: Path, name: str, *, full: Path | None = None) -> Suite:
     """Build published slices from adjudications and source metadata, independent of predictions."""
-    if name not in SUITES:
-        raise ValueError("Unknown scoring suite")
-    gold = inputs(root, name)
+    if name == "s2_gap_full" and full is not None:
+        gold = _full_gold(root, full)
+    elif name in SUITES:
+        gold = inputs(root, name)
+    else:
+        raise ValueError("Unknown scoring suite or missing development extension")
     slices = {"all": [np.arange(len(gold), dtype=np.intp)]}
 
     def add(label: str, include: Iterable[bool], expected: int) -> None:
@@ -61,9 +100,11 @@ def suite(root: Path, name: str) -> Suite:
         sources: dict[str, list[int]] = defaultdict(list)
         for i, row in enumerate(gold):
             sources[row["id"].split("|", 1)[0]].append(i)
-        if len(sources) != 11:
-            raise ValueError("Missing old_test source")
-        slices["macro"] = [np.asarray(indices, dtype=np.intp) for indices in sources.values()]
+        if {source: len(indices) for source, indices in sources.items()} != OLD_SOURCES:
+            raise ValueError("Unexpected old_test source coverage")
+        slices["macro"] = [np.asarray(sources[source], dtype=np.intp) for source in OLD_SOURCES]
+        for source, indices in zip(OLD_SOURCES, slices["macro"], strict=True):
+            slices["src:" + source.split(":", 1)[1]] = [indices]
         nl = {
             "final:setpoint_affiliations|affiliations-" + r["id"]
             for r in rows(root / "sources/setpoint/affiliations/test.jsonl")
@@ -72,9 +113,22 @@ def suite(root: Path, name: str) -> Suite:
         add("setpoint_nl", (r["id"] in nl for r in gold), 673)
         add("former", (bool(r["former"]) for r in gold), 117)
     elif name == "s2_gap_dev":
-        meta = unique(rows(root / "prod/s2_gap/train/metadata.jsonl"))
-        add("pdf", (meta[r["id"]]["origin"] == "grobid.author_affiliation" for r in gold), 1066)
-        add("non_latin", (bool(meta[r["id"]].get("script")) for r in gold), 616)
+        ids = {row["id"] for row in gold}
+        meta = unique(row for row in rows(root / "prod/s2_gap/train/metadata.jsonl") if row["id"] in ids)
+        if meta.keys() != ids:
+            raise ValueError("Incomplete s2_gap_dev metadata")
+        ordered = [meta[r["id"]] for r in gold]
+        pdf = np.array([r["origin"] == "grobid.author_affiliation" for r in ordered])
+        non_latin = np.array([bool(r.get("script")) for r in ordered])
+        add("pdf", pdf, 1066)
+        add("metadata", (r["origin"] == "paper_authors.resolved_affiliations" for r in ordered), 751)
+        add("non_latin", non_latin, 616)
+        add("pdf_non_latin", pdf & non_latin, 304)
+        add("long_pdf", pdf & np.array([len(r["string"]) > 200 for r in gold]), 62)
+        add("multiline_pdf", (r.get("bucket") == "pdf_lines" for r in ordered), 189)
+    elif name == "s2_gap_full":
+        for label, size in FULL_SLICES.items():
+            add(label, (r["_slice"] == label for r in gold), size)
     else:
         dropped = {
             r["row_id"]
@@ -112,16 +166,29 @@ def answer(row: Row) -> list[str]:
     return ids
 
 
+def _link_counts(gold: Row, chosen: Iterable[str], successors: Mapping[str, str]) -> tuple[int, int, int]:
+    """Count each resolved (row, ROR) once. Optional-only answers are neutral."""
+    selected = {successors.get(c, c) for c in chosen}
+    need = {successors.get(c, c) for c in gold["required"]}
+    optional = {successors.get(c, c) for c in gold["optional"]}
+    return len(selected & need), len(selected - need - optional), len(need - selected)
+
+
 def exact(gold: Row, chosen: Iterable[str]) -> bool:
     """An exact set includes all required IDs and no disallowed IDs."""
-    need = set(gold["required"])
-    return need <= set(chosen) <= need | set(gold["optional"])
+    _, fp, fn = _link_counts(gold, chosen, {})
+    return fp == fn == 0
 
 
-def accuracy(gold: Sequence[Row], answers: Iterable[Iterable[str]]) -> Scores:
-    """Return per-row exact matches in percentage points for paired resampling."""
-    hits = [exact(r, ids) for r, ids in zip(gold, answers, strict=True)]
-    return {"exact": np.asarray(hits, dtype=np.float64) * 100.0}
+def accuracy(
+    gold: Sequence[Row], answers: Iterable[Iterable[str]], successors: Mapping[str, str] | None = None
+) -> Scores:
+    """Keep per-row exact points and TP/FP/FN counts for paired link resampling."""
+    mapping = successors or {}
+    counts = np.empty((len(gold), 3), dtype=np.float64)
+    for i, (row, ids) in enumerate(zip(gold, answers, strict=True)):
+        counts[i] = _link_counts(row, ids, mapping)
+    return {"exact": (counts[:, 1:] == 0).all(axis=1) * 100.0, "links": counts}
 
 
 def retrieval(gold: Sequence[Row], ranked: Sequence[Row], successors: Mapping[str, str]) -> Scores:
@@ -149,8 +216,12 @@ def retrieval(gold: Sequence[Row], ranked: Sequence[Row], successors: Mapping[st
     return scores
 
 
-def mean(values: Vector, groups: Groups) -> float:
+def mean(values: Vector, groups: Groups, *, exact_match: bool = False) -> float:
     """Average source means for macro, or a single group for micro."""
+    if exact_match:
+        # Gate 1 converts each source's match rate to percent after averaging.
+        # Paired deltas instead average the per-row differences in points.
+        return float(np.mean([(values[g] / 100).mean() * 100 for g in groups]))
     return float(np.mean([values[g].mean() for g in groups]))
 
 
@@ -182,6 +253,58 @@ def paired(left: Vector, right: Vector, groups: Groups) -> Row:
     }
 
 
+def _f1(totals: Vector) -> Vector:
+    """Link F1 in percentage points. No required or erroneous links scores 100."""
+    twice_tp = 2 * totals[..., 0]
+    denominator = twice_tp + totals[..., 1] + totals[..., 2]
+    return 100 * np.divide(twice_tp, denominator, out=np.ones_like(denominator), where=denominator > 0)
+
+
+def _link_draws(counts: Mapping[str, Vector], groups: Groups) -> dict[str, Vector]:
+    """Resample whole rows jointly across systems and recompute F1 in each stratum."""
+    rng = np.random.default_rng(0)
+    draws = np.zeros((DRAWS, len(counts)))
+    for group in groups:
+        n = len(group)
+        # One shared count matrix per stratum. Bound the row weights even on old_test.
+        matrix = np.column_stack([values[group] for values in counts.values()])
+        probabilities = np.full(n, 1 / n)
+        chunk = min(200, max(1, 1_000_000 // n))
+        for start in range(0, DRAWS, chunk):
+            size = min(chunk, DRAWS - start)
+            weights = rng.multinomial(n, probabilities, size=size).astype(np.float64)
+            totals = (weights @ matrix).reshape(size, len(counts), 3)
+            draws[start : start + size] += _f1(totals) / len(groups)
+    return {name: draws[:, i] for i, name in enumerate(counts)}
+
+
+def _link_summary(
+    systems: Mapping[str, Scores], groups: Groups, pairs: Sequence[tuple[str, str]], seeds: Mapping[str, list[str]]
+) -> Row:
+    counts = {name: scores["links"] for name, scores in systems.items()}
+    points = {
+        name: float(_f1(np.stack([values[g].sum(axis=0) for g in groups])).mean()) for name, values in counts.items()
+    }
+    # Average seed-level F1s, not pooled links or thresholded average probabilities.
+    for name, members in seeds.items():
+        points[name] = float(np.mean([points[m] for m in members]))
+    cell: Row = {"n": sum(len(g) for g in groups), "systems": points, "pairs": {}}
+    if seeds:
+        cell["sd"] = {name: float(np.std([points[m] for m in members], ddof=1)) for name, members in seeds.items()}
+    if pairs:
+        compared = {name for pair in pairs for name in pair}
+        needed = {m for name in compared for m in seeds.get(name, [name])}
+        draws = _link_draws({name: c for name, c in counts.items() if name in needed}, groups)
+        for name in seeds.keys() & compared:
+            draws[name] = np.mean([draws[m] for m in seeds[name]], axis=0)
+        for a, b in pairs:
+            cell["pairs"][f"{a}-{b}"] = {
+                "delta": points[a] - points[b],
+                "ci95": np.percentile(draws[a] - draws[b], [2.5, 97.5]).tolist(),
+            }
+    return cell
+
+
 def summarize(
     data: Suite, systems: Mapping[str, Scores], pairs: Sequence[tuple[str, str]], seeds: Mapping[str, list[str]]
 ) -> Row:
@@ -195,10 +318,17 @@ def summarize(
     for label, groups in data.slices.items():
         cell: Row = {}
         for metric, values in next(iter(scores.values())).items():
+            if metric == "links":
+                cell["link_f1"] = _link_summary(systems, groups, pairs, seeds)
+                continue
             strata = [g[np.isfinite(values[g])] for g in groups]
+            if metric.startswith("mrr_") and not any(len(g) for g in strata):
+                # For example, context_empty has no required IDs to rank.
+                cell[metric] = {"n": 0, "systems": dict.fromkeys(scores), "pairs": {}}
+                continue
             if any(not len(g) for g in strata):
                 raise ValueError("Empty metric population")
-            table = {name: mean(s[metric], strata) for name, s in scores.items()}
+            table = {name: mean(s[metric], strata, exact_match=metric == "exact") for name, s in scores.items()}
             diffs = {f"{a}-{b}": paired(scores[a][metric], scores[b][metric], strata) for a, b in pairs}
             cell[metric] = {"n": sum(len(g) for g in strata), "systems": table, "pairs": diffs}
             if seeds:
@@ -224,7 +354,12 @@ def gate_b(old: Row, pdf: Row) -> Row:
 
 
 def readers(
-    gold: list[Row], files: Mapping[str, Path], ensembles: Mapping[str, list[str]], pareto: Sequence[str] | None
+    gold: list[Row],
+    files: Mapping[str, Path],
+    ensembles: Mapping[str, list[str]],
+    pareto: Sequence[str] | None,
+    *,
+    successors: Mapping[str, str] | None = None,
 ) -> dict[str, Scores]:
     """Score individual readers, aligned two-seed ensembles and the four fixed presets."""
     scores: dict[str, Scores] = {}
@@ -234,21 +369,23 @@ def readers(
         raw = aligned(gold, path)
         if name in needed:
             vectors[name] = [prediction(r) for r in raw]
-            scores[name] = accuracy(gold, (p.answer for p in vectors[name]))
+            scores[name] = accuracy(gold, (p.answer for p in vectors[name]), successors)
         else:
-            scores[name] = accuracy(gold, (answer(r) for r in raw))
+            scores[name] = accuracy(gold, (answer(r) for r in raw), successors)
     for name, members in ensembles.items():
         if name in scores or len(members) != 2 or len(set(members)) != 2:
             raise ValueError("Expected a distinct pair of seeds")
         a, b = members
-        scores[name] = accuracy(gold, (average([p, q]).answer for p, q in zip(vectors[a], vectors[b], strict=True)))
+        scores[name] = accuracy(
+            gold, (average([p, q]).answer for p, q in zip(vectors[a], vectors[b], strict=True)), successors
+        )
     if pareto:
         if len(set(pareto)) != 3 or set(PRESETS) & scores.keys():
             raise ValueError("Presets need distinct reader inputs and unused output names")
         fast, one, two = (vectors[k] for k in pareto)
         for preset in PRESETS:
             scores[preset] = accuracy(
-                gold, (offline(preset, f, [q, r]).answer for f, q, r in zip(fast, one, two, strict=True))
+                gold, (offline(preset, f, [q, r]).answer for f, q, r in zip(fast, one, two, strict=True)), successors
             )
     return scores
 
@@ -264,8 +401,6 @@ def named(specs: list[str]) -> dict[str, str]:
 
 def evaluate(args: argparse.Namespace) -> Row:
     """Evaluate each suite independently and record hashes of the scored files."""
-    from .io import digest
-
     paths = {name: Path(folder) for name, folder in named(args.system).items()}
     if len({p.resolve() for p in paths.values()}) != len(paths):
         raise ValueError("Duplicate system directory")
@@ -280,7 +415,16 @@ def evaluate(args: argparse.Namespace) -> Row:
     ensembles = {k: v.split(",") for k, v in named(args.ensemble).items()}
     if args.retrieval and (seeds or ensembles or args.pareto):
         raise ValueError("Reader combinations cannot be used with retrieval")
-    successors = json.loads(args.successors.read_bytes()) if args.successors else {}
+    full = getattr(args, "s2_gap_full", None)
+    successors = {}
+    if args.successors:
+        check_input(args.successors)
+        source = json.loads(args.successors.read_bytes())
+        if not isinstance(source, dict):
+            raise ValueError("Expected a resolved successor map")
+        successors = source.get("successor", source)
+        if not isinstance(successors, dict) or any(not isinstance(v, str) or not v for v in successors.values()):
+            raise ValueError("Expected a resolved successor map")
     report: Row = {
         "tau": TAU,
         "draws": DRAWS,
@@ -293,18 +437,23 @@ def evaluate(args: argparse.Namespace) -> Row:
         "sha256": {},
         "suites": {},
     }
-    for part in SUITES:
-        data = suite(args.bench, part)
+    if args.successors:
+        report["successors_sha256"] = digest(args.successors)
+    if full is not None:
+        report["s2_gap_full_sha256"] = digest(full)
+    parts = (*SUITES, "s2_gap_full") if full is not None else SUITES
+    for part in parts:
+        data = suite(args.bench, part, full=full)
         files = {name: p / f"{part}.jsonl" for name, p in paths.items()}
         report["sha256"][part] = {name: digest(path) for name, path in files.items()}
         if args.retrieval:
-            scores = {
-                name: retrieval(data.gold, aligned(data.gold, path), successors.get("successor", successors))
-                for name, path in files.items()
-            }
+            scores = {name: retrieval(data.gold, aligned(data.gold, path), successors) for name, path in files.items()}
         else:
-            scores = readers(data.gold, files, ensembles, args.pareto)
-        report["suites"][part] = summarize(data, scores, pairs, seeds)
+            scores = readers(data.gold, files, ensembles, args.pareto, successors=successors)
+        cells = summarize(data, scores, pairs, seeds)
+        if part == "old_test":
+            cells["micro"] = cells["all"]
+        report["suites"][part] = cells
     if args.gate_b:
         pair = "-".join(args.gate_b)
         old = report["suites"]["old_test"]["all"]["complete@8"]["pairs"][pair]
@@ -323,7 +472,10 @@ def main() -> None:
     parser.add_argument("--seeds", action="append", default=[], metavar="NAME=S1,S2,S3")
     parser.add_argument("--pareto", nargs=3, metavar=("MM", "Q1", "Q2"))
     parser.add_argument("--retrieval", action="store_true")
-    parser.add_argument("--successors", type=Path)
+    parser.add_argument("--successors", type=Path, help="Resolved ROR successor map for all metrics")
+    parser.add_argument(
+        "--s2-gap-full", type=Path, metavar="GOLD_JSONL", help="Add the 1,945-row S2 development extension"
+    )
     parser.add_argument("--gate-b", nargs=2, metavar=("RETR5_RR", "RETR4"))
     args = parser.parse_args()
     if args.out.exists():

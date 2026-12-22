@@ -16,6 +16,7 @@ RETRIEVER_BASE = "models/specter3-base"
 MM_BASE = "models/mmBERT-base"
 QWEN_BASE = "models/Qwen3-1.7B-Base"
 QWEN_WEIGHTS = ("qwen.pt", "qwen2.pt")
+LOCKED = {"tau": TAU, "cards": f"qcards@{CARD_TOKENS}", "retriever_precision": "fp32+bf16"}
 
 
 def _object(pairs: list[tuple[str, object]]) -> Row:
@@ -27,7 +28,8 @@ def _object(pairs: list[tuple[str, object]]) -> Row:
     return result
 
 
-def _read(path: Path) -> Row:
+def read_json(path: Path) -> Row:
+    """Read an unambiguous local JSON object before interpreting its fields."""
     check_input(path)
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Expected a local file: {path}")
@@ -57,7 +59,7 @@ def _verify_files(root: Path, files: Row, required: set[str]) -> None:
             raise ValueError(f"SHA-256 mismatch: {name}")
     for name, path in paths.items():
         if name.startswith("models/") and name.endswith(".index.json"):
-            shards = _read(path).get("weight_map")
+            shards = read_json(path).get("weight_map")
             if (
                 not isinstance(shards, dict)
                 or not shards
@@ -78,18 +80,28 @@ class Bundle:
     temperatures: dict[str, float]
 
 
+def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
+    """Require explicit, positive, finite temperatures for all selected final stages."""
+    if not isinstance(temperatures, dict) or not stages.issubset(temperatures):
+        raise ValueError(f"Missing temperatures for {sorted(stages)}")
+    for stage, temperature in temperatures.items():
+        if type(temperature) not in (int, float) or not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError(f"Invalid temperature for {stage}")
+    return temperatures
+
+
 def verify(root: Path, preset: str, *, manifest_sha256: str | None, ror_version: str | None) -> Bundle:
     """Check the complete inventory, the requested preset and the nested ROR release."""
     if preset not in QWEN_COUNTS:
         raise ValueError(f"Unknown preset: {preset}")
     path = root / "manifest.json"
-    manifest = _read(path)
+    manifest = read_json(path)
     if manifest_sha256 is not None and digest(path) != manifest_sha256:
         raise ValueError("Manifest SHA-256 mismatch")
     version = manifest.get("ror_version")
     if not isinstance(version, str) or not version.strip() or (ror_version is not None and version != ror_version):
         raise ValueError("Missing or unexpected ror_version")
-    for key, value in (("tau", TAU), ("cards", f"qcards@{CARD_TOKENS}"), ("retriever_precision", "fp32+bf16")):
+    for key, value in LOCKED.items():
         if manifest.get(key) != value:
             raise ValueError(f"Expected {key}={value}")
 
@@ -107,18 +119,13 @@ def verify(root: Path, preset: str, *, manifest_sha256: str | None, ror_version:
         stages.add("qwen_pair" if count == 2 else "qwen")
     for base in bases:
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
-    temperatures = manifest.get("temperatures")
-    if not isinstance(temperatures, dict) or not stages.issubset(temperatures):
-        raise ValueError(f"Missing temperatures for {preset}")
-    for stage, temperature in temperatures.items():
-        if type(temperature) not in (int, float) or not math.isfinite(temperature) or temperature <= 0:
-            raise ValueError(f"Invalid temperature for {stage}")
+    temperatures = validate_temperatures(manifest.get("temperatures"), stages)
 
     files = manifest.get("files", {})
     _verify_files(root, files, required)
     if count == 2 and files["qwen.pt"] == files["qwen2.pt"]:
         raise ValueError("Accurate requires two distinct Qwen checkpoints")
-    release = _read(root / "registry/manifest.json")
+    release = read_json(root / "registry/manifest.json")
     if release.get("ror_version") != version:
         raise ValueError("Registry ror_version mismatch")
     if release.get("checkpoint_sha256") != files["retriever.pt"]:

@@ -23,7 +23,20 @@ The default device is CUDA when available and CPU otherwise. Specify `device="cp
 
 ## Local bundle
 
-Build the registry with the [release workflow](V2_PIPELINE.md). Copy model snapshots into the bundle as ordinary files, including `config.json`, `tokenizer.json` and tokenizer settings. Qwen adapters also require the original local base weights. Keep the bundle immutable during use.
+Build the registry with the [offline release workflow](V2_PIPELINE.md). Use the SHA-256 from retriever certification as an independent pin. The exporter checks both the checkpoint and the registry against it. Export to a new directory on the same machine as the three original model snapshots.
+
+```bash
+python -m s2aff.v2.export --models "$M" --bench "$B" \
+  --retriever "$RETR" --retriever-sha256 "$CERTIFIED_SHA256" --release "$RELEASE" \
+  --mm "$MM" --qwen "$Q1" --qwen "$Q2" --temperatures "$TEMPERATURES" \
+  --device cuda --out "$BUNDLE"
+```
+
+`MM` is a full mmBERT checkpoint. Supply one or two distinct Qwen LoRA checkpoints in seed order. Omit the second `--qwen` for a bundle without `accurate`. `TEMPERATURES` points to a JSON object with positive fitted values for `mmbert` and `qwen`, plus `qwen_pair` for two adapters. See [probability calibration](#probability-calibration).
+
+The exporter draws 200 rows from `$B/v2/data/t2_dev.jsonl` with seed 0. It retrieves 12 candidates per row with `+rr` once and reuses those lists throughout. Each adapter is merged in fp32. The saved encoder is fp16 and the classification head stays fp32. The check compares the unmerged fp16 reader with the reloaded bundle reader, including the mean of the two readers when supplied. **Any changed answer at 0.50 blocks publication.** CUDA is the default. An explicit `--device cpu` runs fp16 on CPU for local fixtures and records that device. Use the target GPU for release verification.
+
+The CLI prints the manifest SHA-256, ROR version, sample digest, device, adapter hashes, flip counts and maximum probability changes. It verifies the staged inventory before renaming the directory. The bundle contains tokenizer and configuration files, with all serving weights in the top-level checkpoints. It excludes the original adapters, base model weight files and sampled data. Keep the published directory immutable.
 
 ```text
 bundle/
@@ -51,35 +64,9 @@ All presets use the fp32 SPECTER3 retriever with bf16 CUDA autocast and `+rr` se
 | `accurate` | `mmbert.pt`, `qwen.pt`, `qwen2.pt` | mmBERT or the mean of two distinct Qwen readers on 12 candidates | `mmbert`, `qwen_pair` |
 | `single_qwen` | `qwen.pt` | One Qwen on 12 candidates | `qwen` |
 
-Use the following function on trusted, staged artifacts to write the root manifest. It includes SHA-256 for every file except itself, including the nested release manifest, tokenizers and weight shards. The release must bind the same retriever, index, rich table, ROR version and record count. The loader rejects unlisted files, missing files, links, incompatible metadata and checksum failures before serving. Only readers used by the preset are loaded.
+The root manifest binds `ror_version`, `tau=0.50`, `cards=qcards@64`, `retriever_precision=fp32+bf16` and a SHA-256 for every other file, including the nested registry manifest. The release binds the same retriever, index, rich table, version and record count. The loader rejects unlisted files, missing files, links, incompatible metadata and checksum failures before serving. Only readers used by the preset are loaded.
 
-```python
-import json
-from pathlib import Path
-
-from s2aff.v2.io import digest
-
-
-def write_manifest(root: Path, temperatures: dict[str, float]) -> str:
-    release = json.loads((root / "registry/manifest.json").read_bytes())
-    path = root / "manifest.json"
-    manifest = {
-        "ror_version": release["ror_version"],
-        "tau": 0.50,
-        "cards": "qcards@64",
-        "retriever_precision": "fp32+bf16",
-        "temperatures": temperatures,
-        "files": {
-            file.relative_to(root).as_posix(): digest(file)
-            for file in sorted(root.rglob("*"))
-            if file.is_file() and file != path
-        },
-    }
-    path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf8")
-    return digest(path)
-```
-
-Keep the returned digest outside the bundle and pass it as `manifest_sha256=` to pin the trusted root. Optionally pass `ror_version=` to require a specific release. Without an external pin, local checks establish internal consistency only. Models are loaded locally with remote code disabled.
+Keep the printed manifest digest outside the bundle and pass it as `manifest_sha256=` to pin the trusted root. Optionally pass `ror_version=` to require a specific release. Without an external pin, local checks establish internal consistency only. Models are loaded locally with remote code disabled.
 
 ### Probability calibration
 

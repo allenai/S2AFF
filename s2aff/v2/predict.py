@@ -18,6 +18,12 @@ from .provenance import SUITES
 from .reader import MMBERT, QWEN, Reader, Scorer
 
 
+def fp16_qwen(base: Path, table: qcards.Table, checkpoint: Path, device: str, *, merge: bool) -> Scorer:
+    """Use the serving encoder precision, fp32 head and Qwen token budget for merge checks."""
+    reader, builder = Reader.load(QWEN, base, table, checkpoint, merge=merge)
+    return Scorer(reader, builder, device, fp16=True, budget=1024, size=8)
+
+
 def load_scorer(
     model: str,
     base: Path,
@@ -29,10 +35,12 @@ def load_scorer(
     live: bool = False,
 ) -> Scorer:
     """Use identical CUDA shapes for the offline reference and the live service."""
-    reader, builder = Reader.load(model, base, table, checkpoint, merge=merge)
     cuda = torch.device(device).type == "cuda"
+    if cuda and model == QWEN:
+        return fp16_qwen(base, table, checkpoint, device, merge=merge)
+    reader, builder = Reader.load(model, base, table, checkpoint, merge=merge)
     if cuda:
-        budget, size = (1024, 8) if model == QWEN else (4096, 16)
+        budget, size = 4096, 16
     else:
         budget, size = (16384, 64) if live else (4096, 8)
     return Scorer(reader, builder, device, fp16=cuda, budget=budget, size=size)
@@ -73,6 +81,17 @@ def verify_merge(base: Path, checkpoint: Path, table: qcards.Table, data: list[R
 
     before = run(False)
     after = run(True)
+    return merge_parity(before, after) | {"seed": 0, "gpu": torch.cuda.get_device_name()}
+
+
+def merge_parity(before: list[Prediction], after: list[Prediction]) -> Row:
+    """Measure the effect of merging on exactly 200 aligned K=12 serving predictions."""
+    if (
+        len(before) != 200
+        or len(after) != 200
+        or any(a.candidates != b.candidates or len(a.candidates) != QWEN_K for a, b in zip(before, after, strict=True))
+    ):
+        raise ValueError("Expected 200 aligned Qwen candidate lists at K=12")
     flips = sum(a.answer != b.answer for a, b in zip(before, after, strict=True))
     diff = max(
         abs(x - y)
@@ -80,13 +99,11 @@ def verify_merge(base: Path, checkpoint: Path, table: qcards.Table, data: list[R
         for x, y in zip(a.probabilities, b.probabilities, strict=True)
     )
     return {
-        "rows": len(data),
-        "seed": 0,
+        "rows": len(before),
         "flips": flips,
         "max_probability_delta": diff,
         "merge": "fp32",
         "serving": "fp16",
-        "gpu": torch.cuda.get_device_name(),
     }
 
 

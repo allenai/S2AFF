@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 import update_ror
-from s2aff.v2 import qcards
+from s2aff.v2 import adapters, qcards
 from s2aff.v2.io import digest
 from s2aff.v2.reader import MMBERT, QWEN, Reader
 from s2aff.v2.retriever import Retriever
@@ -110,3 +110,29 @@ def build_bundle(work: Path) -> Path:
         torch.save({"config": config, "model": reader.state_dict()}, root / f"{name}.pt")
     write_manifest(root)
     return root
+
+
+def make_adapter(root: Path, dest: Path, seed: int) -> None:
+    """Create a deterministic rank-32 adapter with nonconstant output scores."""
+    weights = root / "qwen.pt"
+    table = qcards.Table(root / "registry/ror_rich.jsonl")
+    reader, _ = Reader.load(QWEN, root / "models/Qwen3-1.7B-Base", table, weights)
+    generator = torch.Generator().manual_seed(seed)
+    adapters.apply(reader)
+    with torch.no_grad():
+        reader.head.weight.normal_(0, 0.025, generator=generator)
+        for layer in reader.modules():
+            if isinstance(layer, adapters.LoRALinear):
+                layer.lora_A.normal_(0, 0.025, generator=generator)
+                layer.lora_B.normal_(0, 0.01, generator=generator)
+    config = {
+        "model": QWEN,
+        "readout": "slots",
+        "cards": "qcards",
+        "card_tokens": 64,
+        "adapter": "lora",
+        "adapter_rank": adapters.RANK,
+        "adapter_alpha": adapters.ALPHA,
+        "adapter_dropout": adapters.DROPOUT,
+    }
+    torch.save({"config": config, "adapter": adapters.trainable_state(reader)}, dest)

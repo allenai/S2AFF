@@ -15,11 +15,12 @@ uv lock --check
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 export S2AFF_ROR_VERSION=v2.15-2026-10-20
 export S2AFF_BENCH="$B" S2AFF_SNAPSHOTS="$M"
-python -m pytest -q tests/test_v2_*.py
-S2AFF_PIPELINE=rust python -m pytest --run-requires-models -q
+UNSEALED=--deselect=tests/test_v2_provenance.py::test_all_splits_zero_overlap
+python -m pytest -q tests/test_v2_*.py "$UNSEALED"
+S2AFF_PIPELINE=rust python -m pytest --run-requires-models -q "$UNSEALED"
 ```
 
-The integration tests use the pinned benchmark, pre-downloaded tokenizers and archived predictions. Without `S2AFF_BENCH`, CI runs the portable fixtures. The full legacy suite also needs the v0.300 model files. The reference-card test compares SHA-256 digests of ordered UTF-8 cards, token sequences and readout positions on a seed-0 sample of 100 `t2_dev` rows for each reader.
+These commands exclude the intake audit that reads sealed inputs. The integration tests use the pinned benchmark, pre-downloaded tokenizers and archived predictions. Without `S2AFF_BENCH`, CI runs the portable fixtures. The full legacy suite also needs the v0.300 model files. The reference-card test compares SHA-256 digests of ordered UTF-8 cards, token sequences and readout positions on a seed-0 sample of 100 `t2_dev` rows for each reader.
 
 ## Registry refresh
 
@@ -125,4 +126,29 @@ For `fast` omit Qwen. For `accurate` add the second `--qwen` checkpoint and outp
 
 For [CUDA graph measurements](V2_SERVING.md#measuring-cuda-graphs), add `--cuda-graphs` to the same `bench` command and use a fresh output directory. The flag compares live eager and graph outputs for every measured row and records successful captures per encoder. The eager reference and graph warm-up run outside the timed passes. A difference in any ranked list, answer, route or probability fails graph parity.
 
-All decisions use a fixed probability threshold of 0.50. Both cascades route rows when any fast-reader probability lies in the open interval (0.02, 0.98). The accurate preset averages aligned probabilities before thresholding. Exact answers include every required record and no records outside the required and optional sets. Paired intervals use 2,000 bootstrap draws with seed 0. The `old_test` macro weights its 11 sources equally and resamples within each source. Three-seed summaries include sample SD and can be paired by name. Baseline JSONL files can supply `id` and `ror_ids` instead of candidate probabilities.
+All decisions use a fixed probability threshold of 0.50. Both cascades route rows when any fast-reader probability lies in the open interval (0.02, 0.98). The accurate preset averages aligned probabilities before thresholding.
+
+### Gate 1 slice report
+
+Supply a directory per system with `old_test.jsonl`, `t2_dev.jsonl`, `prod_dev.jsonl` and `s2_gap_dev.jsonl`. For a baseline, each row can contain just `id` and `ror_ids`. Reader combinations need the ordered candidates and probabilities. Every prediction file must match the suite's unique IDs exactly. Compare systems with repeated `--pair LEFT RIGHT` arguments.
+
+```bash
+python -m s2aff.v2.eval --bench "$B" --successors "$B/inputs/ror_maps.json" \
+  --system candidate="$CANDIDATE" --system baseline="$BASELINE" \
+  --pair candidate baseline --s2-gap-full "$S2_FULL_GOLD" --out "$REPORT"
+```
+
+The optional `--s2-gap-full` takes a development JSONL file with `_slice` on each row and requires `s2_gap_full.jsonl` in each system directory. Its `gold` rows must match the 1,817 adjudicated IDs, strings and required and optional sets. Omit the argument to score only the four standard suites. The optional `--successors` accepts the benchmark's `successor` field or a flat resolved map and applies it to both gold and predictions. The report includes SHA-256 hashes for supplied files.
+
+| Suite | Reported slices in addition to `all` |
+| --- | --- |
+| `old_test` | `micro` (alias of `all`), `macro`, one `src:<name>` for each of the 11 sources, `setpoint_nl` and `former` |
+| `t2_dev` and `prod_dev` | `kept` after adjudication |
+| `s2_gap_dev` | `pdf` (1,066), `metadata` (751), `non_latin` (616), `pdf_non_latin` (304), `long_pdf` (>200 characters, 62) and `multiline_pdf` (189) |
+| `s2_gap_full` | `gold` (1,817), `knowledge` (106) and `context_empty` (22) |
+
+Each reader slice reports `exact` and `link_f1` in percent. Exact Match requires every required ID and allows optional IDs. Link F1 pools distinct row–ROR links before computing `2TP / (2TP + FP + FN)`. Optional-only matches contribute no counts. A slice with no required or erroneous links scores 100. The `old_test` macro averages the 11 source scores equally for both metrics.
+
+Each pair reports left minus right in percentage points with a paired 95% percentile interval (2,000 draws, seed 0). Link F1 resamples the same whole rows for both systems and recomputes the ratio in every draw. Macro draws preserve each source's size. Three-seed summaries average the individual scores and report sample SD. An ensemble averages aligned probabilities before thresholding.
+
+After checkpoint selection, use the [bundle exporter](V2_SERVING.md#local-bundle) to check fp16 merge parity and create the local serving directory.

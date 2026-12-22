@@ -13,13 +13,13 @@ import pytest
 import torch
 import transformers
 from s2aff import S2AFFV2
-from s2aff.v2 import adapters, qcards, serving
+from s2aff.v2 import adapters, serving
 from s2aff.v2.api import AffiliationResult
 from s2aff.v2.cascade import PRESETS, Prediction
 from s2aff.v2.io import digest
-from s2aff.v2.reader import QWEN, Reader, Scorer
+from s2aff.v2.reader import Scorer
 from s2aff.v2.retriever import Index
-from v2_fixtures import TEXTS, VERSION, write_manifest
+from v2_fixtures import TEXTS, VERSION, make_adapter, write_manifest
 
 
 def test_public_imports_are_lightweight():
@@ -186,27 +186,7 @@ def test_public_cuda_graphs_reuse_and_cleanup(bundle):
 def test_adapter_and_nonconstant_scores(bundle, tmp_path, device):
     """Run a nontrivial LoRA merge through both live loading paths without training."""
     root = shutil.copytree(bundle, tmp_path / "adapter")
-    weights = root / "qwen.pt"
-    table = qcards.Table(root / "registry/ror_rich.jsonl")
-    reader, _ = Reader.load(QWEN, root / "models/Qwen3-1.7B-Base", table, weights)
-    generator = torch.Generator().manual_seed(20261216)
-    adapters.apply(reader)
-    with torch.no_grad():
-        reader.head.weight.normal_(0, 0.025, generator=generator)
-        for layer in reader.modules():
-            if isinstance(layer, adapters.LoRALinear):
-                layer.lora_B.normal_(0, 0.01, generator=generator)
-    config = {
-        "model": QWEN,
-        "readout": "slots",
-        "cards": "qcards",
-        "card_tokens": 64,
-        "adapter": "lora",
-        "adapter_rank": adapters.RANK,
-        "adapter_alpha": adapters.ALPHA,
-        "adapter_dropout": adapters.DROPOUT,
-    }
-    torch.save({"config": config, "adapter": adapters.trainable_state(reader)}, weights)
+    make_adapter(root, root / "qwen.pt", 20261216)
     write_manifest(root)
     texts = [*TEXTS, "South City " * 80, TEXTS[0]]
     with S2AFFV2.from_pretrained(root, "balanced", device=device) as eager:
