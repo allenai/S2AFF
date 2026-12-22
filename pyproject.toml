@@ -26,7 +26,8 @@ dependencies = [
   "camel-kenlm==2025.9.16",
   "hyperopt>=0.3",
   "lightgbm==4.6.0",
-  "torch>=2.6",
+  # Transformers 4.x imports DeBERTa with torch.jit.script, removed in Torch 2.16.
+  "torch>=2.6,<2.16",
   "pydantic",
   "pytest",
   "pytest-cov",

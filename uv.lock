@@ -2459,7 +2459,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "simpletransformers", specifier = ">=0.70.5" },
     { name = "text-unidecode" },
-    { name = "torch", specifier = ">=2.6", index = "https://download.pytorch.org/whl/cu126" },
+    { name = "torch", specifier = ">=2.6,<2.16", index = "https://download.pytorch.org/whl/cu126" },
     { name = "transformers", specifier = ">=4.57.6,<5" },
 ]
 provides-extras = ["rust"]
