@@ -9,10 +9,13 @@ import random
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
-from s2aff.v2 import SEED, h2, pseudo, qcards, train_reader, train_retriever, training
+import transformers
+from s2aff.v2 import SEED, h2, pseudo, qcards, serving, train_reader, train_retriever, training
+from s2aff.v2._batching import fixed_batches
 from s2aff.v2.cascade import Prediction
 from s2aff.v2.data import load_clean, training_data
 from s2aff.v2.io import digest, rows, write_rows
@@ -179,6 +182,9 @@ def test_fixed_scoring_preserves_positions_and_decisions(tiny, tmp_path, name):
     texts = ["North University"] * 9 + ["South University", "City " * 80, "North University"]
     lists = [IDS[:8]] * 9 + [IDS[:12], IDS[:8], IDS[:8]]
     expected = scorer.score(texts, lists)
+    with patch("torch.cuda.Stream", side_effect=AssertionError), serving.cuda_graphs(scorer):
+        assert scorer._graphs is None
+        assert scorer.score(texts, lists) == expected
     scorer._fixed_shapes = True
     scores = scorer.score(texts, lists)
     for i in (0, 8, 9, 10, 11):
@@ -186,6 +192,79 @@ def test_fixed_scoring_preserves_positions_and_decisions(tiny, tmp_path, name):
     assert [len(x) for x in scores] == [len(ids) for ids in lists]
     assert all(x == pytest.approx(y, abs=1e-5) for x, y in zip(scores, expected, strict=True))
     assert scores == scorer.score(texts[::-1], lists[::-1])[::-1]
+
+
+@pytest.mark.parametrize(
+    ("allowed", "multiple", "budget", "size"),
+    [(serving._QUERIES, 32, 2048, 64), (serving._MMBERT, 64, 4096, 16), (serving._QWEN, 64, 1024, 8)],
+)
+def test_capture_budget_matches_serving_buckets(allowed, multiple, budget, size):
+    lengths = [(i * multiple - 1, 1) for i in range(1, 17)]
+    buckets = fixed_batches(lengths, multiple=multiple, budget=budget, size=size)
+    assert len(allowed) == 16
+    assert allowed == {(height, width) for _, height, width in buckets}
+
+
+@pytest.mark.skipif(transformers.__version__ != "4.57.6", reason="Version-specific SDPA mask contract")
+@pytest.mark.parametrize("name", [MMBERT, QWEN])
+@torch.inference_mode()
+def test_graph_masks_match_transformers(tiny, tmp_path, name):
+    if name == MMBERT:
+        snapshot(tmp_path / name, name)
+    model, _ = Reader.load(name, tmp_path / name, qcards.Table(tiny.rich))
+    encoder = model.eval().encoder
+    ids = torch.randint(1, 8, (3, 192))
+    mask = torch.arange(192) < torch.tensor([17, 101, 191])[:, None]
+    if isinstance(encoder, ModernBertModel):
+        full, local = serving._modern_masks(mask, encoder.dtype, encoder.config.local_attention)
+        reference = encoder._update_attention_mask(mask, output_attentions=False)
+        assert torch.equal(full, reference[0]) and torch.equal(local, reference[1])
+        assert not torch.equal(full, local)
+    else:
+        assert isinstance(encoder, Qwen3Model)
+    eager = encoder(input_ids=ids, attention_mask=mask).last_hidden_state
+    assert torch.equal(serving._fixed_hidden(encoder, ids, mask), eager)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")
+@pytest.mark.parametrize("name", [MMBERT, QWEN])
+@torch.inference_mode()
+def test_cuda_reader_replays_private_buffers_and_falls_back(tiny, tmp_path, name):
+    if name == MMBERT:
+        snapshot(tmp_path / name, name)
+    model, builder = Reader.load(name, tmp_path / name, qcards.Table(tiny.rich))
+    budget, size, k = (1024, 8, 12) if name == QWEN else (4096, 16, 8)
+    scorer = Scorer(model, builder, "cuda", budget=budget, size=size)
+    texts = ["North", "City South", "University City " * 50, "North"]
+    lists = [IDS[:k], IDS[2 : k + 2], IDS[3 : k + 3], IDS[:k]]
+    expected = scorer.score(texts, lists)
+    overflow = ["South " * 1100]
+    long_expected = scorer.score(overflow, lists[:1])
+    # The full 1024-token case must take the causal all-valid eager kernel.
+    full = [ListInput(0, [4] * 1024, [1023], [1], [1])]
+    full_expected = model._logits(full, 1024)
+    with serving.cuda_graphs(scorer):
+        cache = scorer._graphs
+        assert cache is not None
+        assert torch.equal(model._logits(full, 1024, cache), full_expected)
+        assert scorer.score(overflow, lists[:1]) == long_expected and not cache._cache
+        assert scorer.score(texts, lists) == expected
+        assert cache._cache and all(entry is not None for entry in cache._cache.values())
+        assert scorer.score(texts[::-1], lists[::-1]) == expected[::-1]
+        assert [scorer.score([s], [c])[0] for s, c in zip(texts, lists, strict=True)] == expected
+        assert cache._cache.keys() <= (serving._QWEN if name == QWEN else serving._MMBERT)
+        shape, entry = next(iter(cache._cache.items()))
+        assert entry is not None
+        replayed = cache.replay(model.encoder, entry.ids.clone(), entry.mask.clone())
+        assert replayed is not None and replayed.data_ptr() != entry.output.data_ptr()
+        saved = replayed.clone()
+        changed = cache.replay(model.encoder, torch.ones_like(entry.ids), entry.mask.clone())
+        assert changed is not None and not torch.equal(changed, saved)
+        assert torch.equal(replayed, saved)
+        assert cache.replay(model.encoder, entry.ids[:1, :17], entry.mask[:1, :17]) is None
+        assert cache._cache[shape] is entry
+    assert scorer._graphs is None and cache._closed and not cache._cache
+    assert scorer.score(texts, lists) == expected
 
 
 def test_clean_trainer_boundaries(tiny):

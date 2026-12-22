@@ -1,0 +1,197 @@
+"""Opt-in CUDA graph replay for fixed-shape, immutable v2 serving encoders."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from threading import Lock
+from typing import TYPE_CHECKING
+
+import torch
+import transformers
+from torch import Tensor, nn
+
+if TYPE_CHECKING:
+    from transformers import ModernBertModel, Qwen3Model
+
+    from .reader import Scorer
+    from .retriever import Index
+
+_LOG = logging.getLogger(__name__)
+# PyTorch permits only one capture at a time in a process. Replays use per-model streams.
+_CAPTURE = Lock()
+
+
+def _shapes(step: int, limit: int, budget: int, size: int) -> frozenset[tuple[int, int]]:
+    return frozenset((min(size, budget // width), width) for width in range(step, limit + 1, step))
+
+
+# Only the deployed buckets are eligible. Longer reader inputs still run, without truncation.
+_QUERIES = _shapes(32, 512, 2048, 64)
+_MMBERT = _shapes(64, 1024, 4096, 16)
+_QWEN = _shapes(64, 1024, 1024, 8)
+
+
+def _modern_masks(mask: Tensor, dtype: torch.dtype, window: int) -> tuple[Tensor, Tensor]:
+    """Transformers 4.57.6 ModernBERT SDPA masks, with all construction on the input device."""
+    width = mask.shape[1]
+    positions = torch.arange(width, device=mask.device)
+    outside = (positions[:, None] - positions[None, :]).abs() > window // 2
+    blocked = torch.finfo(dtype).min
+    full = torch.zeros((len(mask), 1, width, width), dtype=dtype, device=mask.device)
+    full.masked_fill_(~mask[:, None, None, :], blocked)
+    return full, full.masked_fill(outside, blocked)
+
+
+def _fixed_hidden(encoder: ModernBertModel | Qwen3Model, ids: Tensor, mask: Tensor) -> Tensor:
+    """Avoid data-dependent mask selection and the CPU window copy during capture."""
+    width = ids.shape[1]
+    if isinstance(encoder, transformers.Qwen3Model):
+        causal = torch.ones((width, width), device=ids.device, dtype=torch.bool).tril_()
+        return encoder(input_ids=ids, attention_mask=causal & mask[:, None, None, :]).last_hidden_state
+
+    # Mirror the SDPA-only branch, including its normal choice of embedding and MLP kernels.
+    encoder._maybe_set_compile()
+    full, local = _modern_masks(mask, encoder.dtype, encoder.config.local_attention)
+    positions = torch.arange(width, device=ids.device).unsqueeze(0)
+    hidden = encoder.embeddings(input_ids=ids)
+    for layer in encoder.layers:
+        hidden = layer(hidden, attention_mask=full, sliding_window_mask=local, position_ids=positions)[0]
+    return encoder.final_norm(hidden)
+
+
+@dataclass
+class _Replay:
+    ids: Tensor
+    mask: Tensor
+    graph: torch.cuda.CUDAGraph
+    output: Tensor
+
+    def run(self, ids: Tensor, mask: Tensor) -> Tensor:
+        self.ids.copy_(ids)
+        self.mask.copy_(mask)
+        self.graph.replay()
+        return self.output.clone()
+
+
+class _EncoderGraphs:
+    """One immutable encoder, device, precision and padded mask convention per cache."""
+
+    def __init__(
+        self, encoder: ModernBertModel | Qwen3Model, shapes: frozenset[tuple[int, int]], *, retrieval: bool
+    ) -> None:
+        self._encoder = encoder
+        self._shapes = shapes
+        self._retrieval = retrieval
+        weight = next(encoder.parameters())
+        self._device = weight.device
+        self._dtype = weight.dtype
+        self._stream = torch.cuda.Stream(device=self._device)
+        self._lock = Lock()
+        self._cache: dict[tuple[int, int], _Replay | None] = {}
+        self._closed = False
+
+    def close(self) -> None:
+        """Finish outstanding copies before releasing storage or replacing weights."""
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._stream.synchronize()
+                self._cache.clear()
+
+    def _capture(self, ids: Tensor, mask: Tensor) -> _Replay:
+        static_ids, static_mask = ids.clone(), mask.clone()
+        # A cached bf16 copy of an fp32 master can be freed after capture, leaving a dangling pointer.
+        with _CAPTURE, torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._retrieval, cache_enabled=False):
+            for _ in range(2):
+                _fixed_hidden(self._encoder, static_ids, static_mask)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=self._stream):
+                output = _fixed_hidden(self._encoder, static_ids, static_mask)
+        return _Replay(static_ids, static_mask, graph, output)
+
+    def replay(self, encoder: nn.Module, ids: Tensor, mask: Tensor) -> Tensor | None:
+        """Return an independent hidden state or ask the caller to use eager inference."""
+        shape = (ids.shape[0], ids.shape[1])
+        if (
+            encoder is not self._encoder
+            or encoder.training
+            or next(encoder.parameters()).dtype != self._dtype
+            or not torch.is_inference_mode_enabled()
+            or ids.device != self._device
+            or shape not in self._shapes
+        ):
+            return None
+        with self._lock, torch.cuda.device(self._device):
+            if self._closed or torch.cuda.is_current_stream_capturing():
+                return None
+            if shape in self._cache and self._cache[shape] is None:
+                return None
+            # A Python lock alone does not order asynchronous copies from different CUDA streams.
+            caller = torch.cuda.current_stream()
+            self._stream.wait_stream(caller)
+            with torch.cuda.stream(self._stream):
+                if shape not in self._cache:
+                    try:
+                        self._cache[shape] = self._capture(ids, mask)
+                    except RuntimeError as error:
+                        # Negative cache entries are subject to the same finite shape bound.
+                        _LOG.warning("CUDA graph capture failed for %s, using eager inference (%s)", shape, error)
+                        self._cache[shape] = None
+                entry = self._cache[shape]
+                result = entry.run(ids, mask) if entry is not None else None
+            caller.wait_stream(self._stream)
+            if result is not None:
+                result.record_stream(caller)
+            return result
+
+
+def _for_stage(stage: Index | Scorer) -> _EncoderGraphs | None:
+    from .adapters import LoRALinear
+    from .retriever import Index
+
+    if not stage._fixed_shapes or transformers.__version__ != "4.57.6":
+        return None
+    retrieval = isinstance(stage, Index)
+    encoder = stage.model.encoder if retrieval else stage.reader.encoder
+    if isinstance(encoder, transformers.Qwen3Model):
+        if encoder.config.use_cache or encoder.has_sliding_layers or encoder.config.rope_scaling:
+            return None
+        if any(isinstance(layer, LoRALinear) for layer in encoder.modules()):
+            return None
+        shapes = _QUERIES if retrieval else _QWEN
+    elif isinstance(encoder, transformers.ModernBertModel) and not retrieval:
+        shapes = _MMBERT
+    else:
+        return None
+    if encoder.training or encoder.config._attn_implementation != "sdpa" or encoder.config.output_attentions:
+        return None
+    device = next(encoder.parameters()).device
+    dtype = torch.float32 if retrieval else torch.float16
+    if device.type != "cuda" or any(p.device != device or p.dtype != dtype for p in encoder.parameters()):
+        return None
+    return _EncoderGraphs(encoder, shapes, retrieval=retrieval)
+
+
+@contextmanager
+def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
+    """Temporarily enable graph replay on the supplied serving index and scorers.
+
+    Enter once before accepting requests and exit after draining them. Keep weights and
+    device placement fixed. Loading a state dict retires that encoder's graphs until the
+    next context. CPU, dynamic batches and unrecognized configurations stay eager.
+    """
+    with ExitStack() as stack:
+        for stage in stages:
+            if stage._graphs is not None:
+                raise RuntimeError("CUDA graphs already enabled on this stage")
+            graphs = _for_stage(stage)
+            if graphs is not None:
+                hook = graphs._encoder.register_load_state_dict_pre_hook(lambda *args, cache=graphs: cache.close())
+                stack.callback(hook.remove)
+                stack.callback(graphs.close)
+                stack.callback(setattr, stage, "_graphs", None)
+                stage._graphs = graphs
+        yield

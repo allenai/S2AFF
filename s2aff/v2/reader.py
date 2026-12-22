@@ -15,6 +15,7 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokeniz
 from . import CARD_TOKENS, LIST_SIZES, adapters, qcards
 from ._batching import fixed_batches
 from .io import Row, candidates
+from .serving import _EncoderGraphs
 
 MMBERT = "base"
 QWEN = "qwen3-1.7b"
@@ -183,7 +184,7 @@ class Reader(nn.Module):
         width = (max(len(x.tokens) for x in batch) + 7) // 8 * 8
         return self._logits(batch, width)
 
-    def _logits(self, batch: list[ListInput], width: int) -> Tensor:
+    def _logits(self, batch: list[ListInput], width: int, graphs: _EncoderGraphs | None = None) -> Tensor:
         lengths = np.array([len(x.tokens) for x in batch])
         ids = np.full((len(batch), width), self.pad, dtype=np.int64)
         for i, x in enumerate(batch):
@@ -191,10 +192,13 @@ class Reader(nn.Module):
         mask = np.arange(width) < lengths[:, None]
         device = self.head.weight.device
         positions = torch.tensor([i * width + j for i, x in enumerate(batch) for j in x.ends], device=device)
-        with torch.autocast("cuda", dtype=self.amp_dtype, enabled=self.training and device.type == "cuda"):
-            hidden = self.encoder(
-                input_ids=torch.from_numpy(ids).to(device), attention_mask=torch.from_numpy(mask).to(device)
-            ).last_hidden_state
+        tokens, attention = torch.from_numpy(ids).to(device), torch.from_numpy(mask).to(device)
+        hidden = None
+        if graphs is not None and not self.training and lengths[0] < width:
+            hidden = graphs.replay(self.encoder, tokens, attention)
+        if hidden is None:
+            with torch.autocast("cuda", dtype=self.amp_dtype, enabled=self.training and device.type == "cuda"):
+                hidden = self.encoder(input_ids=tokens, attention_mask=attention).last_hidden_state
         return self.head(hidden.flatten(0, 1).index_select(0, positions).float()).flatten()
 
     @classmethod
@@ -273,6 +277,7 @@ class Scorer:
         self.builder = builder
         self.budget, self.size = budget, size
         self._fixed_shapes = fp16 and self.reader.head.weight.is_cuda
+        self._graphs: _EncoderGraphs | None = None
 
     def _scores(self, inputs: Inputs) -> Iterator[tuple[list[ListInput], Tensor]]:
         if not self._fixed_shapes:
@@ -286,7 +291,7 @@ class Scorer:
         for group, height, width in fixed_batches(shapes, multiple=64, budget=self.budget, size=self.size):
             real = [items[i] for i in group]
             padded = real + [real[-1]] * (height - len(real))
-            values = self.reader._logits(padded, width).sigmoid()
+            values = self.reader._logits(padded, width, self._graphs).sigmoid()
             yield real, values[: len(real) * len(real[0].ends)]
 
     @torch.inference_mode()

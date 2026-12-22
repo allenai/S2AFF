@@ -18,6 +18,7 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokeniz
 
 from ._batching import fixed_batches
 from .io import Row, digest, rows, unique
+from .serving import _EncoderGraphs
 
 QUERY_LIMIT = 512
 CARD_LIMIT = 256
@@ -172,9 +173,14 @@ class Retriever(nn.Module):
 
     def forward(self, ids: Tensor, mask: Tensor) -> Tensor:
         """Last non-padding token, normalized in fp32 outside mixed precision."""
+        return self._vectors(ids, mask, None)
+
+    def _vectors(self, ids: Tensor, mask: Tensor, graphs: _EncoderGraphs | None) -> Tensor:
         self.check_precision()
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=ids.is_cuda):
-            hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
+        hidden = graphs.replay(self.encoder, ids, mask) if graphs is not None else None
+        if hidden is None:
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=ids.is_cuda):
+                hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
         last = mask.shape[1] - 1 - mask.flip(1).long().argmax(1)
         vectors = hidden[torch.arange(len(ids), device=ids.device), last].float()
         return F.normalize(vectors, dim=-1)
@@ -241,6 +247,7 @@ class Index:
         self.grid = grid or {}
         self.matrix = matrix.to(next(model.parameters()).device)
         self._fixed_shapes = self.matrix.is_cuda
+        self._graphs: _EncoderGraphs | None = None
 
     def written(self, text: str) -> Iterator[str]:
         """Prioritize explicit identifiers in text order, resolving withdrawn successors."""
@@ -315,7 +322,10 @@ class Index:
             ids = torch.tensor([seqs[i] + [self.model.pad] * (width - len(seqs[i])) for i in padded], device=device)
             lengths = torch.tensor([len(seqs[i]) for i in padded], device=device)
             mask = torch.arange(width, device=device) < lengths[:, None]
-            vectors[torch.tensor(group, device=device)] = self.model(ids, mask)[: len(group)]
+            # All-valid rows can select a different causal SDPA kernel. fixed_batches isolates them.
+            graphs = self._graphs if len(seqs[group[0]]) < width else None
+            encoded = self.model(ids, mask) if graphs is None else self.model._vectors(ids, mask, graphs)
+            vectors[torch.tensor(group, device=device)] = encoded[: len(group)]
         return vectors
 
     def _top(self, queries: Tensor, depth: int) -> list[list[int]]:
@@ -339,10 +349,14 @@ class Index:
             batch = texts[start : start + 256]
             parts = [segments(s) if rr else [] for s in batch]
             flat = [s for group in parts for s in group]
-            queries = self._queries(batch)
+            # Share the last partially filled fixed-shape bucket with segments.
+            # Keep the full-query prefix and the flat segment order for merge_rr.
+            combine = bool(flat) and self._fixed_shapes
+            encoded = self._queries([*batch, *flat] if combine else batch)
+            queries = encoded[: len(batch)] if combine else encoded
             hits = self._top(queries, depth)
             if flat:
-                vecs = self._queries(flat)
+                vecs = encoded[len(batch) :] if combine else self._queries(flat)
                 offset = 0
                 for i, group in enumerate(parts):
                     if group:
