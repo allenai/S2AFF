@@ -1,8 +1,21 @@
 import logging
 import os
 from functools import partial
+from typing import TYPE_CHECKING, cast
 
 from s2aff.flags import _normalize_pipeline
+
+if TYPE_CHECKING:
+    from s2aff.v2 import S2AFFV2 as S2AFFV2
+
+
+def __getattr__(name: str):
+    """Expose the optional neural pipeline without importing it for legacy calls."""
+    if name == "S2AFFV2":
+        from s2aff.v2 import S2AFFV2
+
+        return S2AFFV2
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Keep importing s2aff.v2 independent of the legacy model stack and S3 discovery.
@@ -330,6 +343,9 @@ class S2AFF:
                     stage1_candidates_list[i] = []
                     stage1_scores_list[i] = []
 
+            # Both lists are populated in pairs, including the empty rows above.
+            stage1_candidates_list = cast(list[list[str]], stage1_candidates_list)
+            stage1_scores_list = cast(list[list[float]], stage1_scores_list)
             indices_to_rerank = [
                 i
                 for i, m in enumerate(meta)

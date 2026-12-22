@@ -1,6 +1,6 @@
 # S2AFF v2 offline pipeline
 
-The research pipeline lives under `s2aff.v2`. The v0.300 entry point and TIMO interface retain their existing behavior. This branch does not publish models. Keep runs and data outside the package, for example under `scratch/`.
+The research pipeline lives under `s2aff.v2`. See [Serving v2](V2_SERVING.md) for the verified local bundle, Python API and opt-in multi-organization TIMO adapter. The v0.300 entry point and TIMO interface retain their existing behavior. This branch does not publish models. Keep runs and data outside the package, for example under `scratch/`.
 
 ## Environment and verification
 
@@ -82,7 +82,7 @@ The Gate B command exits unsuccessfully on a regression exceeding 0.05 points on
 
 ### Balanced S2 readers
 
-After Gate B, use the winning Qwen recipe from the final ablation and Arm 2 for mmBERT. The earlier `clean_no_s2` and `clean_h1_s2` commands remain available for reproducing the initial study. The amended training run uses seeds 20261216 and 20261217 and the original audited teacher pair.
+The H2 ablation selected Arm 2 for both Qwen and mmBERT. To reproduce it after Gate B, train each backbone on the rebuilt Arm 2 inputs with seeds 20261216 and 20261217. Run a 200-row GPU smoke first for each backbone by adding `--smoke 200` to its first seed and using a separate output directory. The earlier `clean_no_s2` and `clean_h1_s2` options are for historical reproduction.
 
 Build the balanced arms with the ablation data builder, the corrected hard pseudo-labels, certified cross-fit rankings and audited gold patches. Rank the additional S2 inputs with the full certified retriever and `+rr` before filtering the knowledge examples. Recheck all holdouts including the extended S2 development set and the blind hash guard. The arm file, `guard.json` and `provenance.json` go under `$H2/data`. Put the ID-only top-24 lists in matching row order under `$H2/xfit5_wdx`. The guard binds the arm, input gold, teacher output, ranking file and provenance to their SHA-256 digests.
 
@@ -92,9 +92,13 @@ python -m s2aff.v2.train_reader --clean-provenance --model base --base "$M/mmBER
   --arm "$ARM" --h2 "$H2/data/$ARM.jsonl" --bce-norm lists --seed 20261216 \
   --gold "$G" --pseudo "$P" --lists "$H2/xfit5_wdx/$ARM.jsonl" \
   --rich "$R/ror_rich.jsonl" --out "$MM16"
+python -m s2aff.v2.train_reader --clean-provenance --model qwen3-1.7b --base "$M/Qwen3-1.7B-Base" \
+  --arm "$ARM" --h2 "$H2/data/$ARM.jsonl" --bce-norm candidates --seed 20261216 \
+  --gold "$G" --pseudo "$P" --lists "$H2/xfit5_wdx/$ARM.jsonl" \
+  --rich "$R/ror_rich.jsonl" --out "$QW16"
 ```
 
-For Qwen use `--model qwen3-1.7b`, the Qwen snapshot and `--bce-norm candidates`. The balanced row weight scales the per-list mean for mmBERT and the candidate weights for Qwen. Optional links carry zero loss and former links have weight two. Training restores missing required targets before shuffling. Evaluation uses the retrieved lists as supplied.
+Repeat with seed 20261217 and fresh output directories. The balanced row weight scales the per-list mean for mmBERT and the candidate weights for Qwen. Optional links carry zero loss and former links have weight two. Training restores missing required targets before shuffling. Evaluation uses the retrieved lists as supplied.
 
 ## Evaluation and live parity
 
@@ -102,19 +106,23 @@ For Qwen use `--model qwen3-1.7b`, the Qwen snapshot and `--bce-norm candidates`
 
 CUDA inference groups requests by padded length, number of readouts and whether the attention mask contains padding. This keeps the GPU reduction shapes stable when the same string appears alone or in a batch. Queries use 32-token buckets with up to 2,048 tokens per group. Readers use 64-token buckets. Qwen groups have up to 8 lists and 1,024 tokens, mmBERT groups up to 16 lists and 4,096 tokens. A longer list runs alone. Partial groups repeat their last row internally and discard the extra outputs. Padding costs extra computation for small requests. The optimizer and passage index builder keep their original batching.
 
-Use the same software revision and GPU type for the saved and live paths when checking numerical agreement. Record any comparison to older rankings separately, since a different kernel or GPU can change scores near a decision threshold. Keep the original rankings with their training run.
+Use the same software revision and GPU type for the saved and live paths when checking numerical agreement. Independently regenerate the evaluation rankings on each target GPU before saving its offline reference. Keep the original Gate B rankings for model comparisons and report their differences from live rankings separately.
+
+The H2 commands below illustrate the checkpoint layout. Final checkpoint selection is pending Gate 1. To reproduce this run, set `MM` to seed 20261216's `model.weights.pt`. Set `Q1` and `Q2` to the two `reader.adapter.pt` files in seed order. Generate predictions for both Qwen seeds and both mmBERT seeds. Use the first mmBERT seed for routing and keep the second as a control.
 
 ```bash
 python -m s2aff.v2.predict --bench "$B" --model qwen3-1.7b --base "$M/Qwen3-1.7B-Base" \
   --checkpoint "$Q1" --rich "$RELEASE/ror_rich.jsonl" --lists "$EVAL5/rr" --out "$Q1_OUT"
-python -m s2aff.v2.eval --bench "$B" --system mm="$MM_OUT" --system q1="$Q1_OUT" \
-  --system q2="$Q2_OUT" --system q3="$Q3_OUT" --ensemble pair=q1,q2 \
-  --seeds mean=q1,q2,q3 --pareto mm q1 q2 --pair accurate balanced --out "$SCORES"
+python -m s2aff.v2.eval --bench "$B" --system mm="$MM_OUT" --system mm2="$MM2_OUT" \
+  --system q1="$Q1_OUT" --system q2="$Q2_OUT" --ensemble qpair=q1,q2 --ensemble mpair=mm,mm2 \
+  --pareto mm q1 q2 --pair accurate balanced --pair balanced fast --out "$SCORES"
 python -m s2aff.v2.bench --bench "$B" --preset balanced --retriever-base "$M/specter3-base" \
   --retriever "$RETR" --release "$RELEASE" --mm-base "$M/mmBERT-base" --mm "$MM" "$MM_OUT" \
   --qwen-base "$M/Qwen3-1.7B-Base" --qwen "$Q1" "$Q1_OUT" --out "$LIVE"
 ```
 
 For `fast` omit Qwen. For `accurate` add the second `--qwen` checkpoint and output pair. For `single_qwen` omit mmBERT. Use `--plain` with plain offline predictions. The full benchmark times three batched passes and one single-row pass over each suite, then checks at least 99.95% live/offline agreement and 100% batch-size agreement. `--smoke` checks 200 rows per suite and cannot certify full coverage.
+
+For [CUDA graph measurements](V2_SERVING.md#measuring-cuda-graphs), add `--cuda-graphs` to the same `bench` command and use a fresh output directory. The flag compares live eager and graph outputs for every measured row and records successful captures per encoder. The eager reference and graph warm-up run outside the timed passes. A difference in any ranked list, answer, route or probability fails graph parity.
 
 All decisions use a fixed probability threshold of 0.50. Both cascades route rows when any fast-reader probability lies in the open interval (0.02, 0.98). The accurate preset averages aligned probabilities before thresholding. Exact answers include every required record and no records outside the required and optional sets. Paired intervals use 2,000 bootstrap draws with seed 0. The `old_test` macro weights its 11 sources equally and resamples within each source. Three-seed summaries include sample SD and can be paired by name. Baseline JSONL files can supply `id` and `ror_ids` instead of candidate probabilities.

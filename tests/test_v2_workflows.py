@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -136,3 +139,84 @@ def test_evaluation_lists_include_validation(tmp_path, monkeypatch):
         for name in ("old_test", "t2_dev", "prod_dev", "s2_gap_dev", "validation"):
             path = args.out / directory / f"{name}.jsonl"
             assert list(rows(path)) == [{"id": "a", "candidates": IDS}]
+
+
+@pytest.mark.parametrize("fault", ["none", "probability", "rank", "routing", "fallback"])
+def test_cuda_graph_benchmark_cli(tmp_path, monkeypatch, fault):
+    """Exercise CLI routing and parity gates without timing a real evaluation suite."""
+    search, mm, qwen = Search(), Scores(0.3), Scores(0.99)
+    data = [{"id": "a", "string": "maybe"}, {"id": "b", "string": "none"}]
+    name = "fixture"
+    for role, scorer, k in (("mm", mm, 8), ("qw", qwen, 12)):
+        (tmp_path / role).mkdir()
+        records = [dict(r, candidates=IDS[:k]) for r in data]
+        predictions = predict.predict(scorer, records)
+        write_rows(
+            tmp_path / role / f"{name}.jsonl",
+            (predict.record(row["id"], p) for row, p in zip(data, predictions, strict=True)),
+        )
+    weight = tmp_path / "weights"
+    weight.write_bytes(b"fixture")
+    (tmp_path / "manifest.json").write_text("{}")
+    calls = []
+
+    @contextmanager
+    def graphs(*stages):
+        assert stages == (search, mm, qwen)
+        assert search.seen == ["maybe", "none"]
+        calls.append("start")
+        if fault == "probability":
+            qwen.confidence = 0.98
+        elif fault == "rank":
+            search.fold = 1
+        elif fault == "routing":
+            mm.confidence = 0.99
+        try:
+            yield
+        finally:
+            calls.append("end")
+
+    monkeypatch.setattr(bench, "SUITES", (name,))
+    monkeypatch.setattr(bench, "inputs", lambda *_: data)
+    monkeypatch.setattr(bench.Index, "load", lambda *_: search)
+    monkeypatch.setattr(bench.qcards, "Table", lambda *_: None)
+    monkeypatch.setattr(bench, "load_scorer", lambda role, *a, **kw: mm if role == bench.MMBERT else qwen)
+    monkeypatch.setattr(bench.serving, "cuda_graphs", graphs)
+    monkeypatch.setattr(bench.serving, "captured_shapes", lambda stage: int(fault != "fallback"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "test fixture")
+    for attr in (
+        "synchronize",
+        "reset_peak_memory_stats",
+        "memory_allocated",
+        "max_memory_allocated",
+        "max_memory_reserved",
+    ):
+        monkeypatch.setattr(torch.cuda, attr, lambda: 0)
+    out = tmp_path / "out"
+    argv = ["bench", "--cuda-graphs", "--out", str(out)]
+    for flag in ("bench", "retriever-base", "release", "mm-base", "qwen-base"):
+        argv.extend([f"--{flag}", str(tmp_path)])
+    argv.extend(["--retriever", str(weight), "--mm", str(weight), str(tmp_path / "mm")])
+    argv.extend(["--qwen", str(weight), str(tmp_path / "qw")])
+    monkeypatch.setattr(sys, "argv", argv)
+    if fault == "none":
+        bench.main()
+    else:
+        with pytest.raises(SystemExit, match="parity"):
+            bench.main()
+    assert calls == ["start", "end"]
+    report = json.loads((out / "benchmark.json").read_bytes())
+    assert report["cuda_graphs"] is True
+    timing = report["suites"][name]
+    assert timing["pass"] == (fault == "none")
+    assert set(timing["captured_shapes"]) == {"retriever", "mmbert", "qwen_1"}
+    assert timing["graph_vs_eager"] == timing["warmup_vs_eager"]
+    parity = timing["graph_vs_eager"]
+    assert parity["rows"] == 2
+    if fault == "probability":
+        assert parity["answers_equal"] == 2 and parity["probabilities_equal"] == 1
+    if fault == "routing":
+        assert parity["routing_equal"] == 1
+    if fault == "rank":
+        assert parity["lists_equal"] == 0

@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from . import HIGH, LOW, TAU
 
-PRESETS = ("fast", "balanced", "accurate", "single_qwen")
+Preset = Literal["fast", "balanced", "accurate", "single_qwen"]
+QWEN_COUNTS = {"fast": 0, "balanced": 1, "accurate": 2, "single_qwen": 1}
+PRESETS = tuple(QWEN_COUNTS)
 FAST_K = 8
 QWEN_K = 12
 
@@ -94,7 +96,7 @@ class Cascade:
             raise ValueError("Unknown preset")
         if preset != "single_qwen" and fast is None:
             raise ValueError("Missing mmBERT reader")
-        n = {"fast": 0, "balanced": 1, "accurate": 2, "single_qwen": 1}[preset]
+        n = QWEN_COUNTS[preset]
         if len(qwen) < n or (n == 2 and qwen[0] is qwen[1]):
             raise ValueError(f"{preset} requires {n} distinct Qwen readers")
         self.retriever = retriever

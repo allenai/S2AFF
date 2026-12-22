@@ -7,8 +7,6 @@ import json
 import math
 import random
 from collections import Counter
-from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -23,10 +21,8 @@ from s2aff.v2.provenance import COUNTS, SEALED
 from s2aff.v2.reader import MMBERT, QWEN, Inputs, ListInput, Reader, Scorer, sample_ids, steps
 from s2aff.v2.retriever import Index, Retriever, row_fold
 from s2aff.v2.ror_rich import build
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from tokenizers.pre_tokenizers import Whitespace
-from transformers import ModernBertConfig, ModernBertModel, PreTrainedTokenizerFast, Qwen3Config, Qwen3Model
+from transformers import ModernBertModel, Qwen3Model
+from v2_fixtures import snapshot
 
 IDS = [f"r{i}" for i in range(24)]
 
@@ -93,35 +89,6 @@ def test_agreement_confidence_and_ancestors():
         assert pseudo.label(r, q, q, ancestors) is None
     with pytest.raises(ValueError, match="align"):
         pseudo.label(r, p, Prediction(IDS[::-1], p.probabilities), ancestors)
-
-
-def snapshot(base: Path, model: str) -> None:
-    """Build a tiny local model with the same projection names as its production counterpart."""
-    torch.manual_seed(0)
-    vocab = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "North": 4, "City": 5, "University": 6, "South": 7}
-    tok = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
-    tok.pre_tokenizer = Whitespace()
-    fast = PreTrainedTokenizerFast(
-        tokenizer_object=tok, pad_token="[PAD]", unk_token="[UNK]", cls_token="[CLS]", sep_token="[SEP]"
-    )
-    fast.save_pretrained(base)
-    cfg: dict[str, Any] = {
-        "vocab_size": len(vocab),
-        "hidden_size": 32,
-        "intermediate_size": 64,
-        "num_attention_heads": 4,
-        "num_hidden_layers": 2,
-        "max_position_embeddings": 2048,
-        "pad_token_id": 0,
-        "bos_token_id": 2,
-        "eos_token_id": 3,
-    }
-    if model == QWEN:
-        Qwen3Model(Qwen3Config(**cfg, head_dim=8, num_key_value_heads=2, use_cache=False)).save_pretrained(base)
-    else:
-        ModernBertModel(
-            ModernBertConfig(**cfg, cls_token_id=2, sep_token_id=3, reference_compile=False)
-        ).save_pretrained(base)
 
 
 @pytest.fixture

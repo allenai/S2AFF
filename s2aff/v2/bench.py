@@ -12,13 +12,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import qcards
-from .cascade import PRESETS, Cascade, Prediction, offline
+from . import qcards, serving
+from .cascade import PRESETS, QWEN_COUNTS, Cascade, Prediction, offline
 from .eval import aligned, inputs, prediction
 from .io import Row, digest, write_rows
 from .predict import load_scorer, record
 from .provenance import SUITES
-from .reader import MMBERT, QWEN
+from .reader import MMBERT, QWEN, Scorer
 from .retriever import Index
 
 
@@ -42,17 +42,19 @@ def parity(a: Sequence[Prediction], b: Sequence[Prediction]) -> Row:
     """Count exact answer sets, including abstentions, and candidate-order agreement."""
     if not a:
         raise ValueError("Empty parity sample")
-    same = lists = routed = 0
+    same = lists = routed = probabilities = 0
     for left, right in zip(a, b, strict=True):
         same += set(left.answer) == set(right.answer)
         lists += left.candidates == right.candidates
         routed += left.routed == right.routed
+        probabilities += left.probabilities == right.probabilities
     return {
         "rows": len(a),
         "answers_equal": same,
         "answer_fraction": same / len(a),
         "lists_equal": lists,
         "routing_equal": routed,
+        "probabilities_equal": probabilities,
     }
 
 
@@ -62,7 +64,7 @@ def batch(pipeline: Cascade, texts: list[str]) -> list[Prediction]:
 
 
 def measure(
-    pipeline: Cascade, texts: list[str], reference: list[Prediction], repeats: int
+    pipeline: Cascade, texts: list[str], reference: list[Prediction], repeats: int, *, strict: bool = False
 ) -> tuple[list[Prediction], Row]:
     """Synchronize the GPU around each end-to-end call, including preparation and retrieval."""
     if not texts or len(reference) != len(texts) or repeats < 1:
@@ -82,6 +84,8 @@ def measure(
         rates.append(len(texts) / (time.perf_counter() - start))
         if len(texts) >= 2048:
             print(f"Batched pass {len(rates)}/{repeats} complete ({len(texts)} rows)", flush=True)
+        if strict and predictions and predictions != current:
+            raise ValueError("Nondeterministic graph predictions")
         if predictions and parity(predictions, current)["answers_equal"] != len(texts):
             raise ValueError("Nondeterministic repeated batched answers")
         predictions = current
@@ -108,13 +112,36 @@ def measure(
         "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
         "live_vs_offline": live,
         "batch1_vs_batch": one,
-        "pass": live["answers_equal"] * 2000 >= 1999 * len(texts) and one["answers_equal"] == len(texts),
+        "pass": live["answers_equal"] * 2000 >= 1999 * len(texts)
+        and one["answers_equal"] == len(texts)
+        and (not strict or singles == predictions),
     }
+
+
+def measure_graphs(
+    pipeline: Cascade,
+    texts: list[str],
+    reference: list[Prediction],
+    repeats: int,
+    stages: dict[str, Index | Scorer],
+) -> tuple[list[Prediction], Row]:
+    """Compare graph serving to the same eager pipeline, outside timed regions."""
+    eager = batch(pipeline, texts)
+    with serving.cuda_graphs(*stages.values()):
+        # Warm every eligible shape in this suite before recording GPU memory or rates.
+        warm = batch(pipeline, texts)
+        predictions, timing = measure(pipeline, texts, reference, repeats, strict=True)
+        captures = {name: serving.captured_shapes(stage) for name, stage in stages.items()}
+    timing["captured_shapes"] = captures
+    timing["graph_vs_eager"] = parity(predictions, eager)
+    timing["warmup_vs_eager"] = parity(warm, eager)
+    timing["pass"] = timing["pass"] and any(captures.values()) and warm == eager == predictions
+    return predictions, timing
 
 
 def run(args: argparse.Namespace) -> Row:
     """Load only the selected tier, retaining separate measurements for each suite."""
-    n = {"fast": 0, "balanced": 1, "accurate": 2, "single_qwen": 1}[args.preset]
+    n = QWEN_COUNTS[args.preset]
     if len(args.qwen) != n or bool(args.mm) != (args.preset != "single_qwen"):
         raise ValueError("Provide exactly the preset's deployed checkpoints and offline prediction folders")
     if n and not args.qwen_base or args.mm and not args.mm_base:
@@ -129,7 +156,13 @@ def run(args: argparse.Namespace) -> Row:
     mm = load_scorer(MMBERT, args.mm_base, table, args.mm[0], "cuda", live=True) if args.mm else None
     qwen = [load_scorer(QWEN, args.qwen_base, table, p, "cuda", live=True) for p, _ in args.qwen]
     pipeline = Cascade(index, mm, qwen, preset=args.preset, rr=not args.plain)
+    stages: dict[str, Index | Scorer] = {"retriever": index}
+    if mm is not None:
+        stages["mmbert"] = mm
+    for i, reader in enumerate(qwen, 1):
+        stages[f"qwen_{i}"] = reader
     report: Row = {
+        "cuda_graphs": args.cuda_graphs,
         "gpu": torch.cuda.get_device_name(),
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
@@ -150,7 +183,12 @@ def run(args: argparse.Namespace) -> Row:
             subset = random.Random(0).sample(range(len(data)), 200)
             data = [data[i] for i in subset]
             reference = [reference[i] for i in subset]
-        predictions, timing = measure(pipeline, [r["string"] for r in data], reference, 1 if args.smoke else 3)
+        texts = [r["string"] for r in data]
+        repeats = 1 if args.smoke else 3
+        if args.cuda_graphs:
+            predictions, timing = measure_graphs(pipeline, texts, reference, repeats, stages)
+        else:
+            predictions, timing = measure(pipeline, texts, reference, repeats)
         path = args.out / f"{name}.jsonl"
         write_rows(path, (record(r["id"], p) for r, p in zip(data, predictions, strict=True)))
         report["suites"][name] = timing | {"sha256": digest(path)}
@@ -171,6 +209,9 @@ def main() -> None:
         "--qwen", type=Path, nargs=2, action="append", default=[], metavar=("CHECKPOINT", "PREDICTIONS")
     )
     parser.add_argument("--plain", action="store_true")
+    parser.add_argument(
+        "--cuda-graphs", action="store_true", help="Time CUDA graphs and require exact parity with live eager inference"
+    )
     parser.add_argument("--smoke", action="store_true", help="Only 200 sampled rows per suite and one timed pass")
     report = run(parser.parse_args())
     if not all(t["pass"] for t in report["suites"].values()):

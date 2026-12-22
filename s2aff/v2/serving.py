@@ -175,6 +175,15 @@ def _for_stage(stage: Index | Scorer) -> _EncoderGraphs | None:
     return _EncoderGraphs(encoder, shapes, retrieval=retrieval)
 
 
+def captured_shapes(stage: Index | Scorer) -> int:
+    """Count successful captures while the serving context is active, excluding eager fallbacks."""
+    graphs = stage._graphs
+    if graphs is None:
+        return 0
+    with graphs._lock:
+        return sum(entry is not None for entry in graphs._cache.values())
+
+
 @contextmanager
 def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     """Temporarily enable graph replay on the supplied serving index and scorers.

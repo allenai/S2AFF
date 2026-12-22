@@ -30,11 +30,12 @@ def load_scorer(
 ) -> Scorer:
     """Use identical CUDA shapes for the offline reference and the live service."""
     reader, builder = Reader.load(model, base, table, checkpoint, merge=merge)
-    if device == "cuda":
+    cuda = torch.device(device).type == "cuda"
+    if cuda:
         budget, size = (1024, 8) if model == QWEN else (4096, 16)
     else:
         budget, size = (16384, 64) if live else (4096, 8)
-    return Scorer(reader, builder, device, fp16=device == "cuda", budget=budget, size=size)
+    return Scorer(reader, builder, device, fp16=cuda, budget=budget, size=size)
 
 
 def predict(scorer: Scores, data: Sequence[Row]) -> Iterator[Prediction]:

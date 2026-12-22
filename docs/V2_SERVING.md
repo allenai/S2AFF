@@ -1,5 +1,118 @@
 # Serving the v2 pipeline
 
+## Python API
+
+Install the `v2` extra on Python 3.11 using the [offline setup](V2_PIPELINE.md#environment-and-verification). Prepare a local bundle and open one model for the lifetime of the service. Both `from s2aff import S2AFFV2` and `from s2aff.v2 import S2AFFV2` work.
+
+```python
+from s2aff import S2AFFV2
+
+with S2AFFV2.from_pretrained("./bundle", preset="balanced", cuda_graphs=True) as model:
+    affiliation = "University of Washington, Seattle, WA"
+    one = model.predict(affiliation)
+    batch = model.predict([affiliation, "University of Michigan; Michigan State University"])
+    assert batch[0] == one
+    for result in batch:
+        for ror_id, probability in zip(result.ror_ids, result.probabilities, strict=True):
+            print(ror_id, probability, result.preset, result.ror_version, result.routed)
+```
+
+A string returns an `AffiliationResult`. A list returns one result per input in the original order, including repeated strings. An empty list returns `[]`. Each match retains its position in the final retrieval order. Abstention returns two empty lists and the same metadata as a match. `routed` is true only when mmBERT deferred the row to Qwen.
+
+The default device is CUDA when available and CPU otherwise. Specify `device="cpu"` or an indexed device such as `"cuda:0"` to override it. CUDA uses fixed shapes within blocks of up to 512 inputs. CPU runs each affiliation independently to prevent neighboring inputs from changing floating-point results. Use the same models, device and software stack when comparing single and batched results. Graph replay defaults to off and falls back to eager on CPU. Drain requests before calling `close()` or leaving the context.
+
+## Local bundle
+
+Build the registry with the [release workflow](V2_PIPELINE.md). Copy model snapshots into the bundle as ordinary files, including `config.json`, `tokenizer.json` and tokenizer settings. Qwen adapters also require the original local base weights. Keep the bundle immutable during use.
+
+```text
+bundle/
+  manifest.json
+  registry/
+    manifest.json
+    index.pt
+    ror_rich.jsonl
+  models/
+    specter3-base/
+    mmBERT-base/
+    Qwen3-1.7B-Base/
+  retriever.pt
+  mmbert.pt
+  qwen.pt
+  qwen2.pt
+```
+
+All presets use the fp32 SPECTER3 retriever with bf16 CUDA autocast and `+rr` search. Include the following reader files and corresponding snapshots for the desired presets. One bundle can serve all four.
+
+| Preset | Reader files | Final scores | Required temperature keys |
+| --- | --- | --- | --- |
+| `fast` | `mmbert.pt` | mmBERT on 8 candidates | `mmbert` |
+| `balanced` (default) | `mmbert.pt`, `qwen.pt` | mmBERT or one Qwen on 12 candidates | `mmbert`, `qwen` |
+| `accurate` | `mmbert.pt`, `qwen.pt`, `qwen2.pt` | mmBERT or the mean of two distinct Qwen readers on 12 candidates | `mmbert`, `qwen_pair` |
+| `single_qwen` | `qwen.pt` | One Qwen on 12 candidates | `qwen` |
+
+Use the following function on trusted, staged artifacts to write the root manifest. It includes SHA-256 for every file except itself, including the nested release manifest, tokenizers and weight shards. The release must bind the same retriever, index, rich table, ROR version and record count. The loader rejects unlisted files, missing files, links, incompatible metadata and checksum failures before serving. Only readers used by the preset are loaded.
+
+```python
+import json
+from pathlib import Path
+
+from s2aff.v2.io import digest
+
+
+def write_manifest(root: Path, temperatures: dict[str, float]) -> str:
+    release = json.loads((root / "registry/manifest.json").read_bytes())
+    path = root / "manifest.json"
+    manifest = {
+        "ror_version": release["ror_version"],
+        "tau": 0.50,
+        "cards": "qcards@64",
+        "retriever_precision": "fp32+bf16",
+        "temperatures": temperatures,
+        "files": {
+            file.relative_to(root).as_posix(): digest(file)
+            for file in sorted(root.rglob("*"))
+            if file.is_file() and file != path
+        },
+    }
+    path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf8")
+    return digest(path)
+```
+
+Keep the returned digest outside the bundle and pass it as `manifest_sha256=` to pin the trusted root. Optionally pass `ror_version=` to require a specific release. Without an external pin, local checks establish internal consistency only. Models are loaded locally with remote code disabled.
+
+### Probability calibration
+
+Supply positive finite temperatures fitted separately for the final readers and the accurate pair on an approved calibration split. The loader requires explicit values. A temperature of `1.0` passes through the original probability and provides no evidence of calibration quality. The serving API does no fitting. Fit and validate the temperatures for the selected checkpoints before describing deployed scores as calibrated.
+
+Routing uses the original mmBERT scores. Any value strictly between 0.02 and 0.98 triggers the second stage in the two cascades. The accurate pair averages aligned probabilities first. The API retains every final probability `p >= 0.50` and reports `sigmoid(logit(p) / T)` for that stage, preserving 0.50 and 1 exactly. Positive temperature scaling preserves the decision boundary. It cannot change the returned IDs or routing.
+
+## Opt-in TIMO adapter
+
+The existing `s2aff_lightgbm` variant continues to use `s2aff.timo.interface`. Configure a separate v2 variant with the `v2` extra and the four class paths below. Extract the bundle directly into `artifacts_dir` so its root manifest is available at startup.
+
+```yaml
+instance: s2aff.timo.interface_v2.Instance
+prediction: s2aff.timo.interface_v2.Prediction
+predictor: s2aff.timo.interface_v2.Predictor
+predictor_config: s2aff.timo.interface_v2.PredictorConfig
+```
+
+`Predictor(config, artifacts_dir)` loads one model. `predict_batch(instances)` returns one `Prediction` per instance. Set `S2AFF_V2_PRESET`, `S2AFF_V2_DEVICE`, `S2AFF_V2_CUDA_GRAPHS`, `S2AFF_V2_ROR_VERSION` and `S2AFF_V2_MANIFEST_SHA256` at startup as needed. Defaults match the Python API. Call `close()` when the predictor shuts down.
+
+| Meaning | v0.300 | v2 |
+| --- | --- | --- |
+| Request | `raw_affiliation` string | Same string field |
+| Linked organizations | One `ror_id` and `display_name` | `ror_ids` array containing zero or more IDs. Resolve names against the returned ROR version. |
+| Confidence | One LightGBM `score` | `probabilities` array aligned one-to-one with `ror_ids` |
+| Abstention | Empty ID and name, score 0 | `ror_ids: []` and `probabilities: []` |
+| Provenance | Optional `ror_version` | Required `ror_version`, `preset` and `routed`, including abstentions |
+| Parsed components | `main`, `child` and `address` | Omitted |
+
+Consumers should iterate over the ID and probability pairs. The first ID is the first retained retrieval candidate and can have a lower probability than a later ID.
+
+## Low-level serving context
+
 Load the local release and verified reader checkpoints from the [offline pipeline](V2_PIPELINE.md). The following example uses the balanced preset. The same context accepts an index and any number of scorers, including both Qwen seeds for the accurate preset.
 
 ```python
@@ -36,3 +149,9 @@ Each encoder captures on first use of a supported padded shape. Two warm-up call
 - Graphs use the Transformers 4.57.6 SDPA mask contract. The retriever retains fp32 weights and disables the bf16 autocast cache during warm-up and capture. Readers use fp16 encoders and the existing fp32 head. Merge Qwen adapters before serving.
 - Each encoder has at most 16 shapes. Query widths advance by 32 through 512 tokens. Reader widths advance by 64 through 1,024. Each width has one batch height from the existing token and batch limits.
 - CPU, dynamic batches, unsupported configurations, unpadded causal inputs and longer sequences use eager inference. No extra truncation is applied. A failed capture logs a warning and uses eager inference for that shape for the rest of the context.
+
+## Measuring CUDA graphs
+
+For each preset, run the [live benchmark](V2_PIPELINE.md#evaluation-and-live-parity) with `--cuda-graphs` and a fresh `--out` directory. The benchmark computes an eager reference using the same live stages on each suite, warms the graph shapes across that suite, then times repeated batches and single calls. Preparation of the reference and initial capture are outside the timed region. The reported resident memory includes the warmed graph buffers.
+
+`benchmark.json` records `captured_shapes` per encoder, `warmup_vs_eager` and `graph_vs_eager`. Each parity block counts matching answer sets, candidate order, routing and probability vectors. Any disagreement with eager, between timed repetitions or between singleton and batched graph predictions fails the graph check. At least one successful capture per suite is required. Inspect per-stage counts for partial fallback. Use a separate run without the flag for timed eager throughput. The saved offline prediction comparison retains its existing 99.95% answer criterion.
