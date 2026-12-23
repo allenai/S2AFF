@@ -26,11 +26,11 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 from .io import rows, unique
 
-MAX_NAMES = 2
 MAX_ACRONYMS = 2
 MAX_TAGS = 3
 ACRONYM_CHARS = 15
@@ -118,37 +118,50 @@ class Name:
 
     value: str
     folded: str
-    tokens: tuple[str, ...]
+    needle: str
+    whole: float
+    distinctive: frozenset[str]
+    generic: frozenset[str]
     total: float
-    spaced: bool
     is_latin: bool
+
+    @cached_property
+    def grams(self) -> set[str]:
+        """Materialize only for names that actually reach the cross-script check."""
+        return grams(self.folded)
 
 
 def prepare(value: str) -> Name | None:
-    """Fold a name once; None when nothing is left after folding."""
+    """Precompute only registry-dependent parts of the matching rule."""
     f = fold(value)
     if not f:
         return None
-    toks = tuple(dict.fromkeys(f.split()))
+    tokens = frozenset(f.split())
     is_latin = latin(value)
-    # Match the reference's Python 3.12 summation on 3.11 as well. A single
-    # rounding error otherwise breaks ties between reordered aliases.
-    return Name(value, f, toks, math.fsum(weight(t) for t in toks), is_latin, is_latin)
+    needle = (f" {f} " if is_latin else f) if len(f) >= 2 else ""
+    return Name(
+        value,
+        f,
+        needle,
+        3.0 + min(len(f), 100) / 100,
+        frozenset(t for t in tokens if weight(t) == 1),
+        frozenset(t for t in tokens if weight(t) == 0.2),
+        math.fsum(weight(t) for t in tokens),
+        is_latin,
+    )
 
 
-def score(name: Name, q: Query) -> float:
-    """Match of one name to the string: 3 + length share, 2 + token share, 1 + 4-gram share, or 0."""
-    if name.spaced:
-        if len(name.folded) >= 2 and f" {name.folded} " in q.padded:
-            return 3.0 + min(len(name.folded), 100) / 100
-    elif len(name.folded) >= 2 and name.folded in q.folded:
-        return 3.0 + min(len(name.folded), 100) / 100
-    if name.total > 0:
-        shared = [t for t in name.tokens if t in q.tokens]
-        if any(weight(t) == 1.0 for t in shared):
-            return 2.0 + math.fsum(weight(t) for t in shared) / name.total
-    if not name.is_latin or not q.text.isascii():
-        g = grams(name.folded)
+def score(name: Name, q: Query, *, check_grams: bool = True) -> float:
+    """Match one alias, preserving exact sums for stable ties between reordered names."""
+    if name.needle and name.needle in (q.padded if name.is_latin else q.folded):
+        return name.whole
+    if not name.distinctive.isdisjoint(q.tokens):
+        count = len(name.distinctive & q.tokens)
+        generic = len(name.generic & q.tokens)
+        credit = math.fsum([float(count)] + [0.2] * generic) if generic else count
+        return 2.0 + credit / name.total
+    if check_grams and (not name.is_latin or not q.text.isascii()):
+        g = name.grams
         if len(g) >= 2:
             hit = len(g & q.grams)
             if hit >= 2 and hit / len(g) >= 0.34:
@@ -224,18 +237,30 @@ class Table:
         """The card text for this string, without position label and tags."""
         parts = [self.head(rid)]
         acr = self.acronyms(rid)
-        if acr:
-            ranked = sorted(range(len(acr)), key=lambda i: (f" {acr[i][1]} " not in q.padded, i))
-            parts.extend(acr[i][0] for i in ranked[:MAX_ACRONYMS])
-        names = self.names(rid)
-        scored = [(s, i) for i, n in enumerate(names) if (s := score(n, q)) > 0]
-        if scored:
-            scored.sort(key=lambda x: (-x[0], x[1]))
-            parts.extend(names[i].value for _, i in scored[:MAX_NAMES])
-        else:
-            first = next((n.value for n in names if n.is_latin and len(n.value) <= FALLBACK_CHARS), None)
-            if first is not None:
-                parts.append(first)
+        if len(acr) == 1:
+            parts.append(acr[0][0])
+        elif acr:
+            ranked = sorted(acr, key=lambda a: f" {a[1]} " not in q.padded)
+            parts.extend(a[0] for a in ranked[:MAX_ACRONYMS])
+        # Maintain the first two best names in registry order. A gram match is
+        # always <= 2 and cannot beat two token or whole-name matches.
+        first = second = 0.0
+        best = runner_up = fallback = None
+        for name in self.names(rid):
+            if fallback is None and name.is_latin and len(name.value) <= FALLBACK_CHARS:
+                fallback = name.value
+            value = score(name, q, check_grams=second < 2)
+            if value > first:
+                second, runner_up = first, best
+                first, best = value, name.value
+            elif value > second:
+                second, runner_up = value, name.value
+        if best is not None:
+            parts.append(best)
+            if runner_up is not None:
+                parts.append(runner_up)
+        elif fallback is not None:
+            parts.append(fallback)
         return " | ".join(parts)
 
     def tags(self, ids: list[str]) -> list[list[tuple[str, int]]]:

@@ -9,8 +9,8 @@ from typing import Literal, Protocol
 
 from . import HIGH, LOW, TAU
 
-Preset = Literal["fast", "balanced", "accurate", "single_qwen"]
-QWEN_COUNTS = {"fast": 0, "balanced": 1, "accurate": 2, "single_qwen": 1}
+Preset = Literal["fast", "balanced", "accurate"]
+QWEN_COUNTS = {"fast": 0, "balanced": 1, "accurate": 2}
 PRESETS = tuple(QWEN_COUNTS)
 FAST_K = 8
 QWEN_K = 12
@@ -69,15 +69,14 @@ def offline(preset: str, fast: Prediction | None, qwen: Sequence[Prediction]) ->
         or (fast and qwen[0].candidates[:FAST_K] != fast.candidates)
     ):
         raise ValueError("Reference readers used different retrieval lists")
-    if preset != "single_qwen":
-        if fast is None or len(fast.candidates) != FAST_K:
-            raise ValueError("Expected mmBERT at K=8")
-        if preset == "fast" or not fast.uncertain:
-            return fast
-    n = 2 if preset == "accurate" else 1
+    if fast is None or len(fast.candidates) != FAST_K:
+        raise ValueError("Expected mmBERT at K=8")
+    if preset == "fast" or not fast.uncertain:
+        return fast
+    n = QWEN_COUNTS[preset]
     if len(qwen) < n or len(qwen[0].candidates) != QWEN_K:
         raise ValueError("Missing Qwen predictions at K=12")
-    return average(qwen[:n], routed=preset != "single_qwen")
+    return average(qwen[:n], routed=True)
 
 
 class Cascade:
@@ -94,13 +93,13 @@ class Cascade:
     ) -> None:
         if preset not in PRESETS:
             raise ValueError("Unknown preset")
-        if preset != "single_qwen" and fast is None:
+        if fast is None:
             raise ValueError("Missing mmBERT reader")
         n = QWEN_COUNTS[preset]
         if len(qwen) < n or (n == 2 and qwen[0] is qwen[1]):
             raise ValueError(f"{preset} requires {n} distinct Qwen readers")
         self.retriever = retriever
-        self.fast = fast if preset != "single_qwen" else None
+        self.fast = fast
         self.qwen = qwen[:n]
         self.preset = preset
         self.rr = rr
@@ -115,22 +114,15 @@ class Cascade:
         ranked = self.retriever.search(texts, k, rr=self.rr)
         if len(ranked) != len(texts) or any(len(x) != k or len(set(x)) != k for x in ranked):
             raise ValueError("Invalid retrieval coverage")
-        if self.fast is None:
-            selected = list(range(len(texts)))
-            output = []
-        else:
-            lists = [x[:FAST_K] for x in ranked]
-            values = self.fast.score(texts, lists)
-            output = [Prediction(c, p) for c, p in zip(lists, values, strict=True)]
-            selected = [i for i, item in enumerate(output) if self.qwen and item.uncertain]
+        lists = [x[:FAST_K] for x in ranked]
+        values = self.fast.score(texts, lists)
+        output = [Prediction(c, p) for c, p in zip(lists, values, strict=True)]
+        selected = [i for i, item in enumerate(output) if self.qwen and item.uncertain]
         if selected:
             queries = [texts[i] for i in selected]
             lists = [ranked[i] for i in selected]
             scores = [reader.score(queries, lists) for reader in self.qwen]
             for idx, vectors in zip(selected, zip(*scores, strict=True), strict=True):
                 members = [Prediction(ranked[idx], p) for p in vectors]
-                if self.fast is None:
-                    output.append(members[0])
-                else:
-                    output[idx] = average(members, routed=True)
+                output[idx] = average(members, routed=True)
         return output

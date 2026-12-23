@@ -115,12 +115,9 @@ def verify(
 
     count = QWEN_COUNTS[preset]
     required = {"registry/manifest.json", "registry/index.pt", "registry/ror_rich.jsonl", "retriever.pt"}
-    bases = [RETRIEVER_BASE]
-    stages = set()
-    if preset != "single_qwen":
-        required.add("mmbert.pt")
-        bases.append(MM_BASE)
-        stages.add("mmbert")
+    required.add("mmbert.pt")
+    bases = [RETRIEVER_BASE, MM_BASE]
+    stages = {"mmbert"}
     if count:
         required.update(QWEN_WEIGHTS[:count])
         bases.append(QWEN_BASE)

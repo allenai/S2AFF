@@ -27,7 +27,7 @@ class PredictorConfig(BaseSettings):
     """Startup configuration shared by all requests for this predictor."""
 
     preset: Preset = "balanced"
-    cuda_graphs: bool = False
+    cuda_graphs: bool = True
     device: str | None = None
     manifest_sha256: str | None = None
     ror_version: str | None = None

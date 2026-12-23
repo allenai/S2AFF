@@ -33,9 +33,9 @@ def test_live_matches_offline_and_batch_one(preset):
     fast, q1, q2 = [Classifier(i) for i in range(3)]
     pipe = Cascade(Lookup(), fast, [q1, q2], preset=preset)
     answers = pipe.predict(texts)
-    assert fast.calls == ([] if preset == "single_qwen" else texts)
+    assert fast.calls == texts
     routed = ["maybe", "maybe"]
-    assert q1.calls == (texts if preset == "single_qwen" else [] if preset == "fast" else routed)
+    assert q1.calls == ([] if preset == "fast" else routed)
     assert q2.calls == (routed if preset == "accurate" else [])
     ids = Lookup().search(texts, 12, rr=True)
     fast_scores = Classifier(0).score(texts, [c[:8] for c in ids])
@@ -53,16 +53,16 @@ def test_live_matches_offline_and_batch_one(preset):
             "fast": ["ror-0"],
             "balanced": ["ror-0", "ror-10"],
             "accurate": ["ror-10"],
-            "single_qwen": ["ror-0", "ror-10"],
         }[preset]
     )
-    assert answers[1].answer == (["ror-0", "ror-10"] if preset == "single_qwen" else [])
+    assert answers[1].answer == []
     assert [p.routed for p in answers] == (
         [True, False, False, True] if preset in ("balanced", "accurate") else [False] * 4
     )
 
 
 def test_balanced_default_and_validation():
+    assert PRESETS == ("fast", "balanced", "accurate")
     q = Classifier(1)
     assert Cascade(Lookup(), Classifier(0), [q]).preset == "balanced"
     with pytest.raises(ValueError, match="distinct"):

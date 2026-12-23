@@ -1,4 +1,4 @@
-"""Opt-in CUDA graph replay for fixed-shape, immutable v2 serving encoders."""
+"""CUDA graph replay for fixed-shape, immutable v2 serving encoders."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 import torch
 import transformers
 from torch import Tensor, nn
+
+from . import _fixed
 
 if TYPE_CHECKING:
     from transformers import ModernBertModel, Qwen3Model
@@ -52,13 +54,21 @@ def _fixed_hidden(encoder: ModernBertModel | Qwen3Model, ids: Tensor, mask: Tens
         causal = torch.ones((width, width), device=ids.device, dtype=torch.bool).tril_()
         return encoder(input_ids=ids, attention_mask=causal & mask[:, None, None, :]).last_hidden_state
 
+    return _modern_hidden(encoder, ids, mask, optimized=False)
+
+
+def _modern_hidden(encoder: ModernBertModel, ids: Tensor, mask: Tensor, *, optimized: bool) -> Tensor:
+    width = ids.shape[1]
     # Mirror the SDPA-only branch, including its normal choice of embedding and MLP kernels.
     encoder._maybe_set_compile()
     full, local = _modern_masks(mask, encoder.dtype, encoder.config.local_attention)
     positions = torch.arange(width, device=ids.device).unsqueeze(0)
     hidden = encoder.embeddings(input_ids=ids)
     for layer in encoder.layers:
-        hidden = layer(hidden, attention_mask=full, sliding_window_mask=local, position_ids=positions)[0]
+        if optimized:
+            hidden = _fixed.modern_layer(layer, hidden, full, local, positions)
+        else:
+            hidden = layer(hidden, attention_mask=full, sliding_window_mask=local, position_ids=positions)[0]
     return encoder.final_norm(hidden)
 
 
@@ -68,6 +78,7 @@ class _Replay:
     mask: Tensor
     graph: torch.cuda.CUDAGraph
     output: Tensor
+    optimized: bool
 
     def run(self, ids: Tensor, mask: Tensor) -> Tensor:
         self.ids.copy_(ids)
@@ -92,6 +103,7 @@ class _EncoderGraphs:
         self._lock = Lock()
         self._cache: dict[tuple[int, int], _Replay | None] = {}
         self._closed = False
+        self._optimized = _fixed.prepare(encoder, retrieval=retrieval)
 
     def close(self) -> None:
         """Finish outstanding copies before releasing storage or replacing weights."""
@@ -100,17 +112,29 @@ class _EncoderGraphs:
                 self._closed = True
                 self._stream.synchronize()
                 self._cache.clear()
+                self._optimized = None
 
     def _capture(self, ids: Tensor, mask: Tensor) -> _Replay:
         static_ids, static_mask = ids.clone(), mask.clone()
         # A cached bf16 copy of an fp32 master can be freed after capture, leaving a dangling pointer.
         with _CAPTURE, torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._retrieval, cache_enabled=False):
-            for _ in range(2):
-                _fixed_hidden(self._encoder, static_ids, static_mask)
+
+            def reference(x: Tensor, m: Tensor) -> Tensor:
+                return _fixed_hidden(self._encoder, x, m)
+
+            # Verify every new bucket against the original encoder before capture.
+            # A mismatch reverts this shape to the original graph, without widening tolerances.
+            fn = self._optimized or reference
+            expected = reference(static_ids, static_mask)
+            if self._optimized is not None and not torch.equal(fn(static_ids, static_mask), expected):
+                _LOG.warning("Using reference encoder for non-identical CUDA shape %s", tuple(ids.shape))
+                fn = reference
+            del expected
+            fn(static_ids, static_mask)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=self._stream):
-                output = _fixed_hidden(self._encoder, static_ids, static_mask)
-        return _Replay(static_ids, static_mask, graph, output)
+                output = fn(static_ids, static_mask)
+        return _Replay(static_ids, static_mask, graph, output, fn is self._optimized)
 
     def replay(self, encoder: nn.Module, ids: Tensor, mask: Tensor) -> Tensor | None:
         """Return an independent hidden state or ask the caller to use eager inference."""

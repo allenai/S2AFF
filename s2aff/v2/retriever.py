@@ -10,6 +10,7 @@ from collections.abc import Iterator, Sequence
 from itertools import pairwise
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -78,6 +79,44 @@ def merge_rr(full: Tensor, segs: Tensor, depth: int) -> tuple[list[float], list[
         out.setdefault(hit, value)
     items = list(out.items())[:depth]
     return [v for _, v in items], [h for h, _ in items]
+
+
+# For two unit vectors, a 1024-term fp32 dot product has absolute error bounded by
+# gamma_1024 (~6.11e-5). Comparing two different reductions of two scores needs
+# four such bounds. Use the original reductions for any closer decision.
+_RR_GAP = 0.00025
+_Hits = tuple[list[float], list[int]]
+
+
+def _stable_rr(full: _Hits, parts: list[_Hits], k: int) -> list[int] | None:
+    """Use batched scores only when every choice in the requested prefix is separated."""
+    values, hits = full
+    if any(values[i] - values[i + 1] <= _RR_GAP for i in range(RR_FULL)):
+        return None
+    out = dict.fromkeys(hits[:RR_FULL])
+    for _ in range(RR_ROUNDS):
+        picks: dict[int, float] = {}
+        for scores, ids in parts:
+            available = (j for j, hit in enumerate(ids) if hit not in out)
+            first, second = next(available, None), next(available, None)
+            if first is None or second is None or scores[first] - scores[second] <= _RR_GAP:
+                return None
+            hit = ids[first]
+            picks[hit] = max(scores[first], picks.get(hit, -float("inf")))
+        ranked = sorted(picks, key=picks.__getitem__, reverse=True)
+        for i, hit in enumerate(ranked):
+            if i + 1 < len(ranked) and picks[hit] - picks[ranked[i + 1]] <= _RR_GAP:
+                return None
+            out[hit] = None
+            if len(out) == k:
+                return list(out)
+    for i, j in pairwise(i for i, hit in enumerate(hits) if hit not in out):
+        if values[i] - values[j] <= _RR_GAP:
+            return None
+        out[hits[i]] = None
+        if len(out) == k:
+            return list(out)
+    return None
 
 
 def fold_key(text: str) -> str:
@@ -319,24 +358,48 @@ class Index:
         shapes = ((len(s), 1) for s in seqs)
         for group, height, width in fixed_batches(shapes, multiple=32, budget=2048, size=64, limit=QUERY_LIMIT):
             padded = group + [group[-1]] * (height - len(group))
-            ids = torch.tensor([seqs[i] + [self.model.pad] * (width - len(seqs[i])) for i in padded], device=device)
-            lengths = torch.tensor([len(seqs[i]) for i in padded], device=device)
-            mask = torch.arange(width, device=device) < lengths[:, None]
+            # Upload tokens, lengths and inverse permutation together without a host barrier.
+            data = np.full((height, width + 2), self.model.pad, dtype=np.int64)
+            for j, i in enumerate(padded):
+                data[j, : len(seqs[i])] = seqs[i]
+                data[j, width:] = len(seqs[i]), i
+            payload = torch.from_numpy(data).to(device, non_blocking=True)
+            ids = payload[:, :width].contiguous()
+            mask = torch.arange(width, device=device) < payload[:, width : width + 1]
             # All-valid rows can select a different causal SDPA kernel. fixed_batches isolates them.
             graphs = self._graphs if len(seqs[group[0]]) < width else None
             encoded = self.model(ids, mask) if graphs is None else self.model._vectors(ids, mask, graphs)
-            vectors[torch.tensor(group, device=device)] = encoded[: len(group)]
+            vectors[payload[: len(group), -1]] = encoded[: len(group)]
         return vectors
 
-    def _top(self, queries: Tensor, depth: int) -> list[list[int]]:
+    def _blocks(self, queries: Tensor, depth: int) -> Iterator[tuple[Tensor, Tensor]]:
         """Use the same dot-product reduction for single requests and full GPU batches."""
         block = 32 if self._fixed_shapes else len(queries)
-        hits = []
         for part in queries.split(block):
             padded = F.pad(part, (0, 0, 0, block - len(part))) if len(part) < block else part
-            scores = padded @ self.matrix.T
-            hits.append(scores.topk(depth, dim=1).indices[: len(part)])
-        return torch.cat(hits).tolist()
+            values, ids = (padded @ self.matrix.T).topk(depth, dim=1)
+            yield values[: len(part)], ids[: len(part)]
+
+    def _top(self, queries: Tensor, depth: int) -> list[list[int]]:
+        return torch.cat([idx for _, idx in self._blocks(queries, depth)]).tolist()
+
+    def _round_robin(self, vectors: Tensor, counts: list[int], k: int, depth: int) -> list[list[int]]:
+        """Score the full batch and its segments together, replaying ambiguous splits."""
+        values, ids = zip(*self._blocks(vectors, depth), strict=True)
+        pairs = list(zip(torch.cat(values).tolist(), torch.cat(ids).tolist(), strict=True))
+        hits: list[list[int]] = []
+        at = len(counts)
+        for i, count in enumerate(counts):
+            if not count:
+                hits.append(pairs[i][1][:k])
+                continue
+            order = _stable_rr(pairs[i], pairs[at : at + count], k)
+            if order is None:
+                extra = vectors[at : at + count] @ self.matrix.T
+                _, order = merge_rr(vectors[i] @ self.matrix.T, extra, depth)
+            hits.append(order[:k])
+            at += count
+        return hits
 
     @torch.inference_mode()
     def search(self, texts: Sequence[str], k: int = 12, *, rr: bool = True) -> list[list[str]]:
@@ -345,8 +408,18 @@ class Index:
             raise ValueError("Invalid retrieval depth")
         output = []
         depth = min(len(self.ids), max(50, k))
-        for start in range(0, len(texts), 256):
-            batch = texts[start : start + 256]
+        batched = (
+            self._fixed_shapes
+            and rr
+            and k in (8, 12)
+            and depth == 50
+            and self.matrix.shape[1] == 1024
+            and torch.get_float32_matmul_precision() == "highest"
+            and not torch.is_autocast_enabled("cuda")
+        )
+        block = 512 if batched else 256
+        for start in range(0, len(texts), block):
+            batch = texts[start : start + block]
             parts = [segments(s) if rr else [] for s in batch]
             flat = [s for group in parts for s in group]
             # Share the last partially filled fixed-shape bucket with segments.
@@ -354,8 +427,11 @@ class Index:
             combine = bool(flat) and self._fixed_shapes
             encoded = self._queries([*batch, *flat] if combine else batch)
             queries = encoded[: len(batch)] if combine else encoded
-            hits = self._top(queries, depth)
-            if flat:
+            if batched and flat:
+                hits = self._round_robin(encoded, list(map(len, parts)), k, depth)
+            else:
+                hits = self._top(queries, depth)
+            if flat and not batched:
                 vecs = encoded[len(batch) :] if combine else self._queries(flat)
                 offset = 0
                 for i, group in enumerate(parts):

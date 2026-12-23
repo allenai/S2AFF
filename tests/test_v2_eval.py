@@ -99,7 +99,7 @@ def test_pareto_and_aligned_ensemble(tmp_path):
             ],
         )
     scores = scoring.readers(gold, paths, {"ens": ["q1", "q2"]}, ["mm", "q1", "q2"])
-    expected = {"fast": 0, "balanced": 100, "accurate": 0, "single_qwen": 100, "ens": 0}
+    expected = {"fast": 0, "balanced": 100, "accurate": 0, "ens": 0}
     for key, value in expected.items():
         assert scores[key]["exact"].tolist() == [value]
     for names in (["q1", "q1"], ["mm", "q1"]):

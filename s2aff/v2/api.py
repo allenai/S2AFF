@@ -1,4 +1,4 @@
-"""Local, multi-organization inference for the four v2 serving presets."""
+"""Local, multi-organization inference for the three v2 serving presets."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class S2AFFV2:
         cls,
         bundle_dir: str | Path,
         preset: Preset = "balanced",
-        cuda_graphs: bool = False,
+        cuda_graphs: bool = True,
         device: str | None = None,
         *,
         manifest_sha256: str | None = None,
@@ -59,8 +59,8 @@ class S2AFFV2:
 
         Args:
             bundle_dir: Local, immutable bundle described in docs/V2_SERVING.md.
-            preset: One of balanced, fast, accurate or single_qwen.
-            cuda_graphs: Keep CUDA graphs for eligible shapes until close().
+            preset: One of fast, balanced or accurate.
+            cuda_graphs: Enable fixed-shape CUDA replay on supported devices. Disable for eager execution.
             device: CPU or CUDA device string. Defaults to CUDA if available.
             manifest_sha256: Optional trusted SHA-256 of the root manifest itself.
             ror_version: Optional required release in addition to internal consistency.
@@ -89,9 +89,7 @@ class S2AFFV2:
         table = qcards.Table(release / "ror_rich.jsonl")
         if len(index.ids) != bundle.indexed or index.known != table.meta.keys():
             raise ValueError("Registry coverage differs from index or release manifest")
-        mm = None
-        if preset != "single_qwen":
-            mm = load_scorer(MMBERT, root / _bundle.MM_BASE, table, root / "mmbert.pt", device, live=True)
+        mm = load_scorer(MMBERT, root / _bundle.MM_BASE, table, root / "mmbert.pt", device, live=True)
         qwen = [
             load_scorer(QWEN, root / _bundle.QWEN_BASE, table, root / name, device, live=True)
             for name in _bundle.QWEN_WEIGHTS[: QWEN_COUNTS[preset]]
@@ -99,8 +97,7 @@ class S2AFFV2:
         pipeline = Cascade(index, mm, qwen, preset=preset, rr=True)
         with ExitStack() as stack:
             if cuda_graphs:
-                readers = [mm, *qwen] if mm is not None else qwen
-                stack.enter_context(serving.cuda_graphs(index, *readers))
+                stack.enter_context(serving.cuda_graphs(index, mm, *qwen))
             # CPU kernels use dynamic padding. Fix their input to one query to keep
             # both retrieval and reader scores invariant to neighboring strings.
             return cls(pipeline, bundle, preset, 512 if kind == "cuda" else 1, stack.pop_all())
@@ -118,7 +115,7 @@ class S2AFFV2:
         if names is not None and shared_names.abstains(text, names):
             return AffiliationResult([], [], self.preset, self.ror_version, prediction.routed)
         stage = "mmbert"
-        if prediction.routed or self.preset == "single_qwen":
+        if prediction.routed:
             stage = "qwen_pair" if self.preset == "accurate" else "qwen"
         temperature = self._bundle.temperatures[stage]
         scores = [_calibrate(p, temperature) for p in prediction.probabilities if p >= TAU]

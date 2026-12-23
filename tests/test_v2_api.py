@@ -65,7 +65,7 @@ def test_public_cpu_parity_and_calibration(bundle, preset):
     model.close()
     with pytest.raises(RuntimeError, match="closed"):
         model.predict("North")
-    with S2AFFV2.from_pretrained(str(bundle), preset, device="cpu") as eager:
+    with S2AFFV2.from_pretrained(str(bundle), preset, device="cpu", cuda_graphs=False) as eager:
         assert eager.predict(texts) == results
 
 
@@ -153,25 +153,29 @@ def test_bundle_inventory_release_and_identity(bundle, tmp_path):
             S2AFFV2.from_pretrained(root, device="cpu")
 
 
-@pytest.mark.parametrize("preset", ["fast", "single_qwen"])
-def test_standalone_bundles_need_only_selected_stages(bundle, tmp_path, preset):
-    excluded = (
-        ["qwen2.pt", "qwen.pt", "Qwen3-1.7B-Base"] if preset == "fast" else ["qwen2.pt", "mmbert.pt", "mmBERT-base"]
-    )
+@pytest.mark.parametrize("preset", ["fast", "balanced"])
+def test_bundles_need_only_selected_stages(bundle, tmp_path, preset):
+    excluded = ["qwen2.pt", "qwen.pt", "Qwen3-1.7B-Base"] if preset == "fast" else ["qwen2.pt"]
     root = shutil.copytree(bundle, tmp_path / "copy", ignore=shutil.ignore_patterns(*excluded))
-    write_manifest(root, temperatures={"mmbert" if preset == "fast" else "qwen": 1})
+    temperatures = {"mmbert": 1} if preset == "fast" else {"mmbert": 1, "qwen": 1}
+    write_manifest(root, temperatures=temperatures)
     with S2AFFV2.from_pretrained(root, preset, device="cpu") as model:
         assert model.predict(TEXTS[0]).preset == preset
     with pytest.raises(ValueError):
-        S2AFFV2.from_pretrained(root, "balanced", device="cpu")
+        S2AFFV2.from_pretrained(root, "balanced" if preset == "fast" else "accurate", device="cpu")
+
+
+def test_retired_preset_rejected(bundle):
+    with pytest.raises(ValueError, match="Unknown preset"):
+        S2AFFV2.from_pretrained(bundle, cast(Any, "single_qwen"), device="cpu")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")
 def test_public_cuda_graphs_reuse_and_cleanup(bundle):
     texts = TEXTS + [TEXTS[0]]
-    with S2AFFV2.from_pretrained(bundle, "accurate", device="cuda:0") as eager:
+    with S2AFFV2.from_pretrained(bundle, "accurate", device="cuda:0", cuda_graphs=False) as eager:
         expected = eager.predict(texts)
-    with S2AFFV2.from_pretrained(bundle, "accurate", device="cuda:0", cuda_graphs=True) as model:
+    with S2AFFV2.from_pretrained(bundle, "accurate", device="cuda:0") as model:
         assert model.predict(texts) == expected == [model.predict(t) for t in texts]
         assert model._pipeline is not None
         pipeline = model._pipeline
@@ -189,7 +193,7 @@ def test_adapter_and_nonconstant_scores(bundle, tmp_path, device):
     make_adapter(root, root / "qwen.pt", 20261216)
     write_manifest(root)
     texts = [*TEXTS, "South City " * 80, TEXTS[0]]
-    with S2AFFV2.from_pretrained(root, "balanced", device=device) as eager:
+    with S2AFFV2.from_pretrained(root, "balanced", device=device, cuda_graphs=False) as eager:
         expected = eager.predict(texts)
         assert len(set(expected[0].probabilities)) > 1
         assert expected == [eager.predict(t) for t in texts]

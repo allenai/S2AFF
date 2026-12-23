@@ -191,8 +191,10 @@ class Reader(nn.Module):
             ids[i, : len(x.tokens)] = x.tokens
         mask = np.arange(width) < lengths[:, None]
         device = self.head.weight.device
-        positions = torch.tensor([i * width + j for i, x in enumerate(batch) for j in x.ends], device=device)
-        tokens, attention = torch.from_numpy(ids).to(device), torch.from_numpy(mask).to(device)
+        offsets = np.array([i * width + j for i, x in enumerate(batch) for j in x.ends], dtype=np.int64)
+        positions = torch.from_numpy(offsets).to(device, non_blocking=True)
+        tokens = torch.from_numpy(ids).to(device, non_blocking=True)
+        attention = torch.from_numpy(mask).to(device, non_blocking=True)
         hidden = None
         if graphs is not None and not self.training and lengths[0] < width:
             hidden = graphs.replay(self.encoder, tokens, attention)
@@ -298,10 +300,23 @@ class Scorer:
     def score(self, texts: Sequence[str], lists: Sequence[list[str]]) -> list[list[float]]:
         """Score only the supplied candidates. Never pass labels into prediction."""
         inputs = Inputs(self.builder, [{"string": s, "candidates": c} for s, c in zip(texts, lists, strict=True)])
-        result: list[list[float]] = [[] for _ in texts]
+        # Avoid one GPU synchronization per score vector. Keep the original
+        # sigmoid and head shapes, then transfer the entire request once.
+        layout: list[tuple[int, int]] = []
+        chunks = []
         for batch, scores in self._scores(inputs):
-            if not torch.isfinite(scores).all():
-                raise FloatingPointError("Nonfinite reader score")
-            for x, part in zip(batch, scores.split([len(x.ends) for x in batch]), strict=True):
-                result[x.index] = part.tolist()
+            layout.extend((row.index, len(row.ends)) for row in batch)
+            chunks.append(scores)
+        if not chunks:
+            return []
+        values = torch.cat(chunks).cpu().numpy()
+        if not np.isfinite(values).all():
+            raise FloatingPointError("Nonfinite reader score")
+        result: list[list[float]] = [[] for _ in texts]
+        at = 0
+        for index, count in layout:
+            result[index] = values[at : at + count].tolist()
+            at += count
+        if at != len(values) or len(layout) != len(texts):
+            raise RuntimeError("Reader returned misaligned scores")
         return result

@@ -142,9 +142,9 @@ def measure_graphs(
 def run(args: argparse.Namespace) -> Row:
     """Load only the selected tier, retaining separate measurements for each suite."""
     n = QWEN_COUNTS[args.preset]
-    if len(args.qwen) != n or bool(args.mm) != (args.preset != "single_qwen"):
+    if len(args.qwen) != n or not args.mm:
         raise ValueError("Provide exactly the preset's deployed checkpoints and offline prediction folders")
-    if n and not args.qwen_base or args.mm and not args.mm_base:
+    if (n and not args.qwen_base) or not args.mm_base:
         raise ValueError("Missing local reader backbone")
     if len({digest(p) for p, _ in args.qwen}) != n or len({d.resolve() for _, d in args.qwen}) != n:
         raise ValueError("Accurate preset requires two independent Qwen runs")
@@ -153,12 +153,10 @@ def run(args: argparse.Namespace) -> Row:
     args.out.mkdir(parents=True, exist_ok=False)
     index = Index.load(args.retriever_base, args.retriever, args.release, "cuda")
     table = qcards.Table(args.release / "ror_rich.jsonl")
-    mm = load_scorer(MMBERT, args.mm_base, table, args.mm[0], "cuda", live=True) if args.mm else None
+    mm = load_scorer(MMBERT, args.mm_base, table, args.mm[0], "cuda", live=True)
     qwen = [load_scorer(QWEN, args.qwen_base, table, p, "cuda", live=True) for p, _ in args.qwen]
     pipeline = Cascade(index, mm, qwen, preset=args.preset, rr=not args.plain)
-    stages: dict[str, Index | Scorer] = {"retriever": index}
-    if mm is not None:
-        stages["mmbert"] = mm
+    stages: dict[str, Index | Scorer] = {"retriever": index, "mmbert": mm}
     for i, reader in enumerate(qwen, 1):
         stages[f"qwen_{i}"] = reader
     report: Row = {
@@ -172,13 +170,13 @@ def run(args: argparse.Namespace) -> Row:
         "seed": 0,
         "retriever": digest(args.retriever),
         "release": digest(args.release / "manifest.json"),
-        "mm": digest(args.mm[0]) if args.mm else None,
+        "mm": digest(args.mm[0]),
         "qwen": [digest(p) for p, _ in args.qwen],
         "suites": {},
     }
     for name in SUITES:
         data = inputs(args.bench, name)
-        reference = replay(args.preset, data, name, args.mm[1] if args.mm else None, [d for _, d in args.qwen])
+        reference = replay(args.preset, data, name, args.mm[1], [d for _, d in args.qwen])
         if args.smoke:
             subset = random.Random(0).sample(range(len(data)), 200)
             data = [data[i] for i in subset]
