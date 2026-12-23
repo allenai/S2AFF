@@ -1,11 +1,11 @@
 # S2AFF Deployment Guide
 
-Complete guide for updating and deploying S2AFF to production (AI2 Internal).
+Use this workflow for the legacy S2AFF service at Ai2. For the neural bundle and multi-organization TIMO adapter, follow [Serving v2](docs/V2_SERVING.md). Keep the two artifact directories separate.
 
 ## Table of Contents
 1. [Prerequisites](#prerequisites)
-2. [Deployment Workflow](#deployment-workflow)
-3. [Post-Deployment Configuration](#post-deployment-configuration)
+2. [Python packages](#s2-pypi-deployment-workflow)
+3. [Production deployment](#s2-production-deployment-workflow)
 
 ---
 
@@ -48,7 +48,7 @@ Use the same version for both Python distributions and the registry key.
 
 ```bash
 # Download release artifacts
-aws s3 sync s3://ai2-s2-research-public/s2aff-release/ ./artifacts/
+aws s3 sync s3://ai2-s2-research-public/s2aff-release/ ./artifacts/ --exclude 'v2.0.1/*'
 
 # Create tarball
 tar -czf model_artifacts.tar.gz -C artifacts/ .

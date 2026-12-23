@@ -1,10 +1,10 @@
 # S2AFF v2 offline pipeline
 
-The research pipeline lives under `s2aff.v2`. See [Serving v2](V2_SERVING.md) for the verified local bundle, Python API and opt-in multi-organization TIMO adapter. The v0.300 entry point and TIMO interface retain their existing behavior. This branch does not publish models. Keep runs and data outside the package, for example under `scratch/`.
+The research pipeline lives under `s2aff.v2`. See [Serving v2](V2_SERVING.md) for the verified local bundle, Python API and opt-in multi-organization TIMO adapter. The v0.300 entry point and TIMO interface retain their existing behavior. Model artifacts ship separately from the Python wheel. Keep runs and data outside the package, for example under `scratch/`.
 
 ## Environment and verification
 
-Use Python 3.11, a Rust toolchain and local model snapshots. The v2 extra uses the same Torch and Transformers installation as v0.300. Run the following from the repository root in Bash with the virtual environment activated. `B` is the benchmark root. `M` contains the local `Qwen3-1.7B-Base`, `mmBERT-base` and `specter3-base` snapshot directories.
+Use Python 3.11 and local model snapshots. Rust is optional for v2 inference. The commands below build the matching native extension to test the legacy pipeline as well. Run the following from the repository root in Bash with the virtual environment activated. `B` is the benchmark root. `M` contains the local `Qwen3-1.7B-Base`, `mmBERT-base` and `specter3-base` snapshot directories.
 
 ```bash
 uv venv --python 3.11
@@ -15,12 +15,11 @@ uv lock --check
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 export S2AFF_ROR_VERSION=v2.15-2026-10-20
 export S2AFF_BENCH="$B" S2AFF_SNAPSHOTS="$M"
-UNSEALED=--deselect=tests/test_v2_provenance.py::test_all_splits_zero_overlap
-python -m pytest -q tests/test_v2_*.py "$UNSEALED"
-S2AFF_PIPELINE=rust python -m pytest --run-requires-models -q "$UNSEALED"
+python -m pytest -q tests/test_v2_*.py
+S2AFF_PIPELINE=rust python -m pytest --run-requires-models -q
 ```
 
-These commands exclude the intake audit that reads sealed inputs. The integration tests use the pinned benchmark, pre-downloaded tokenizers and archived predictions. Without `S2AFF_BENCH`, CI runs the portable fixtures. The full legacy suite also needs the v0.300 model files. The reference-card test compares SHA-256 digests of ordered UTF-8 cards, token sequences and readout positions on a seed-0 sample of 100 `t2_dev` rows for each reader.
+With the benchmark configured, the provenance test includes the automated hash-only overlap audit. The integration tests use the pinned benchmark, pre-downloaded tokenizers and archived predictions. Without `S2AFF_BENCH`, CI runs the portable fixtures. The full legacy suite also needs the legacy model files. The reference-card test compares SHA-256 digests of ordered UTF-8 cards, token sequences and readout positions on a seed-0 sample of 100 `t2_dev` rows for each reader.
 
 ## Registry refresh
 
@@ -113,7 +112,7 @@ CUDA inference groups requests by padded length, number of readouts and whether 
 
 Use the same software revision and GPU type for the saved and live paths when checking numerical agreement. Independently regenerate the evaluation rankings on each target GPU before saving its offline reference. Keep the original Gate B rankings for model comparisons and report their differences from live rankings separately.
 
-The H2 commands below illustrate the checkpoint layout. Final checkpoint selection is pending Gate 1. To reproduce this run, set `MM` to seed 20261216's `model.weights.pt`. Set `Q1` and `Q2` to the two `reader.adapter.pt` files in seed order. Generate predictions for both Qwen seeds and both mmBERT seeds. Use the first mmBERT seed for routing and keep the second as a control.
+The H2 commands below reproduce the [approved checkpoint selection](V2_PREFREEZE_REPORT.md). Set `MM` to `model.weights.pt` from seed 20261216. Set `Q1` and `Q2` to the two `reader.adapter.pt` files in seed order. Generate predictions for both Qwen seeds and both mmBERT seeds. Use the first mmBERT seed for routing and keep the second as a control.
 
 ```bash
 python -m s2aff.v2.predict --bench "$B" --model qwen3-1.7b --base "$M/Qwen3-1.7B-Base" \
@@ -126,9 +125,9 @@ python -m s2aff.v2.bench --bench "$B" --preset balanced --retriever-base "$M/spe
   --qwen-base "$M/Qwen3-1.7B-Base" --qwen "$Q1" "$Q1_OUT" --out "$LIVE"
 ```
 
-For `fast` omit Qwen. For `accurate` add the second `--qwen` checkpoint and output pair. For `single_qwen` omit mmBERT. Use `--plain` with plain offline predictions. The full benchmark times three batched passes and one single-row pass over each suite, then checks at least 99.95% live/offline agreement and 100% batch-size agreement. `--smoke` checks 200 rows per suite and cannot certify full coverage.
+For `fast` omit Qwen. For `accurate` add the second `--qwen` checkpoint and output pair. Use `--plain` with plain offline predictions. The full benchmark times three batched passes and one single-row pass over each suite, then checks at least 99.95% live/offline agreement and 100% batch-size agreement. `--smoke` checks 200 rows per suite and cannot certify full coverage.
 
-For [CUDA graph measurements](V2_SERVING.md#measuring-cuda-graphs), add `--cuda-graphs` to the same `bench` command and use a fresh output directory. The flag compares live eager and graph outputs for every measured row and records successful captures per encoder. The eager reference and graph warm-up run outside the timed passes. A difference in any ranked list, answer, route or probability fails graph parity.
+The public API enables fixed-shape replay by default. The low-level benchmark defaults to eager mode for comparison. For [CUDA graph measurements](V2_SERVING.md#measuring-cuda-graphs), add `--cuda-graphs` to the same `bench` command and use a fresh output directory. The flag compares live eager and graph outputs for every measured row and records successful captures per encoder. The eager reference and graph warm-up run outside the timed passes. A difference in any ranked list, answer, route or probability fails graph parity.
 
 All decisions use a fixed probability threshold of 0.50. Both cascades route rows when any fast-reader probability lies in the open interval (0.02, 0.98). The accurate preset averages aligned probabilities before thresholding.
 

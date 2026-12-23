@@ -1,0 +1,30 @@
+S2AFF v2.0.1 model attribution
+
+The release contains modified model weights and local tokenizer and
+configuration files. The Python wheel contains the serving code. The
+licenses below apply to their respective components.
+
+SPECTER3-base, Allen Institute for AI (Ai2)
+https://huggingface.co/allenai/specter3-base
+Apache License 2.0. See LICENSE.
+S2AFF fine-tuned the retriever for affiliation matching. The release
+retains fp32 retrieval weights and includes a derived ROR index.
+
+mmBERT-base, JHU-CLSP
+https://huggingface.co/jhu-clsp/mmBERT-base
+MIT License. Copyright (c) 2026 JHU-CLSP. See LICENSE.mmBERT.
+https://github.com/JHU-CLSP/mmBERT/blob/3c25f01713dc73a013f0a67c5d4336c42345fd07/LICENSE
+S2AFF fine-tuned mmBERT as a candidate reader and added a classification head.
+
+Qwen3-1.7B-Base, Qwen Team
+https://huggingface.co/Qwen/Qwen3-1.7B-Base
+Apache License 2.0. Copyright 2024 Alibaba Cloud. See LICENSE.Qwen.
+S2AFF fine-tuned two adapters and merged them into separate reader
+checkpoints. Reader encoders use fp16 and classification heads use fp32.
+
+Registry data
+Research Organization Registry (ROR), release v2.17-2026-12-14.
+https://ror.org/ and https://ror.readme.io/docs/data-dump
+The registry table, index and shared-name list derive from ROR data (CC0).
+Wikidata provides additional aliases under CC0.
+https://www.wikidata.org/wiki/Wikidata:Licensing

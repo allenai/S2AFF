@@ -1,52 +1,81 @@
-# S2AFF v2.0.1 test results · v3 labels
+# S2AFF v2.0.1 test results · v4 labels
 
-**Accurate reached 97.53% Exact and 98.75% Link F1** on the 11,963 retained rows of the occurrence-weighted unseen holdout. Its paired Exact difference from Setpoint Full was +1.196 [0.846, 1.543] percentage points. The difference from Balanced was +0.084 [-0.032, 0.197] points. The 95% interval for the comparison with Balanced includes zero.
+**Accurate reached 97.487% Exact and 98.736% Link F1** on the occurrence-weighted holdout. It led Setpoint Full 2.17 by 1.196 percentage points of Exact (paired 95% CI 0.846 to 1.543) and 0.655 points of Link F1 (0.477 to 0.835). Its Exact lead over Balanced was 0.084 points (−0.032 to 0.197). That interval includes zero. See [serving speed and parity](V2_PERFORMANCE.md) for the cost of the second reader.
 
-**The 84 rows were removed after scoring** all 29,000 inputs and moved to validation. They are exactly the inputs that trigger the shared-name rule, and all 84 allow only an empty answer. We selected the rule after reviewing the test results. The headline comparison therefore describes the [28,916 retained rows](../../../gold/test29k/shared_rule/labels_test29k_final_v3_kept.jsonl). Switching the rule off changes **zero** answers there. The appendix shows its observed effect on the original sample.
+**The 84 rows were removed after scoring** the original 29,000 inputs. We chose the [shared-name rule](V2_SERVING.md#shared-name-abstention) after reviewing the results. It matched exactly those 84 IDs, each of which allowed only an empty answer. They are now part of validation. Switching the rule off changes zero answers on the retained set. The [appendix](#appendix--all-29000-rows) reports its effect on the selection sample.
 
-## Headline results · 28,916 rows
+## Headline results · 28,916 retained rows
 
-Scores are percentages. Brackets show 95% confidence intervals. Exact requires every required ROR ID and permits only required or optional IDs. Link F1 pools link counts, ignoring optional links. The first four metrics use the original occurrence weights on the retained holdout. Empty correct measures abstention when no ID is allowed. False empty measures abstention when at least one ID is required. The pooled columns give equal weight to each row, including deliberately oversampled sources and scripts.
+The unseen holdout contains 11,963 rows. The first four metrics use the original occurrence weights. Empty correct measures abstention on the 1,163 rows allowing no links. False empty measures abstention on the 10,685 rows requiring at least one link. The pooled scores weight each of the 28,916 rows equally, including oversampled groups. All scores are percentages.
 
 | System | Weighted Exact [95% CI] | Weighted Link F1 [95% CI] | Empty correct | False empty ↓ | Pooled Exact | Pooled Link F1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast | 96.90 [96.58, 97.22] | 98.38 [98.19, 98.56] | 87.12 | 0.42 | 95.78 | 97.61 |
-| Balanced | 97.44 [97.14, 97.75] | 98.70 [98.52, 98.86] | 89.14 | 0.40 | 96.39 | 97.99 |
-| Accurate | 97.53 [97.22, 97.83] | 98.75 [98.58, 98.91] | 89.04 | 0.41 | 96.55 | 98.07 |
-| Single Qwen | 97.24 [96.91, 97.56] | 98.59 [98.41, 98.77] | 89.38 | 0.59 | 96.19 | 97.90 |
-| Setpoint Full 2.17 | 96.33 [95.99, 96.67] | 98.10 [97.90, 98.28] | 89.76 | 0.89 | 94.88 | 97.11 |
-| Setpoint Fast 2.17 | 95.82 [95.43, 96.21] | 97.78 [97.55, 98.01] | 89.88 | 1.08 | 94.63 | 96.90 |
-| OpenAlex v3 public | 86.91 [86.28, 87.52] | 92.51 [92.11, 92.90] | 91.13 | 5.28 | 85.12 | 90.79 |
-| S2AFF v0.300 | 74.96 [74.17, 75.80] | 83.44 [82.87, 84.02] | 43.32 | 2.34 | 71.32 | 79.27 |
+| Fast | 96.861 [96.532, 97.180] | 98.361 [98.170, 98.541] | 86.653 | 0.417 | 95.739 | 97.596 |
+| Balanced | 97.402 [97.092, 97.703] | 98.681 [98.505, 98.847] | 88.665 | 0.399 | 96.348 | 97.971 |
+| Accurate | 97.487 [97.175, 97.792] | 98.736 [98.564, 98.900] | 88.567 | 0.414 | 96.507 | 98.054 |
+| Setpoint Full 2.17 | 96.291 [95.939, 96.625] | 98.081 [97.884, 98.266] | 89.276 | 0.893 | 94.844 | 97.092 |
+| Setpoint Fast 2.17 | 95.782 [95.388, 96.168] | 97.767 [97.532, 97.990] | 89.396 | 1.082 | 94.591 | 96.879 |
+| OpenAlex v3 public | 86.868 [86.242, 87.481] | 92.487 [92.093, 92.882] | 90.637 | 5.285 | 85.081 | 90.773 |
+| S2AFF v0.300 | 74.921 [74.130, 75.751] | 83.414 [82.839, 84.001] | 43.086 | 2.338 | 71.282 | 79.244 |
+
+Accurate scored 0.709 points below Setpoint Full on empty correct (paired 95% CI −2.980 to 1.287). The interval includes zero. Fast had the highest throughput of the three S2AFF v2 presets.
 
 ### Exact / Link F1 by source
 
-The balanced panel combines both metadata sources and GROBID extractions. The additional non-Latin panel combines the last two. The weighted holdout is separate.
+The balanced panel combines the two metadata sources and GROBID extractions. The additional non-Latin panel combines the last two rows. Both panels are separate from the weighted holdout.
 
-| Source | Rows | Fast | Balanced | Accurate | Single Qwen | Setpoint Full |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Balanced panel | 11,954 | 95.84 / 97.65 | 96.48 / 98.06 | 96.62 / 98.10 | 96.38 / 98.01 | 94.96 / 97.11 |
-| Additional non-Latin panel | 4,999 | 93.24 / 95.39 | 93.82 / 95.74 | 94.14 / 95.97 | 93.30 / 95.50 | 91.78 / 94.52 |
-| Metadata with PDF | 3,986 | 96.16 / 98.00 | 96.74 / 98.36 | 96.89 / 98.39 | 96.64 / 98.28 | 95.79 / 97.78 |
-| Metadata without PDF | 3,968 | 96.04 / 97.67 | 96.47 / 97.93 | 96.72 / 98.08 | 96.32 / 97.88 | 95.41 / 97.34 |
-| GROBID extractions | 4,000 | 95.33 / 97.28 | 96.23 / 97.88 | 96.25 / 97.84 | 96.17 / 97.86 | 93.70 / 96.23 |
-| Non-Latin GROBID | 2,500 | 93.24 / 95.78 | 93.84 / 96.33 | 93.96 / 96.39 | 93.52 / 96.22 | 91.96 / 95.08 |
-| Non-Latin metadata without PDF | 2,499 | 93.24 / 94.90 | 93.80 / 95.01 | 94.32 / 95.46 | 93.08 / 94.61 | 91.60 / 93.84 |
+| Source | Rows | Fast | Balanced | Accurate | Setpoint Full | Setpoint Fast | OpenAlex | S2AFF v0.300 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Balanced panel | 11,954 | 95.81 / 97.63 | 96.44 / 98.04 | 96.59 / 98.09 | 94.93 / 97.09 | 94.63 / 96.89 | 86.96 / 91.74 | 74.33 / 81.46 |
+| Additional non-Latin panel | 4,999 | 93.20 / 95.36 | 93.78 / 95.71 | 94.10 / 95.94 | 91.74 / 94.49 | 91.96 / 94.36 | 77.74 / 83.34 | 58.07 / 63.22 |
+| Metadata with PDF | 3,986 | 96.21 / 98.03 | 96.79 / 98.38 | 96.94 / 98.42 | 95.84 / 97.81 | 95.13 / 97.52 | 87.26 / 92.48 | 75.09 / 82.76 |
+| Metadata without PDF | 3,968 | 95.89 / 97.58 | 96.32 / 97.85 | 96.57 / 98.00 | 95.26 / 97.26 | 95.36 / 97.31 | 88.46 / 92.63 | 75.35 / 82.72 |
+| GROBID extractions | 4,000 | 95.33 / 97.28 | 96.23 / 97.88 | 96.25 / 97.84 | 93.70 / 96.23 | 93.40 / 95.90 | 85.17 / 90.20 | 72.55 / 78.99 |
+| Non-Latin GROBID | 2,500 | 93.24 / 95.78 | 93.84 / 96.33 | 93.96 / 96.39 | 91.96 / 95.08 | 92.08 / 94.81 | 78.04 / 84.89 | 58.84 / 66.45 |
+| Non-Latin metadata without PDF | 2,499 | 93.16 / 94.85 | 93.72 / 94.95 | 94.24 / 95.40 | 91.52 / 93.78 | 91.84 / 93.81 | 77.43 / 81.36 | 57.30 / 59.36 |
 
-The retained set includes 28,223 gold, 472 knowledge and 221 adjudicated rows. Of these, 24,501 require a link, 293 are abstentions and 4,122 have no link. We removed 37 rows from the holdout, 14 from metadata with PDF, 32 from metadata without PDF and one from non-Latin metadata without PDF.
+### Other holdout measures
 
-[All eight systems and metrics](../../../artifacts/s2aff-v2.0.1/evaluation/kept/TABLES.md) · [Paired intervals](../../../artifacts/s2aff-v2.0.1/evaluation/kept/paired.csv) · [Counts and diagnostics](../../../artifacts/s2aff-v2.0.1/evaluation/kept/scores.csv)
+Link precision and recall use occurrence weights. Distinct-string Exact uses the original string weights. Raw Exact gives each retained holdout row equal weight.
+
+| System | Link precision | Link recall | Distinct-string Exact | Raw Exact |
+| --- | ---: | ---: | ---: | ---: |
+| Fast | 97.944 | 98.782 | 96.267 | 96.732 |
+| Balanced | 98.507 | 98.855 | 97.078 | 97.325 |
+| Accurate | 98.539 | 98.934 | 97.251 | 97.434 |
+| Setpoint Full 2.17 | 98.238 | 97.923 | 95.629 | 96.055 |
+| Setpoint Fast 2.17 | 98.173 | 97.363 | 95.126 | 95.653 |
+| OpenAlex v3 public | 97.349 | 88.088 | 84.130 | 86.274 |
+| S2AFF v0.300 | 90.134 | 77.625 | 69.217 | 73.761 |
+
+## Development results with the shared-name rule
+
+The [original pre-freeze comparison](V2_PREFREEZE_REPORT.md#what-changes-across-hardware) used v2.0. To separate the effect of the v2.0.1 rule from the execution changes, we applied the same 0.50 threshold to the saved L40S probability vectors before and after abstention. Removing the rule reproduced every v2.0 L40S micro Exact and Link F1 entry below to the original precision.
+
+| Preset | Old micro Exact / Link F1, rule off | Old micro Exact / Link F1, rule on | Old macro Exact / Link F1, rule on |
+| --- | ---: | ---: | ---: |
+| Fast | 97.988 / 98.941 | 97.964 / 98.929 | 97.980 / 98.792 |
+| Balanced | 98.552 / 99.251 | 98.528 / 99.240 | 98.371 / 98.985 |
+| Accurate | 98.669 / 99.309 | 98.645 / 99.298 | 98.492 / 99.038 |
+
+The rule fired on 17 of 54,616 old test strings per preset. Four answers were already empty. All 13 changed answers went from correct to incorrect, reducing micro Exact by 0.024 percentage points. It also removed one correct answer on T2 dev and one on production dev. It never fired on the 1,817 core S2 gap dev rows. All three presets returned the expected empty answers for the 84 validation additions. Fixed and stock execution agreed throughout.
+
+## Verification and scope
+
+- The L40S runs used only the input strings. We verified the order and content of all 28,916 predictions for each public preset against stock and the archived release before joining v4 labels by ID. We rescored the fixed-shape answers and retained the original comparison systems. No follow-up sample entered this evaluation.
+- Exact requires every required ID and admits only required or optional IDs. Link F1 pools true positives, false positives and missing required links. Optional answers are neutral. Intervals use 10,000 paired paper bootstrap samples within design strata, seed 0. They condition on row selection and labels, with no adjustment for multiple comparisons.
+- A second blind reading of 15,867 rows changed 30 labels. On the 11 affected holdout rows, every system had six losses, one gain and four unchanged outcomes. Each lost 0.04073 percentage points of weighted Exact. The paired Exact differences and intervals on that holdout stayed unchanged.
+- The SHA-256 of the retained v4 labels is `75a7b9e12a264995dc63bb2ecee66af91278a85566c78a9e4a98b8f43c3771f8`. The [bundle](../README.md#neural-quickstart) manifest SHA-256 is `a63c61120badfe3b00bcd982b00771fd06a7d2a324fe89f2056c5601683d4a76`. Its weights and ROR v2.17 index are identical to v2.0. The code adds a lookup for shared names and a company exemption. It leaves the generic branch out.
 
 ## Appendix · All 29,000 rows
 
-The v2.0.1 presets use only the shared-name rule. The other four systems use their original answers. The weighted holdout here includes all 12,000 rows.
+These tables use the original v3 labels, before the second blind reading of the retained sample. The v2.0.1 presets use only the shared-name rule. The other four systems use their original answers. The weighted holdout here includes all 12,000 rows.
 
 | System | Weighted Exact [95% CI] | Weighted Link F1 [95% CI] | Empty correct | False empty ↓ | Pooled Exact | Pooled Link F1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Fast | 96.91 [96.60, 97.23] | 98.38 [98.19, 98.56] | 87.69 | 0.42 | 95.79 | 97.61 |
 | Balanced | 97.45 [97.14, 97.75] | 98.70 [98.52, 98.86] | 89.62 | 0.40 | 96.40 | 97.99 |
 | Accurate | 97.54 [97.23, 97.83] | 98.75 [98.58, 98.91] | 89.53 | 0.41 | 96.56 | 98.07 |
-| Single Qwen | 97.25 [96.91, 97.57] | 98.59 [98.40, 98.76] | 89.85 | 0.59 | 96.20 | 97.90 |
 | Setpoint Full 2.17 | 96.16 [95.81, 96.51] | 98.01 [97.82, 98.20] | 88.24 | 0.89 | 94.78 | 97.05 |
 | Setpoint Fast 2.17 | 95.61 [95.20, 96.01] | 97.67 [97.43, 97.90] | 87.88 | 1.08 | 94.51 | 96.83 |
 | OpenAlex v3 public | 86.62 [85.99, 87.24] | 92.29 [91.87, 92.69] | 87.88 | 5.28 | 84.96 | 90.66 |
@@ -61,13 +90,6 @@ Counts cover the 29,000 rows. The change in Exact uses occurrence weights on the
 | Fast | 40 | 44 | 0 | 96.72 → 96.91 | +0.192 [0.111, 0.283] |
 | Balanced | 35 | 49 | 0 | 97.16 → 97.45 | +0.293 [0.164, 0.450] |
 | Accurate | 38 | 46 | 0 | 97.26 → 97.54 | +0.276 [0.149, 0.431] |
-| Single Qwen | 35 | 49 | 0 | 96.96 → 97.25 | +0.293 [0.164, 0.450] |
 
-[Full results by source and metric](../../../artifacts/s2aff-v2.0.1/evaluation/full/TABLES.md) · [Paired intervals](../../../artifacts/s2aff-v2.0.1/evaluation/full/paired.csv) · [Original v2.0 tables and preregistered two-branch comparison](V2_TEST_REPORT_29K.md)
 
-## Verification and scope
-
-- The [release manifest](../../../artifacts/s2aff-v2.0.1/bundle/manifest.json) pins implementation `0675ec2c10f54248f69da0337326e892d2534d55`. Its SHA-256 is `a63c61120badfe3b00bcd982b00771fd06a7d2a324fe89f2056c5601683d4a76`. All 19 original artifacts, including weights and the ROR v2.17 index, are byte-identical to frozen 2.0. Only the decision rule and its lookup were added. [Serving switch and company exemption](V2_SERVING.md#shared-name-abstention).
-- We replayed the rule on the original L40S predictions after verifying IDs and hashes. It matched [all 84 IDs](../../../gold/test29k/shared_rule/moved_ids.txt) with zero misses and zero extra fires. The 148 generic-only cases were untouched. Validation grew from 2,271 to 2,355 rows. In a live Fast run on an RTX 3080, all 84 additions returned empty answers alone and in batches. The original 2,271 answers were unchanged. No test ID or label is used by serving. [Acceptance](../../../artifacts/s2aff-v2.0.1/predictions/manifest.json) · [Expanded validation](../../../artifacts/s2aff-v2.0.1/validation/manifest.json).
-- The [kept labels](../../../gold/test29k/shared_rule/labels_test29k_final_v3_kept.jsonl) have SHA-256 `a2f63c38e71e266eaa475ba89e3c33ac9de35e5ca5d48289cb681d2f29161e9e`. Combining them with the [84 moved labels](../../../gold/test29k/shared_rule/labels_shared_rule_moved.jsonl) reproduces every original v3 record. The counts and six metrics for all 11 main populations passed an [independent check](../../../artifacts/s2aff-v2.0.1/evaluation/independent.json).
-- Intervals use 10,000 paired paper bootstrap draws per cohort, seed 0. We preserved the original survey weights and design strata, then recomputed ratios for each draw. The intervals condition on the labels and row selection and omit multiple-comparison adjustments. The [original labeling record](../../../scratch/test29k/RUN.md) describes the inactive-record correction.
+[Original blind v2.0 scores and preregistered guard comparisons](V2_TEST_REPORT_29K.md)

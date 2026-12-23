@@ -2,12 +2,12 @@
 
 ## Python API
 
-Install the `v2` extra on Python 3.11 using the [offline setup](V2_PIPELINE.md#environment-and-verification). Prepare a local bundle and open one model for the lifetime of the service. Both `from s2aff import S2AFFV2` and `from s2aff.v2 import S2AFFV2` work.
+Install the `v2` extra on Python 3.11 using the [offline setup](V2_PIPELINE.md#environment-and-verification). The example assumes you are in the `v2.0.1` directory from the [quickstart](../README.md#neural-quickstart), with `bundle/` as a child. Open one model for the lifetime of the service. Both `from s2aff import S2AFFV2` and `from s2aff.v2 import S2AFFV2` work.
 
 ```python
 from s2aff import S2AFFV2
 
-with S2AFFV2.from_pretrained("./bundle", preset="balanced", cuda_graphs=True) as model:
+with S2AFFV2.from_pretrained("./bundle", preset="balanced") as model:
     affiliation = "University of Washington, Seattle, WA"
     one = model.predict(affiliation)
     batch = model.predict([affiliation, "University of Michigan; Michigan State University"])
@@ -19,15 +19,17 @@ with S2AFFV2.from_pretrained("./bundle", preset="balanced", cuda_graphs=True) as
 
 A string returns an `AffiliationResult`. A list returns one result per input in the original order, including repeated strings. An empty list returns `[]`. Each match retains its position in the final retrieval order. Abstention returns two empty lists and the same metadata as a match. `routed` is true only when mmBERT deferred the row to Qwen.
 
-The default device is CUDA when available and CPU otherwise. Specify `device="cpu"` or an indexed device such as `"cuda:0"` to override it. CUDA uses fixed shapes within blocks of up to 512 inputs. CPU runs each affiliation independently to prevent neighboring inputs from changing floating-point results. Use the same models, device and software stack when comparing single and batched results. Graph replay defaults to off and falls back to eager on CPU. Drain requests before calling `close()` or leaving the context.
+The default device is CUDA when available and CPU otherwise. Specify `device="cpu"` or an indexed device such as `"cuda:0"` to override it. CUDA uses fixed shapes within blocks of up to 512 inputs. CPU runs each affiliation independently to prevent neighboring inputs from changing floating-point results. Use the same models, device and software stack when comparing single and batched results. CUDA graph replay is on by default for supported shapes. Pass `cuda_graphs=False` to force eager execution. CPU always uses eager execution. Drain requests before calling `close()` or leaving the context.
 
 ### Shared-name abstention
 
-Starting with bundle 2.0.1, all four presets abstain by default when a bare name or acronym matches unrelated active ROR records. The rule uses the whole input, including the nine-token limit and the reference handling of “The”, punctuation and long numbers. A parent, child or related connection counts only through other matching records. When the matching companies resolve to one main record, as with “Delphi Automotive”, normal inference stands. Generic descriptions alone never trigger this rule.
+Starting with bundle 2.0.1, all three presets abstain by default when a bare name or acronym matches unrelated active ROR records. The rule uses the whole input, including the nine-token limit and the reference handling of “The”, punctuation and long numbers. A parent, child or related connection counts only through other matching records. When the matching companies resolve to one main record, as with “Delphi Automotive”, normal inference stands. Generic descriptions alone never trigger this rule.
 
 The API applies the rule after routing and thresholding. A match clears both output arrays and preserves `routed`. The underlying candidate lists, probabilities and routing decisions stay available to raw reader and cascade benchmarks. To recover the original answers, use `S2AFFV2.from_pretrained("./bundle", shared_name_guard=False)` or set `S2AFF_V2_SHARED_NAME_GUARD=false` in TIMO. Explicit `True` requires the index. Omitting the setting honors the bundle default, so archived 2.0 bundles without an index retain their original behavior. Index and manifest checks run even with the rule disabled.
 
 ## Local bundle
+
+Use the [pinned v2.0.1 download](../README.md#neural-quickstart) for inference. Keep the attribution files alongside the bundle. The following commands are for maintainers building a new release.
 
 Build the registry with the [offline release workflow](V2_PIPELINE.md). Use the SHA-256 from retriever certification as an independent pin. The exporter checks both the checkpoint and the registry against it. Export to a new directory on the same machine as the three original model snapshots.
 
@@ -64,14 +66,13 @@ bundle/
   qwen2.pt
 ```
 
-All presets use the fp32 SPECTER3 retriever with bf16 CUDA autocast and `+rr` search. Include the following reader files and corresponding snapshots for the desired presets. One bundle can serve all four.
+All presets use the fp32 SPECTER3 retriever with bf16 CUDA autocast and `+rr` search. Include the following reader files and corresponding snapshots for the desired presets. The complete release can serve all three presets.
 
 | Preset | Reader files | Final scores | Required temperature keys |
 | --- | --- | --- | --- |
 | `fast` | `mmbert.pt` | mmBERT on 8 candidates | `mmbert` |
 | `balanced` (default) | `mmbert.pt`, `qwen.pt` | mmBERT or one Qwen on 12 candidates | `mmbert`, `qwen` |
 | `accurate` | `mmbert.pt`, `qwen.pt`, `qwen2.pt` | mmBERT or the mean of two distinct Qwen readers on 12 candidates | `mmbert`, `qwen_pair` |
-| `single_qwen` | `qwen.pt` | One Qwen on 12 candidates | `qwen` |
 
 The root manifest binds `ror_version`, `tau=0.50`, `cards=qcards@64`, `retriever_precision=fp32+bf16` and a SHA-256 for every other file, including the nested registry manifest. The release binds the same retriever, index, rich table, version and record count. The loader rejects unlisted files, missing files, links, incompatible metadata and checksum failures before serving. Only readers used by the preset are loaded.
 
@@ -79,9 +80,11 @@ Keep the printed manifest digest outside the bundle and pass it as `manifest_sha
 
 ### Probability calibration
 
-Supply positive finite temperatures fitted separately for the final readers and the accurate pair on an approved calibration split. The loader requires explicit values. A temperature of `1.0` passes through the original probability and provides no evidence of calibration quality. The serving API does no fitting. Fit and validate the temperatures for the selected checkpoints before describing deployed scores as calibrated.
+The frozen v2.0.1 manifest uses identity temperatures (1.0) for all three readers or ensembles. Its probabilities are model estimates. Calibration against a new population has not been established.
 
-Routing uses the original mmBERT scores. Any value strictly between 0.02 and 0.98 triggers the second stage in the two cascades. The accurate pair averages aligned probabilities first. Before shared-name abstention, the API retains every final probability `p >= 0.50` and reports `sigmoid(logit(p) / T)` for that stage, preserving 0.50 and 1 exactly. Positive temperature scaling preserves the decision boundary. It cannot change the returned IDs or routing.
+For new releases, supply positive finite temperatures fitted separately for the final readers and the accurate pair on an approved calibration split. The loader requires explicit values. A temperature of `1.0` passes through the original probability and provides no evidence of calibration quality. The serving API does no fitting. Fit and validate the temperatures for the selected checkpoints before describing deployed scores as calibrated.
+
+Routing uses the original mmBERT scores. Any value strictly between 0.02 and 0.98 triggers the second stage in Balanced and Accurate. The accurate pair averages aligned probabilities first. Before shared-name abstention, the API retains every final probability `p >= 0.50` and reports `sigmoid(logit(p) / T)` for that stage, preserving 0.50 and 1 exactly. Positive temperature scaling preserves the decision boundary. It cannot change the returned IDs or routing.
 
 ## Opt-in TIMO adapter
 
@@ -134,19 +137,21 @@ def serve(requests, models, release, retriever, mm_checkpoint, qwen_checkpoint):
 
 ## Retrieval
 
-With fixed CUDA shapes, `+rr` encodes the full strings and their segments together in each block of up to 256 queries. Segments can fill spare rows in a length bucket. The full strings stay first and the segment vectors retain their original order for round-robin merging. This also works in eager mode. Dynamic batches use separate calls.
+On CUDA, `+rr` encodes strings and their segments together. The normal K8 and K12 path batches up to 512 queries and scores groups of 32. Round-robin choices separated by at most 0.00025 revert to the original per-query reductions. This bound covers roundoff in the fp32 dot products of 1,024-dimensional unit vectors. It does not change a decision threshold. Other depths or precision settings keep the original reductions. Dynamic batches encode segments separately.
 
 ## CUDA graphs
 
-Graph replay is off by default. Enter the context once per serving lifetime and drain outstanding requests before exiting. Keep models in evaluation mode on one device with immutable weights. Exit and reopen the context when replacing a model. Loading a state dict retires that encoder's cached graphs. Exiting releases the graph buffers after pending copies finish.
+The Python and TIMO entry points manage the graph context automatically. With the low-level API, enter it once per model and drain outstanding requests before exiting. Keep models in evaluation mode on one device with immutable weights. Exit and reopen the context when replacing a model. Loading a state dict retires that encoder's cached graphs. Exiting releases the graph buffers after pending copies finish.
 
-Each encoder captures on first use of a supported padded shape. Two warm-up calls precede capture. The private stream serializes copies, replay and output cloning, so a later request cannot overwrite a returned result. Warm representative requests before measuring latency. Allow for extra GPU memory per captured shape.
+Each encoder captures on first use of a supported padded shape. On supported NVIDIA devices with Triton, the loader checks every new shape against the original encoder. A hidden-state difference selects the original graph for that shape. Missing Triton leaves ordinary graph replay available. The private stream serializes copies, replay and output cloning, so a later request cannot overwrite a returned result. Warm representative requests before measuring latency. Allow for extra GPU memory per captured shape.
 
-- Graphs use the Transformers 4.57.6 SDPA mask contract. The retriever retains fp32 weights and disables the bf16 autocast cache during warm-up and capture. Readers use fp16 encoders and the existing fp32 head. Merge Qwen adapters before serving.
+- Graphs use the Transformers 4.57.6 SDPA mask contract. The retriever retains fp32 weights and disables the bf16 autocast cache during warm-up and capture. Only its large fixed buckets combine Q/K/V and gate/up projections using private bf16 copies. Readers use fp16 encoders and the existing fp32 head. Both Qwen seeds keep separate projections to preserve the original rounding on small batches. Merge Qwen adapters before serving.
 - Each encoder has at most 16 shapes. Query widths advance by 32 through 512 tokens. Reader widths advance by 64 through 1,024. Each width has one batch height from the existing token and batch limits.
 - CPU, dynamic batches, unsupported configurations, unpadded causal inputs and longer sequences use eager inference. No extra truncation is applied. A failed capture logs a warning and uses eager inference for that shape for the rest of the context.
 
 ## Measuring CUDA graphs
+
+For the v2.0.1 release comparison, see [measured throughput, singleton latency, memory and parity](V2_PERFORMANCE.md). The primary measurements used `TOKENIZERS_PARALLELISM=true` and `RAYON_NUM_THREADS=16`. A separate stock run used the frozen `false` setting.
 
 For each preset, run the [live benchmark](V2_PIPELINE.md#evaluation-and-live-parity) with `--cuda-graphs` and a fresh `--out` directory. The benchmark computes an eager reference using the same live stages on each suite, warms the graph shapes across that suite, then times repeated batches and single calls. Preparation of the reference and initial capture are outside the timed region. The reported resident memory includes the warmed graph buffers.
 
