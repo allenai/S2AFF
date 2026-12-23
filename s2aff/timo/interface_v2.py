@@ -31,6 +31,7 @@ class PredictorConfig(BaseSettings):
     device: str | None = None
     manifest_sha256: str | None = None
     ror_version: str | None = None
+    shared_name_guard: bool | None = None
 
     class Config(BaseSettings.Config):
         env_prefix = "S2AFF_V2_"
@@ -47,6 +48,7 @@ class Predictor:
             device=config.device,
             manifest_sha256=config.manifest_sha256,
             ror_version=config.ror_version,
+            shared_name_guard=config.shared_name_guard,
         )
 
     def predict_batch(self, instances: list[Instance]) -> list[Prediction]:

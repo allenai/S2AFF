@@ -21,6 +21,12 @@ A string returns an `AffiliationResult`. A list returns one result per input in 
 
 The default device is CUDA when available and CPU otherwise. Specify `device="cpu"` or an indexed device such as `"cuda:0"` to override it. CUDA uses fixed shapes within blocks of up to 512 inputs. CPU runs each affiliation independently to prevent neighboring inputs from changing floating-point results. Use the same models, device and software stack when comparing single and batched results. Graph replay defaults to off and falls back to eager on CPU. Drain requests before calling `close()` or leaving the context.
 
+### Shared-name abstention
+
+Starting with bundle 2.0.1, all four presets abstain by default when a bare name or acronym matches unrelated active ROR records. The rule uses the whole input, including the nine-token limit and the reference handling of “The”, punctuation and long numbers. A parent, child or related connection counts only through other matching records. When the matching companies resolve to one main record, as with “Delphi Automotive”, normal inference stands. Generic descriptions alone never trigger this rule.
+
+The API applies the rule after routing and thresholding. A match clears both output arrays and preserves `routed`. The underlying candidate lists, probabilities and routing decisions stay available to raw reader and cascade benchmarks. To recover the original answers, use `S2AFFV2.from_pretrained("./bundle", shared_name_guard=False)` or set `S2AFF_V2_SHARED_NAME_GUARD=false` in TIMO. Explicit `True` requires the index. Omitting the setting honors the bundle default, so archived 2.0 bundles without an index retain their original behavior. Index and manifest checks run even with the rule disabled.
+
 ## Local bundle
 
 Build the registry with the [offline release workflow](V2_PIPELINE.md). Use the SHA-256 from retriever certification as an independent pin. The exporter checks both the checkpoint and the registry against it. Export to a new directory on the same machine as the three original model snapshots.
@@ -34,6 +40,8 @@ python -m s2aff.v2.export --models "$M" --bench "$B" \
 
 `MM` is a full mmBERT checkpoint. Supply one or two distinct Qwen LoRA checkpoints in seed order. Omit the second `--qwen` for a bundle without `accurate`. `TEMPERATURES` points to a JSON object with positive fitted values for `mmbert` and `qwen`, plus `qwen_pair` for two adapters. See [probability calibration](#probability-calibration).
 
+Export also requires `$B/sources/ror/<ror_version>-ror-data.json` and `$B/analysis/convention/company_main.tsv`. The source dump must match the registry manifest. The exporter builds a sorted index from native names and records the rule version, default, key count and both input hashes. Regenerate it with each registry change. Inference needs only the bundle.
+
 The exporter draws 200 rows from `$B/v2/data/t2_dev.jsonl` with seed 0. It retrieves 12 candidates per row with `+rr` once and reuses those lists throughout. Each adapter is merged in fp32. The saved encoder is fp16 and the classification head stays fp32. The check compares the unmerged fp16 reader with the reloaded bundle reader, including the mean of the two readers when supplied. **Any changed answer at 0.50 blocks publication.** CUDA is the default. An explicit `--device cpu` runs fp16 on CPU for local fixtures and records that device. Use the target GPU for release verification.
 
 The CLI prints the manifest SHA-256, ROR version, sample digest, device, adapter hashes, flip counts and maximum probability changes. It verifies the staged inventory before renaming the directory. The bundle contains tokenizer and configuration files, with all serving weights in the top-level checkpoints. It excludes the original adapters, base model weight files and sampled data. Keep the published directory immutable.
@@ -41,6 +49,7 @@ The CLI prints the manifest SHA-256, ROR version, sample digest, device, adapter
 ```text
 bundle/
   manifest.json
+  shared_names.json
   registry/
     manifest.json
     index.pt
@@ -72,7 +81,7 @@ Keep the printed manifest digest outside the bundle and pass it as `manifest_sha
 
 Supply positive finite temperatures fitted separately for the final readers and the accurate pair on an approved calibration split. The loader requires explicit values. A temperature of `1.0` passes through the original probability and provides no evidence of calibration quality. The serving API does no fitting. Fit and validate the temperatures for the selected checkpoints before describing deployed scores as calibrated.
 
-Routing uses the original mmBERT scores. Any value strictly between 0.02 and 0.98 triggers the second stage in the two cascades. The accurate pair averages aligned probabilities first. The API retains every final probability `p >= 0.50` and reports `sigmoid(logit(p) / T)` for that stage, preserving 0.50 and 1 exactly. Positive temperature scaling preserves the decision boundary. It cannot change the returned IDs or routing.
+Routing uses the original mmBERT scores. Any value strictly between 0.02 and 0.98 triggers the second stage in the two cascades. The accurate pair averages aligned probabilities first. Before shared-name abstention, the API retains every final probability `p >= 0.50` and reports `sigmoid(logit(p) / T)` for that stage, preserving 0.50 and 1 exactly. Positive temperature scaling preserves the decision boundary. It cannot change the returned IDs or routing.
 
 ## Opt-in TIMO adapter
 

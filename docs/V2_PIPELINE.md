@@ -35,9 +35,13 @@ Always include the `v2` subcommand for local work. Running `update_ror.py` with 
 
 The retriever encodes up to 512 query and 256 passage tokens. Its master weights stay in fp32 with bf16 CUDA autocast. Withdrawn records are excluded from retrieval and hard negatives. Written identifiers are resolved through unambiguous successors. Segment retrieval starts with the top four whole-query results and interleaves two rounds from the segments.
 
+## Validation after scoring
+
+For 2.0.1, `s2aff.v2.eval.inputs(bench, "validation")` joins the 2,271 original rows with 84 rows from `gold/test29k/shared_rule/labels_shared_rule_moved.jsonl`. The loader verifies the supplement’s SHA-256, unique IDs and empty allowed sets. Use `lists eval` to regenerate candidate lists for all 2,355 rows. The original validation file and training exclusions remain frozen. The 84 rows were selected after test scoring and now exercise the [shared-name rule](V2_SERVING.md#shared-name-abstention). Exclude them from the headline test set.
+
 ## Data and training
 
-Only the automated overlap guard processes the sealed holdout. It immediately hashes text views and paper IDs and reports aggregates. No scores, labels, row identifiers or per-row hashes for that holdout are written. For production strings the guard checks **every occurrence by string ID**, including alternate spellings. It also removes collisions under the retriever's v2 fold key. The raw production reader decodes the leading ID and affiliation string only.
+During training, only the automated overlap guard processes the sealed holdout. It immediately hashes text views and paper IDs and reports aggregates. No scores, labels, row identifiers or per-row hashes for that holdout are written. For production strings the guard checks **every occurrence by string ID**, including alternate spellings. It also removes collisions under the retriever's v2 fold key. The raw production reader decodes the leading ID and affiliation string only.
 
 ```bash
 python -m s2aff.v2.prepare --bench "$B" --out "$CLEAN"

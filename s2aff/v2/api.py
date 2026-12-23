@@ -9,7 +9,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self, overload
 
-from . import TAU, _bundle
+from . import TAU, _bundle, shared_names
 from .cascade import QWEN_COUNTS, Cascade, Prediction, Preset
 
 
@@ -53,6 +53,7 @@ class S2AFFV2:
         *,
         manifest_sha256: str | None = None,
         ror_version: str | None = None,
+        shared_name_guard: bool | None = None,
     ) -> S2AFFV2:
         """Verify checksums and metadata, then load only the selected serving stages.
 
@@ -63,9 +64,13 @@ class S2AFFV2:
             device: CPU or CUDA device string. Defaults to CUDA if available.
             manifest_sha256: Optional trusted SHA-256 of the root manifest itself.
             ror_version: Optional required release in addition to internal consistency.
+            shared_name_guard: Default on for bundles with the shared-name index.
+                False disables abstention. True requires the index even for legacy bundles.
         """
         root = Path(bundle_dir).resolve(strict=True)
-        bundle = _bundle.verify(root, preset, manifest_sha256=manifest_sha256, ror_version=ror_version)
+        bundle = _bundle.verify(
+            root, preset, manifest_sha256=manifest_sha256, ror_version=ror_version, shared_name_guard=shared_name_guard
+        )
 
         import torch
 
@@ -108,7 +113,10 @@ class S2AFFV2:
     def ror_version(self) -> str:
         return self._bundle.ror_version
 
-    def _result(self, prediction: Prediction) -> AffiliationResult:
+    def _result(self, text: str, prediction: Prediction) -> AffiliationResult:
+        names = self._bundle.shared_names
+        if names is not None and shared_names.abstains(text, names):
+            return AffiliationResult([], [], self.preset, self.ror_version, prediction.routed)
         stage = "mmbert"
         if prediction.routed or self.preset == "single_qwen":
             stage = "qwen_pair" if self.preset == "accurate" else "qwen"
@@ -129,11 +137,11 @@ class S2AFFV2:
         texts = [affiliations] if isinstance(affiliations, str) else affiliations
         if not isinstance(texts, list) or any(not isinstance(t, str) for t in texts):
             raise TypeError("Expected a string or a list of affiliation strings")
-        results = [
-            self._result(item)
-            for start in range(0, len(texts), self._batch_size)
-            for item in self._pipeline.predict(texts[start : start + self._batch_size])
-        ]
+        results = []
+        for start in range(0, len(texts), self._batch_size):
+            batch = texts[start : start + self._batch_size]
+            predictions = self._pipeline.predict(batch)
+            results.extend(self._result(text, item) for text, item in zip(batch, predictions, strict=True))
         return results[0] if isinstance(affiliations, str) else results
 
     def close(self) -> None:

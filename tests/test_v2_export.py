@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from typing import cast
 
@@ -21,6 +22,10 @@ from v2_fixtures import TEXTS, VERSION, make_adapter
 @pytest.fixture(scope="module")
 def sources(bundle, tmp_path_factory):
     root = tmp_path_factory.mktemp("export_inputs")
+    (root / "sources/ror").mkdir(parents=True)
+    shutil.copyfile(bundle.parent / f"{VERSION}-ror-data.json", root / f"sources/ror/{VERSION}-ror-data.json")
+    (root / "analysis/convention").mkdir(parents=True)
+    (root / "analysis/convention/company_main.tsv").write_text("# no company overrides\n")
     for i in (16, 17):
         make_adapter(bundle, root / f"q{i}.pt", 20261200 + i)
     (root / "v2/data").mkdir(parents=True)
@@ -78,6 +83,8 @@ def test_export_cli_round_trip(options, count, device, monkeypatch, capsys):
     assert manifest["ror_version"] == VERSION
     assert manifest["tau"] == 0.5 and manifest["cards"] == "qcards@64"
     assert manifest["retriever_precision"] == "fp32+bf16"
+    assert manifest["shared_name_guard"]["keys"] == 1
+    assert json.loads((root / "shared_names.json").read_bytes()) == ["scu"]
     assert manifest["files"] == {
         p.relative_to(root).as_posix(): digest(p) for p in root.rglob("*") if p.is_file() and p != path
     }
@@ -108,6 +115,16 @@ def test_export_cli_round_trip(options, count, device, monkeypatch, capsys):
             answers = model.predict(TEXTS)
             assert answers == [model.predict(t) for t in TEXTS]
             assert all(r.ror_ids and r.ror_version == VERSION and r.preset == preset for r in answers)
+            guarded = model.predict(["SCU", "SCU, London", "The SCU.", "SCU"])
+            assert guarded == [model.predict(t) for t in ("SCU", "SCU, London", "The SCU.", "SCU")]
+            assert guarded[0] == guarded[2] == guarded[3]
+            assert guarded[0].ror_ids == guarded[0].probabilities == []
+            assert guarded[1].ror_ids
+        with S2AFFV2.from_pretrained(root, preset, device=device, shared_name_guard=False) as unguarded:
+            raw = unguarded.predict(["SCU", "SCU, London"])
+            assert raw[0].ror_ids and raw[0].probabilities
+            assert raw[0].routed == guarded[0].routed
+            assert raw[1] == guarded[1]
     with pytest.raises(FileExistsError):
         export.run(options)
     assert digest(path) == report["manifest_sha256"]

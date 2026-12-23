@@ -90,7 +90,10 @@ def build_bundle(work: Path) -> Path:
     records = [
         {
             "id": f"https://ror.org/{i:09d}",
-            "names": [{"types": ["ror_display"], "value": f"{name} University {i}"}],
+            "names": [
+                {"types": ["ror_display"], "value": f"{name} University {i}"},
+                *([{"types": ["acronym"], "value": "SCU"}] if i < 2 else []),
+            ],
             "locations": [],
             "status": "active",
             "relationships": [],

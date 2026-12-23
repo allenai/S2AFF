@@ -19,6 +19,10 @@ from .provenance import COUNTS, SUITES
 
 DRAWS = 2000
 KS = (8, 12, 24)
+# This is a post-score validation extension. Keep the original provenance counts
+# for replaying training exclusions, which already cover all 29,000 S2 inputs.
+MOVED_COUNT = 84
+MOVED_SHA256 = "32034267152d47c919be25126556f03bbee0abe7c5cf45d268bc36354dffb1b7"
 # Use the audit's source order for reproducible stratified bootstrap draws.
 OLD_SOURCES = {
     "bench:s2aff_gold": 613,
@@ -48,6 +52,21 @@ class Suite:
     slices: dict[str, Groups]
 
 
+def _extend_validation(root: Path, gold: list[Row]) -> None:
+    """Append the adjudicated empty answers without importing any evaluated rankings."""
+    path = root / "gold/test29k/shared_rule/labels_shared_rule_moved.jsonl"
+    if digest(path) != MOVED_SHA256:
+        raise ValueError("Shared-name validation SHA-256 mismatch")
+    moved = unique(rows(path), "row_id")
+    if len(moved) != MOVED_COUNT:
+        raise ValueError("Incomplete shared-name validation")
+    for rid, row in moved.items():
+        if row["required"] != [] or row["optional"] != [] or row["former"] != [] or not row["abstain"]:
+            raise ValueError("Expected only abstentions in shared-name validation")
+        gold.append({"id": rid, "string": row["string"], "required": [], "optional": [], "former": [], "promoted": []})
+    unique(gold)
+
+
 def inputs(root: Path, name: str) -> list[Row]:
     """Read a named unsealed suite, with strict row and ID coverage."""
     if name not in COUNTS:
@@ -56,6 +75,8 @@ def inputs(root: Path, name: str) -> list[Row]:
     gold = list(rows(path))
     if len(unique(gold)) != COUNTS[name]:
         raise ValueError(f"Incomplete {name} gold")
+    if name == "validation":
+        _extend_validation(root, gold)
     return gold
 
 

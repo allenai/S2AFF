@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import CARD_TOKENS, TAU
+from . import CARD_TOKENS, TAU, shared_names
 from .cascade import FAST_K, QWEN_COUNTS, QWEN_K
 from .io import Row, check_input, digest
 
@@ -78,6 +78,7 @@ class Bundle:
     ror_version: str
     indexed: int
     temperatures: dict[str, float]
+    shared_names: frozenset[str] | None = None
 
 
 def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
@@ -90,7 +91,14 @@ def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, f
     return temperatures
 
 
-def verify(root: Path, preset: str, *, manifest_sha256: str | None, ror_version: str | None) -> Bundle:
+def verify(
+    root: Path,
+    preset: str,
+    *,
+    manifest_sha256: str | None,
+    ror_version: str | None,
+    shared_name_guard: bool | None = None,
+) -> Bundle:
     """Check the complete inventory, the requested preset and the nested ROR release."""
     if preset not in QWEN_COUNTS:
         raise ValueError(f"Unknown preset: {preset}")
@@ -122,7 +130,14 @@ def verify(root: Path, preset: str, *, manifest_sha256: str | None, ror_version:
     temperatures = validate_temperatures(manifest.get("temperatures"), stages)
 
     files = manifest.get("files", {})
+    has_guard = "shared_name_guard" in manifest
+    if has_guard:
+        required.add(shared_names.FILE)
+    if shared_name_guard is not None and not isinstance(shared_name_guard, bool):
+        raise TypeError("Expected a boolean shared_name_guard")
     _verify_files(root, files, required)
+    if not has_guard and (shared_name_guard or shared_names.FILE in files):
+        raise ValueError("Missing shared-name guard metadata")
     if count == 2 and files["qwen.pt"] == files["qwen2.pt"]:
         raise ValueError("Accurate requires two distinct Qwen checkpoints")
     release = read_json(root / "registry/manifest.json")
@@ -138,4 +153,5 @@ def verify(root: Path, preset: str, *, manifest_sha256: str | None, ror_version:
     indexed = release.get("indexed")
     if type(indexed) is not int or indexed < (QWEN_K if count else FAST_K):
         raise ValueError("Invalid registry size for preset")
-    return Bundle(version, indexed, temperatures)
+    names = shared_names.load(root, manifest["shared_name_guard"], release) if has_guard else None
+    return Bundle(version, indexed, temperatures, None if shared_name_guard is False else names)

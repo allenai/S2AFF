@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from . import _bundle, adapters, qcards
+from . import _bundle, adapters, qcards, shared_names
 from .cascade import QWEN_K, Prediction, average
 from .eval import inputs
 from .io import Row, check_input, digest
@@ -145,6 +145,7 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     release = _bundle.read_json(registry / "manifest.json")
     if release["checkpoint_sha256"] != args.retriever_sha256:
         raise ValueError("Registry does not match the certified retriever SHA-256")
+    guard = shared_names.build(root, args.bench, release)
     for filename in ("index.pt", "ror_rich.jsonl"):
         if release["files"][filename] != digest(registry / filename):
             raise ValueError(f"Registry checksum mismatch: {filename}")
@@ -177,6 +178,7 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     manifest = {
         **_bundle.LOCKED,
         "ror_version": release["ror_version"],
+        "shared_name_guard": guard,
         "temperatures": temperatures,
         "verification": verification,
         "files": {p.relative_to(root).as_posix(): digest(p) for p in sorted(root.rglob("*")) if p.is_file()},
@@ -215,7 +217,9 @@ def main() -> None:
     parser.add_argument("--mm", type=Path, required=True, help="Full mmBERT weights")
     parser.add_argument("--qwen", type=Path, required=True, action="append", help="LoRA adapter, repeat for a pair")
     parser.add_argument("--temperatures", type=Path, required=True, help="JSON object of final-stage temperatures")
-    parser.add_argument("--bench", type=Path, required=True, help="Benchmark root containing v2/data/t2_dev.jsonl")
+    parser.add_argument(
+        "--bench", type=Path, required=True, help="Benchmark root with t2_dev, the source ROR dump and company_main.tsv"
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda", help="Device for the mandatory fp16 check")
     parser.add_argument("--out", type=Path, required=True, help="New local bundle directory")
     print(json.dumps(run(parser.parse_args()), indent=2, allow_nan=False))
