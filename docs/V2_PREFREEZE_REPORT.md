@@ -1,6 +1,8 @@
 # S2AFF v2.0 · Astra pre-freeze report
 
-**Gate C awaits human approval.** The two decisions are whether to freeze the exact checkpoints below and whether subsequent blind labeling should cover all 29,000 rows or a stratified subset. The blind input remains untouched.
+**Gate C approved · 22 December 2026.** Sergey approved the [frozen v2.0 release](../../../artifacts/s2aff-v2.0/freeze.json) at revision `42d5e85`. The separate labeling thread owns all 29,000 rows. The measurements here use only the unsealed suites.
+
+**[H100 Single Qwen addendum](#h100-single-qwen-addendum)** · All 16 runs are verified. Single Qwen reached 62.4 lists/s eager and 114.2 with CUDA Graphs. The tables below preserve the [original Gate C snapshot](../scratch/astra_gate_c/report_gate_snapshot.md), including the two measurements that were pending at review.
 
 [Gate 1](#gate-1-on-certified-candidate-lists) · [Four risks](#four-risks-to-review) · [Speed and parity](#end-to-end-performance) · [Hardware differences](#what-changes-across-hardware) · [Provenance](#provenance-certificate) · [Beaker](#beaker-closeout)
 
@@ -1105,3 +1107,20 @@ The jobs used free capacity at normal priority in `ai2/s2aff_v2` on the prepaid 
 [Gate C inventory](../scratch/astra_gate_c/inventory_gate.json) · [Worker assignments](../scratch/astra_gate_c/placement_gate.json) · [Verified local copies](../scratch/astra_gate_c/results/) · [Capacity checks](../scratch/astra_gate_c/availability.jsonl) · [Removal receipts](../scratch/astra_gate_c/cleanup.jsonl)
 
 </details>
+
+## H100 Single Qwen addendum
+
+**2026-12-23 00:29:25 UTC.** Both deferred measurements passed on the original bundle. Beaker preempted `01MAFT9D560BG78VCW7HXBV058` and `01MAFT9D8QJF4FJA00TJEHXFX5`. Each affected mode was retried once. Only completed runs contribute. Both jobs used H100s on the same Ceres host.
+
+| Mode | Lists/s | Gain | p50 ms | p95 ms | p99 ms | Peak GiB | Reserved GiB | Experiment and job ID |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 62.4 | — | 58.19 | 62.31 | 90.40 | 6.98 | 7.10 | [h4e](https://beaker.org/ex/01MAFY5HGD8BRWVTA1SCAF9AQP) `01MAFY5HKYRDEJ0J64MMV1R9GW` |
+| Graphs | 114.2 | +83.0% | 31.56 | 33.62 | 50.96 | 7.27 | 8.77 | [h4g](https://beaker.org/ex/01MAFXWQJZHSAK6WYY50Z036VG) `01MAFXWQPDYTAP2N7A6GJSEFDA` |
+
+Accurate was faster in both modes and scored higher on all five headline exact-match measures. With graphs enabled, Single Qwen used 4.11 GiB less peak allocated memory than Accurate. The Fast, Balanced and Accurate frontier is unchanged.
+
+On all 62,711 rows, both runs matched the H100 offline replay, single-input calls matched batches, and graphs matched eager. All four pairs of prediction files were byte-identical. Across all 16 runs, there were zero differences in answers, ranks, routes or probabilities over 1,003,376 live versus offline comparisons, 1,003,376 singleton versus batch comparisons and 501,688 graph versus eager comparisons. All 32 file pairs matched.
+
+The final Beaker audit found zero active Astra jobs and confirmed all 50 temporary datasets from the Gate C run absent after local verification. The local bundle and results are retained. The approved release is unchanged.
+
+[All timings and parity results](../scratch/astra_gate_c/speed.json) · [Worker assignments](../scratch/astra_gate_c/placement_final.json) · [Completed jobs](../scratch/astra_gate_c/inventory_finish.json) · [Final Beaker audit](../scratch/astra_gate_c/clean_beaker.json)
