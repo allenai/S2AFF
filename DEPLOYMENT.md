@@ -38,9 +38,9 @@ source .env
 
 ### Step 1: Decide on Version Number
 
-Current version: **0.202**
-
-Choose your new version number (e.g., `0.203`).
+For the classic pipeline use an increasing three-digit minor version, e.g. `0.302`.
+This keeps pip and older Scholar clients in agreement about release order.
+Use the same version for both Python distributions and the registry key.
 
 ### Step 2: Prepare Artifacts (if new model artifacts created)
 
@@ -61,36 +61,48 @@ aws s3 cp model_artifacts.tar.gz s3://ai2-s2-research/s2aff/model_artifacts.tar.
 
 ### Step 3: Update Version Numbers
 
-Update version in **all three files**:
+Update both Python package versions and the matching Rust extra. For example,
 
-1. **s2aff/pyproject.toml**
+1. **pyproject.toml** at the repository root
    ```toml
    [project]
-   version = "0.203"  # Update this
+   version = "0.302"
+   [project.optional-dependencies]
+   rust = ["s2aff_rust==0.302"]
    ```
 
 2. **s2aff_rust/pyproject.toml**
    ```toml
    [project]
-   version = "0.203"  # Update this
+   version = "0.302"
    ```
 
 3. **s2aff_rust/Cargo.toml**
    ```toml
    [package]
-   version = "0.2.1"  # Update this
+   version = "0.302.0"  # Cargo requires three components
    ```
 
-4. **Update Cargo.lock**
+4. **Refresh lockfiles** without upgrading unrelated crates.
    ```bash
-   cd s2aff_rust
-   cargo update
-   git add Cargo.lock
+   uv lock
+   (cd s2aff_rust && uv lock && cargo check)
    ```
 
 ### Step 4: Build and Publish Packages
 
-**IMPORTANT**: Publish s2aff_rust **BEFORE** s2aff (dependency order).
+Publish `s2aff_rust` **before** `s2aff`. For public PyPI, build both wheels in
+a clean checkout. Use CPython 3.11 on Linux x86-64 for the native wheel.
+
+```bash
+uv build --wheel
+uvx --with ziglang maturin build --manifest-path s2aff_rust/Cargo.toml --locked --release --zig --manylinux 2014 -i python3.11 --out dist
+uvx twine check --strict dist/*.whl
+```
+
+Verify the default wheel without Rust, then verify `s2aff[rust]` with the
+matching wheel, Timo requirements, and model tests before uploading. The
+internal-index scripts below are a separate publishing route.
 
 **Reference**: See [this branch](https://github.com/allenai/S2AFF/tree/add-rust-upgrade-version-0.2.1) for example upload scripts.
 
@@ -133,21 +145,15 @@ cd s2aff_rust
 - Builds Python package
 - Uploads to AI2 PyPI
 
-#### 4c. Clean Up PyPI Artifacts
-
-**Delete the `.tar.gz` source distribution files** from PyPI (keep only `.whl` files):
-
-```bash
-# Example: delete s2aff-0.203.tar.gz
-# Do this via the PyPI web interface at https://pip.s2.allenai.org/
-```
-
 ### Step 5: Upload Config to TIMO Registry
+
+Check that the new key is unused and `s2aff_lightgbm` requests the `rust`
+extra. Preserve previous registry files for rollback.
 
 ```bash
 # Upload config YAML to S3 (modify version in path)
 aws s3 cp s2aff/timo/config.yaml \
-  s3://ai2-timo-registry/model-configs/s2aff/0.203.yaml
+  s3://ai2-timo-registry/model-configs/s2aff/0.302.yaml
 
 # Verify upload
 aws s3 ls s3://ai2-timo-registry/model-configs/s2aff/
@@ -158,6 +164,11 @@ aws s3 ls s3://ai2-timo-registry/model-configs/s2aff/
 ## S2 Production Deployment Workflow
 
 ### Step 6: Update TIMO Service Config
+
+Check TeamCity's configured branch first. A push to a tracked branch can
+deploy directly to production. Prepare the change on a separate branch and
+coordinate the deployment with Scholar. The 0.302 image needs the S2AFF
+dependency overrides for PyArrow, Torch, tokenizers and setuptools.
 
 Update the [TIMO config](https://github.com/allenai/timo/blob/main/timo_services/configs/s2aff_v2.py) to point to the new S2AFF version.
 

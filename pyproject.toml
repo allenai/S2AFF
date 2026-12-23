@@ -4,41 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "s2aff"
-version = "0.300"
+version = "0.302"
 description = "Semantic Scholar's Affiliation Extraction: Link Your Raw Affiliations to ROR IDs"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
 dependencies = [
-  "numpy",
+  "numpy>=2",
   "scipy",
-  "pandas>=1.3",
+  "pandas>=2.2",
   "blingfire",
   "scikit-learn",
   "text_unidecode",
-  "simpletransformers",
-  "transformers<5",
+  "simpletransformers>=0.70.5",
+  # Older datasets releases import PyExtensionType, removed from modern PyArrow.
+  "datasets>=4",
+  "transformers>=4.57.6,<5",
   "awscli",
   "boto3",
   "nltk",
   "camel-kenlm==2025.9.16",
-  "hyperopt",
+  "hyperopt>=0.3",
   "lightgbm==4.6.0",
-  "torch>=2.6",
+  # Transformers 4.x imports DeBERTa with torch.jit.script, removed in Torch 2.16.
+  "torch>=2.6,<2.16",
   "pydantic",
   "pytest",
   "pytest-cov",
-  "pyarrow<21",
-  "s2aff_rust==0.300",
-  "setuptools==71.1.0",
+  "pyarrow>=26.0.1,<27",
 ]
 
 [project.optional-dependencies]
-v2 = [
-  "ijson>=3.3",
-  "transformers>=4.57.6,<5",
-  "tokenizers>=0.22.2",
-]
+rust = ["s2aff_rust==0.302"]
+v2 = ["ijson>=3.3", "tokenizers>=0.22.2"]
 
 [project.urls]
 Homepage = "https://github.com/allenai/S2AFF"
@@ -47,7 +45,7 @@ Homepage = "https://github.com/allenai/S2AFF"
 packages = {find = {where = ["."], exclude = ["scratch", "scratch.*", "build", "build.*", "dist", "dist.*"]}}
 
 [tool.uv.sources]
-s2aff-rust = { path = "s2aff_rust", editable = true }
+s2aff_rust = { path = "s2aff_rust" }
 torch = { index = "pytorch-cu126" }
 
 [[tool.uv.index]]

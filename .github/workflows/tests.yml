@@ -113,7 +113,7 @@ jobs:
           source .venv/bin/activate
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ner_model/ data/ner_model/
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/pairwise_model/ data/pairwise_model/
-          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*"
+          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*" --exclude "v2.0.1/*"
 
       - name: Verify models downloaded
         run: |
@@ -157,13 +157,14 @@ jobs:
       - name: Create venv
         run: uv venv --python 3.11
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Verify the default wheel works without Rust
+        env:
+          S2AFF_ROR_VERSION: v2.15-2026-10-20
+        run: |
+          uv pip install .
+          .venv/bin/python -I -c "from s2aff.rust_backend import rust_available; assert not rust_available()"
 
-      - name: Build Rust extension
-        run: uv pip install -e s2aff_rust
-
-      - name: Install dependencies
+      - name: Install the v2 test dependencies without Rust
         run: uv pip install -e ".[v2]"
 
       - name: Run tests with coverage threshold

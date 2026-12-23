@@ -65,7 +65,10 @@ def _local_models_available():
         data_dir / "raw_affiliations_lowercased.binary",
         data_dir / "lightgbm_model.booster",
     ]
-    if any(not path.is_file() for path in required_files):
+    try:
+        if any(not path.is_file() for path in required_files):
+            return False
+    except OSError:  # e.g. a WSL symlink read from Windows
         return False
 
     ner_dir = data_dir / "ner_model"

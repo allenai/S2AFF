@@ -10,7 +10,22 @@ The model has some heuristic rules for predicting "no ROR found". These are: (1)
 
 ## Installation
 
-### Quickstart (Python-only)
+### Install from PyPI
+
+Use Python 3.11 or newer. Starting with 0.302, the default install uses the
+Python pipeline and does not require a Rust wheel.
+
+```bash
+python -m pip install "s2aff>=0.302"
+```
+
+For native acceleration on CPython 3.11, Linux x86-64 (manylinux), install
+the matching extension with `python -m pip install "s2aff[rust]>=0.302"`.
+On other platforms, use the default install or build the extension from source
+as described below. Version 0.301 requires the native wheel even for Python
+inference, so an unpinned install on an unsupported platform can select 0.19.
+
+### Install from source (Python-only)
 ```
 git clone https://github.com/allenai/S2AFF.git
 cd S2AFF

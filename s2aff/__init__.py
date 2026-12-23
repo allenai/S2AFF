@@ -154,6 +154,9 @@ class S2AFF:
                 self.stage1_pipeline = "python"
             if self.stage2_pipeline == "rust":
                 self.stage2_pipeline = "python"
+        if self.stage1_pipeline == "python":
+            getattr(ror_index, "word_index", None)
+
     def _extract_id(self, raw_affiliation):
         return (
             self.ror_index.extract_ror(raw_affiliation)

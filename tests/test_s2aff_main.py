@@ -97,9 +97,11 @@ def test_s2aff_predict_converts_string_and_reranks(monkeypatch):
 
     model = S2AFF(ner, ror_index, pairwise, number_of_top_candidates_to_return=2, look_for_extractable_ids=False)
 
-    outputs = model.predict("Raw affiliation text")
+    raw = "A&amp;amp;M University"
+    outputs = model.predict(raw)
 
-    assert ner.last_input == ["Raw affiliation text"]
+    assert ner.last_input == [raw]
+    assert outputs[0]["raw_affiliation"] == raw
     assert pairwise.calls and pairwise.calls[0][1] == ["https://ror.org/1", "https://ror.org/2"]
     assert outputs[0]["stage2_candidates"] == ["https://ror.org/1"]
     assert outputs[0]["stage1_candidates"] == ["https://ror.org/1", "https://ror.org/2"]
