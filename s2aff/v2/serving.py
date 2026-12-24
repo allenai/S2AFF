@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import Lock
@@ -135,7 +135,9 @@ class _EncoderGraphs:
         *,
         retrieval: bool,
         arena: _Arena | None = None,
+        forward: _fixed.Forward | None = None,
     ) -> None:
+        """Capture ``forward`` as given, or verify each fixed-shape encoder bucket against the original."""
         self._encoder = encoder
         self._shapes = shapes
         self._retrieval = retrieval
@@ -151,7 +153,9 @@ class _EncoderGraphs:
         self._lock = arena.lock
         self._cache: dict[tuple[int, int], _Replay | None] = {}
         self._closed = False
-        self._optimized = _fixed.prepare(encoder, retrieval=retrieval)
+        # Fast mode supplies a forward that intentionally differs from the reference.
+        self._verify = forward is None
+        self._optimized = _fixed.prepare(encoder, retrieval=retrieval) if forward is None else forward
 
     def close(self) -> None:
         """Finish outstanding copies before releasing storage or replacing weights."""
@@ -161,6 +165,11 @@ class _EncoderGraphs:
                 self._stream.synchronize()
                 self._cache.clear()
                 self._optimized = None
+
+    def captured(self) -> int:
+        """Successful captures, excluding eager fallbacks."""
+        with self._lock:
+            return sum(entry is not None for entry in self._cache.values())
 
     def _capture(self, ids: Tensor, mask: Tensor) -> _Replay:
         static_ids, static_mask = ids.clone(), mask.clone()
@@ -173,11 +182,12 @@ class _EncoderGraphs:
             # Verify every new bucket against the original encoder before capture.
             # A mismatch reverts this shape to the original graph, without widening tolerances.
             fn = self._optimized or reference
-            expected = reference(static_ids, static_mask)
-            if self._optimized is not None and not torch.equal(fn(static_ids, static_mask), expected):
-                _LOG.warning("Using reference encoder for non-identical CUDA shape %s", tuple(ids.shape))
-                fn = reference
-            del expected
+            if self._verify and self._optimized is not None:
+                expected = reference(static_ids, static_mask)
+                if not torch.equal(fn(static_ids, static_mask), expected):
+                    _LOG.warning("Using reference encoder for non-identical CUDA shape %s", tuple(ids.shape))
+                    fn = reference
+                del expected
             fn(static_ids, static_mask)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self._arena.pool, stream=self._stream):
@@ -220,6 +230,86 @@ class _EncoderGraphs:
             return result
 
 
+class _StaticGraph:
+    """One fast-mode function of fixed-shape tensors, captured on first use and replayed in an arena.
+
+    Inputs of any other shape, dtype or device return None, and the caller runs the
+    same function eagerly. Replay and eager execution use identical kernels.
+    """
+
+    def __init__(self, fn: Callable[..., Tensor], arena: _Arena) -> None:
+        self._fn = fn
+        self._arena = arena
+        self._lock = arena.lock
+        self._stream = arena.stream
+        self._static: tuple[Tensor, ...] | None = None
+        self._graph: torch.cuda.CUDAGraph | None = None
+        self._output: Tensor | None = None
+        self._failed = False
+        self._closed = False
+
+    def close(self) -> None:
+        """Finish outstanding copies before releasing storage or replacing weights."""
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._stream.synchronize()
+                self._graph = self._static = self._output = None
+
+    def captured(self) -> int:
+        with self._lock:
+            return int(self._graph is not None)
+
+    def _matches(self, inputs: Sequence[Tensor]) -> bool:
+        return all(t.device == self._arena.device for t in inputs) and (
+            self._static is None
+            or (
+                len(inputs) == len(self._static)
+                and all(a.shape == b.shape and a.dtype == b.dtype for a, b in zip(inputs, self._static, strict=True))
+            )
+        )
+
+    def _capture(self, inputs: Sequence[Tensor]) -> None:
+        static = tuple(t.clone() for t in inputs)
+        with _CAPTURE:
+            # Compile Triton and Inductor kernels, and settle lazy state, before capture.
+            for _ in range(2):
+                self._fn(*static)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._arena.pool, stream=self._stream):
+                output = self._fn(*static)
+        self._static, self._graph, self._output = static, graph, output
+
+    def run(self, inputs: Sequence[Tensor]) -> Tensor | None:
+        """Return an independent output, or None to ask the caller to run eagerly."""
+        if not torch.is_inference_mode_enabled() or not self._matches(inputs):
+            return None
+        with self._lock, torch.cuda.device(self._arena.device):
+            if self._closed or self._failed or torch.cuda.is_current_stream_capturing():
+                return None
+            caller = torch.cuda.current_stream()
+            self._stream.wait_stream(caller)
+            result = None
+            with torch.cuda.stream(self._stream):
+                if self._graph is None:
+                    try:
+                        self._capture(inputs)
+                    except RuntimeError as error:
+                        _LOG.warning(
+                            "CUDA graph capture failed for a fast-mode encoder, using eager inference (%s)", error
+                        )
+                        self._failed = True
+                if self._graph is not None and self._static is not None and self._output is not None:
+                    for dest, src in zip(self._static, inputs, strict=True):
+                        dest.copy_(src)
+                    self._graph.replay()
+                    result = self._output.clone()
+            caller.wait_stream(self._stream)
+            if result is not None:
+                result.record_stream(caller)
+            return result
+
+
 def _for_stage(stage: Index | Scorer, arenas: _Arenas | None = None) -> _EncoderGraphs | None:
     from .adapters import LoRALinear
     from .retriever import Index
@@ -247,16 +337,16 @@ def _for_stage(stage: Index | Scorer, arenas: _Arenas | None = None) -> _Encoder
     arena = None
     if arenas is not None:
         arena = arenas.get(device, reader=isinstance(encoder, transformers.Qwen3Model) and not retrieval)
-    return _EncoderGraphs(encoder, shapes, retrieval=retrieval, arena=arena)
+    forward = None if isinstance(stage, Index) else stage._fused
+    return _EncoderGraphs(encoder, shapes, retrieval=retrieval, arena=arena, forward=forward)
 
 
 def captured_shapes(stage: Index | Scorer) -> int:
     """Count successful captures while the serving context is active, excluding eager fallbacks."""
-    graphs = stage._graphs
-    if graphs is None:
-        return 0
-    with graphs._lock:
-        return sum(entry is not None for entry in graphs._cache.values())
+    packed = stage._packed
+    if packed is not None:
+        return packed.graph.captured() if packed.graph is not None else 0
+    return stage._graphs.captured() if stage._graphs is not None else 0
 
 
 @contextmanager
@@ -266,6 +356,8 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     Enter once before accepting requests and exit after draining them. Keep weights and
     device placement fixed. Loading a state dict retires that encoder's graphs until the
     next context. CPU, dynamic batches and unrecognized configurations stay eager.
+    In fast mode, the retriever and mmBERT each replay one packed shape, and Qwen
+    readers replay their fused projections without comparing them to the reference.
     The graphs on one device share a memory pool, a replay stream and a lock, so
     replays of different stages are serialized on the GPU. Each Qwen reader after
     the first gets its own arena, so Accurate's two seeds can replay concurrently.
@@ -273,8 +365,18 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     arenas = _Arenas()
     with ExitStack() as stack:
         for stage in stages:
-            if stage._graphs is not None:
+            packed = stage._packed
+            if stage._graphs is not None or (packed is not None and packed.graph is not None):
                 raise RuntimeError("CUDA graphs already enabled on this stage")
+            if packed is not None:
+                # A fast-mode retriever or mmBERT replays one packed shape instead.
+                static = _StaticGraph(packed.static, arenas.get(packed.device, reader=False))
+                hook = packed.encoder.register_load_state_dict_pre_hook(lambda *args, g=static: g.close())
+                stack.callback(hook.remove)
+                stack.callback(static.close)
+                stack.callback(setattr, packed, "graph", None)
+                packed.graph = static
+                continue
             graphs = _for_stage(stage, arenas)
             if graphs is not None:
                 hook = graphs._encoder.register_load_state_dict_pre_hook(lambda *args, cache=graphs: cache.close())

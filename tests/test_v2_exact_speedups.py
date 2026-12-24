@@ -293,7 +293,10 @@ def test_graphs_share_one_pool_and_stream_across_encoders_exactly():
         serving._EncoderGraphs(models[0], shapes, retrieval=False, arena=elsewhere)
     # A serving context shares one arena per device, except that each additional Qwen
     # reader gets its own, so Accurate's seeds can replay concurrently.
-    stages = [SimpleNamespace(_fixed_shapes=True, _graphs=None, reader=SimpleNamespace(encoder=m)) for m in models]
+    stages = [
+        SimpleNamespace(_fixed_shapes=True, _graphs=None, _packed=None, _fused=None, reader=SimpleNamespace(encoder=m))
+        for m in models
+    ]
     mm = ModernBertModel(
         ModernBertConfig(
             vocab_size=64,
@@ -307,7 +310,11 @@ def test_graphs_share_one_pool_and_stream_across_encoders_exactly():
         )
     )
     mm_stage = SimpleNamespace(
-        _fixed_shapes=True, _graphs=None, reader=SimpleNamespace(encoder=mm.eval().cuda().half())
+        _fixed_shapes=True,
+        _graphs=None,
+        _packed=None,
+        _fused=None,
+        reader=SimpleNamespace(encoder=mm.eval().cuda().half()),
     )
     with serving.cuda_graphs(*cast("list[Any]", [stages[0], mm_stage, stages[1]])):
         first, fast, second = (stage._graphs for stage in (stages[0], mm_stage, stages[1]))

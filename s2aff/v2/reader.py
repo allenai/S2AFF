@@ -8,7 +8,7 @@ from array import array
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
@@ -17,12 +17,19 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokeniz
 
 from . import CARD_TOKENS, LIST_SIZES, adapters, qcards
 from ._batching import fixed_batches
+from ._packed import Batch
 from .io import Row, candidates
 from .serving import _EncoderGraphs
+
+if TYPE_CHECKING:
+    from ._fixed import FusedQwen
+    from ._packed import PackedReader
 
 MMBERT = "base"
 QWEN = "qwen3-1.7b"
 BODY_CACHE = 65536
+# Fast-mode mmBERT packs the first rows of a large request while the GPU scores them.
+OVERLAP_ROWS, OVERLAP_MIN = 128, 160
 
 
 def sample_ids(row: Row, rng: random.Random, list_sizes: Sequence[int] = LIST_SIZES) -> list[str]:
@@ -241,12 +248,22 @@ class Reader(nn.Module):
         attention = torch.from_numpy(mask).to(device, non_blocking=True)
         return _Tensors(tokens, attention, positions, bool(lengths[0] < width))
 
-    def _run(self, inputs: _Tensors, graphs: _EncoderGraphs | None = None) -> Tensor:
+    def _run(self, inputs: _Tensors, graphs: _EncoderGraphs | None = None, fused: FusedQwen | None = None) -> Tensor:
+        """Head logits. ``fused`` is fast mode's eager Qwen forward for the graph shapes."""
         tokens, attention, positions = inputs.tokens, inputs.attention, inputs.positions
         device = positions.device
         hidden = None
         if graphs is not None and not self.training and inputs.padded:
             hidden = graphs.replay(self.encoder, tokens, attention)
+        elif (
+            fused is not None
+            and not self.training
+            and inputs.padded
+            and (tokens.shape[0], tokens.shape[1]) in fused.shapes
+            and fused.valid()
+        ):
+            # Without graphs, fast mode runs the same fused function on the same shapes.
+            hidden = fused(tokens, attention)
         if hidden is None:
             with torch.autocast("cuda", dtype=self.amp_dtype, enabled=self.training and device.type == "cuda"):
                 hidden = self.encoder(input_ids=tokens, attention_mask=attention).last_hidden_state
@@ -334,6 +351,9 @@ class Scorer:
         self.budget, self.size = budget, size
         self._fixed_shapes = fp16 and self.reader.head.weight.is_cuda
         self._graphs: _EncoderGraphs | None = None
+        # Fast mode (see _packed.enable): packed mmBERT, or fused Qwen projections.
+        self._packed: PackedReader | None = None
+        self._fused: FusedQwen | None = None
 
     def same_inputs(self, other: Scorer) -> bool:
         """True when ``other`` packs and uploads identical tensors, so one upload serves both."""
@@ -342,6 +362,7 @@ class Scorer:
             and (self.budget, self.size) == (other.budget, other.size)
             and self.reader.pad == other.reader.pad
             and self.reader.head.weight.device == other.reader.head.weight.device
+            and (self._packed is None) == (other._packed is None)
             and self.builder.same_inputs(other.builder)
         )
 
@@ -368,9 +389,15 @@ class Scorer:
         inputs = Inputs(
             self.builder, [{"string": s, "candidates": c} for s, c in zip(texts, lists, strict=True)], cards
         )
-        groups = [
-            (real, self.reader._tensors(padded, width), count) for real, padded, width, count in self._groups(inputs)
-        ]
+        groups: list[tuple[list[ListInput], _Tensors | Batch, int]]
+        if self._packed is not None:
+            items = [inputs.pack(i) for i in range(len(inputs.rows))]
+            groups = [(rows, batch, batch.count) for rows, batch in self._packed.batches(items)]
+        else:
+            groups = [
+                (real, self.reader._tensors(padded, width), count)
+                for real, padded, width, count in self._groups(inputs)
+            ]
         return Prepared(len(texts), groups)
 
     @property
@@ -402,7 +429,13 @@ class Scorer:
         chunks = []
         for batch, tensors, count in prepared.groups:
             layout.extend((row.index, len(row.ends)) for row in batch)
-            chunks.append(self.reader._run(tensors, self._graphs).sigmoid()[:count])
+            if isinstance(tensors, Batch):
+                if self._packed is None:
+                    raise RuntimeError("Packed inputs require a fast-mode reader")
+                logits = self._packed.run(tensors)
+            else:
+                logits = self.reader._run(tensors, self._graphs, self._fused)
+            chunks.append(logits.sigmoid()[:count])
         return Launched(prepared.rows, layout, torch.cat(chunks) if chunks else None)
 
     @torch.inference_mode()
@@ -431,6 +464,11 @@ class Scorer:
         self, texts: Sequence[str], lists: Sequence[list[str]], cards: dict[tuple[str, str], str] | None = None
     ) -> list[list[float]]:
         """Score only the supplied candidates. Never pass labels into prediction."""
+        if self._packed is not None and len(texts) > OVERLAP_MIN:
+            # Rows are scored independently, so the split changes no value.
+            head = self.launch(self.prepare(texts[:OVERLAP_ROWS], lists[:OVERLAP_ROWS], cards))
+            tail = self.launch(self.prepare(texts[OVERLAP_ROWS:], lists[OVERLAP_ROWS:], cards))
+            return self.collect(head) + self.collect(tail)
         return self.run(self.prepare(texts, lists, cards))
 
 
@@ -447,7 +485,7 @@ class Prepared:
     """One request packed into reader microbatches and uploaded to the reader device."""
 
     rows: int
-    groups: list[tuple[list[ListInput], _Tensors, int]]
+    groups: list[tuple[list[ListInput], _Tensors | Batch, int]]
 
 
 @dataclass(frozen=True)

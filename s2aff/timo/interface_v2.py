@@ -28,6 +28,7 @@ class PredictorConfig(BaseSettings):
 
     preset: Preset = "balanced"
     cuda_graphs: bool = True
+    fast_mode: bool = True
     device: str | None = None
     manifest_sha256: str | None = None
     ror_version: str | None = None
@@ -46,6 +47,7 @@ class Predictor:
             preset=config.preset,
             cuda_graphs=config.cuda_graphs,
             device=config.device,
+            fast_mode=config.fast_mode,
             manifest_sha256=config.manifest_sha256,
             ror_version=config.ror_version,
             shared_name_guard=config.shared_name_guard,

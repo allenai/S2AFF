@@ -10,6 +10,7 @@ import unicodedata
 from collections.abc import Iterator, Sequence
 from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -21,6 +22,9 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokeniz
 from ._batching import fixed_batches
 from .io import Row, digest, rows, unique
 from .serving import _EncoderGraphs
+
+if TYPE_CHECKING:
+    from ._packed import PackedIndex
 
 QUERY_LIMIT = 512
 CARD_LIMIT = 256
@@ -60,14 +64,20 @@ def segments(text: str) -> list[str]:
 def merge_rr(full: Tensor, segs: Tensor, depth: int) -> tuple[list[float], list[int]]:
     """First RR_FULL of the full list, then RR_ROUNDS rounds of each segment's next new card by score, then fill."""
     fv, fh = full.topk(depth)
-    fv, fh = fv.tolist(), fh.tolist()
     sv, sh = segs.topk(depth, dim=1)
-    sv, sh = sv.tolist(), sh.tolist()
+    return merge_ranked((fv.tolist(), fh.tolist()), list(zip(sv.tolist(), sh.tolist(), strict=True)), depth)
+
+
+def merge_ranked(
+    full: tuple[list[float], list[int]], parts: list[tuple[list[float], list[int]]], depth: int
+) -> tuple[list[float], list[int]]:
+    """``merge_rr`` on already ranked (values, indices) lists of at least ``depth`` entries."""
+    fv, fh = full
     out: dict[int, float] = dict(zip(fh[:RR_FULL], fv[:RR_FULL], strict=True))
-    pointer = [0] * len(sh)
+    pointer = [0] * len(parts)
     for _ in range(RR_ROUNDS):
         picks: list[tuple[float, int]] = []
-        for j, (vals, hits) in enumerate(zip(sv, sh, strict=True)):
+        for j, (vals, hits) in enumerate(parts):
             while pointer[j] < depth and hits[pointer[j]] in out:
                 pointer[j] += 1
             if pointer[j] < depth:
@@ -76,7 +86,7 @@ def merge_rr(full: Tensor, segs: Tensor, depth: int) -> tuple[list[float], list[
         # Two segments may share their next card: keep the first (higher score) only.
         for value, hit in sorted(picks, key=lambda p: -p[0]):
             out.setdefault(hit, value)
-    for value, hit in zip(fv, fh, strict=True):
+    for value, hit in zip(fv[:depth], fh[:depth], strict=True):
         out.setdefault(hit, value)
     items = list(out.items())[:depth]
     return [v for _, v in items], [h for h, _ in items]
@@ -292,6 +302,8 @@ class Index:
         self.matrix = matrix.to(next(model.parameters()).device)
         self._fixed_shapes = self.matrix.is_cuda
         self._graphs: _EncoderGraphs | None = None
+        # Fast mode (see _packed.enable): prefix-cached queries and a bf16 scan.
+        self._packed: PackedIndex | None = None
 
     def written(self, text: str) -> Iterator[str]:
         """Prioritize explicit identifiers in text order, resolving withdrawn successors."""
@@ -448,6 +460,8 @@ class Index:
         """Search in bounded score blocks and keep one answer per input in original order."""
         if not 0 < k <= len(self.ids):
             raise ValueError("Invalid retrieval depth")
+        if self._packed is not None:
+            return self._packed_search(self._packed, texts, k, rr=rr)
         output = []
         depth = min(len(self.ids), max(50, k))
         # Every use reads at most k identities and k + 1 values of a ranked list.
@@ -486,5 +500,25 @@ class Index:
                         offset += len(group)
             for text, order in zip(batch, hits, strict=True):
                 ranked = dict.fromkeys([*self.written(text), *(self.ids[i] for i in order)])
+                output.append(list(ranked)[:k])
+        return output
+
+    def _packed_search(self, packed: PackedIndex, texts: Sequence[str], k: int, *, rr: bool) -> list[list[str]]:
+        """Fast mode: rank each query and segment once in fixed blocks, then merge the segments."""
+        output = []
+        depth = min(len(self.ids), max(50, k))
+        for start in range(0, len(texts), 512):
+            batch = texts[start : start + 512]
+            parts = [segments(s) if rr else [] for s in batch]
+            vectors = packed.encode([*batch, *(s for group in parts for s in group)])
+            values, ranks = packed.ranked(vectors, depth)
+            at = len(batch)
+            for i, (text, group) in enumerate(zip(batch, parts, strict=True)):
+                order = ranks[i]
+                if group:
+                    pieces = list(zip(values[at : at + len(group)], ranks[at : at + len(group)], strict=True))
+                    _, order = merge_ranked((values[i], order), pieces, depth)
+                    at += len(group)
+                ranked = dict.fromkeys([*self.written(text), *(self.ids[j] for j in order)])
                 output.append(list(ranked)[:k])
         return output

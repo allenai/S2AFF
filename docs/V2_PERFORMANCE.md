@@ -118,13 +118,57 @@ ModernBERT compiles its MLP with `torch.compile`. Reusing an Inductor cache writ
 
 ### Two-stream Accurate seeds
 
-Accurate now scores its two Qwen seeds concurrently on two CUDA streams, each with its own graph pool. On the 3080, two of three fresh graph processes and one eager process reproduced the `cb4caef` validation digest exactly, as did two sequential control processes. The third graph process changed mmBERT probabilities by at most 0.0004 in 2,045 of 2,271 rows. One of them crossed the 0.98 routing bound, so that row also reran with 12 candidates. Every answer stayed the same. mmBERT finishes before the two streams start, and in-process comparisons of concurrent and sequential scoring found no difference, so we attribute this to ModernBERT's per-process compilation.
+Accurate now scores its two Qwen seeds concurrently on two CUDA streams, each with its own graph pool. On the 3080, two of three fresh graph processes and one eager process reproduced the `cb4caef` validation digest exactly, as did two sequential control processes. The third graph process changed mmBERT probabilities by at most 0.0004 in 2,045 of 2,271 rows. One of them crossed the 0.98 routing bound, so that row also reran with 12 candidates. Every answer stayed the same. mmBERT finishes before the two streams start, and in-process comparisons of concurrent and sequential scoring found no difference. A later eager process with a single stream produced the same output, which confirms ModernBERT's per-process compilation as the cause.
 
 The three graph processes ran at 61.2, 70.0 and 76.0 strings/s with two streams. The two sequential processes ran at 67.8 and 74.0, within the same process-to-process spread. In eager mode, two processes ran at 50.5 and 60.8 strings/s with two streams and one ran at 61.5 sequentially. Peak reserved memory rose from 9.30 to 9.37 GiB with graphs and from 7.61 to 7.85 GiB in eager mode. This path runs one reader twice on a card that is already full, so it does not predict the effect for real Accurate on a larger GPU. L40S measurements are pending.
 
+## Fast mode on an RTX 3080
+
+[Fast mode](V2_SERVING.md#fast-mode) is on by default. These local measurements used the RTX 3080, software and timing strings described [above](#local-rtx-3080). "Exact" is the same code with `fast_mode=False`. Every run used a fresh process. L40S throughput and test-set verification of the packaged code are pending.
+
+With PyTorch's default allocator settings, fast mode nearly doubled Fast. Balanced and the Accurate path filled the card, as they do in exact mode, and their throughput varied between processes. Ranges show repeated processes on the same afternoon.
+
+| Preset · mode | Strings/s `cb4caef` | Strings/s exact | Strings/s fast | Duplicate batch exact | Duplicate batch fast | Peak reserved GiB exact | Peak reserved GiB fast |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast · graphs | 205.3 | 216.8 | 381.0 | 977.0 | 1777.6 | 5.84 | 4.98 |
+| Fast · eager | 135.3 | 142.2 | 368.1 | 653.4 | 1723.4 | 4.40 | 4.84 |
+| Balanced · graphs | 19.4 | 102.0–120.3 | 100.0–122.0 | 540–614 | 512–634 | 9.04 | 9.20 |
+| Balanced · eager | 83.2 | 85.4–85.7 | 120.6–142.1 | 437–442 | 629–754 | 7.61 | 9.20 |
+| Accurate path · graphs | – | 76.6 | 76.3 | – | – | 9.37 | 9.20 |
+| Accurate path · eager | 59.6 | 61.8 | 93.4 | – | – | 7.85 | 9.20 |
+
+Fast mode keeps 7.73 GiB resident for Balanced, compared with 7.41 GiB for exact graphs and 6.59 GiB for exact eager execution. Its peak allocation is lower than exact graphs, 7.96 against 8.50 GiB, but its allocations fragment the default allocator. Every Balanced and Accurate run reported a full device, shared with our desktop applications.
+
+PyTorch's expandable segments remove most of that fragmentation. We repeated the comparison with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, interleaving exact and fast processes. Balanced repeated within 2% across two rounds.
+
+| Expandable segments | Strings/s exact | Strings/s fast | Change | Peak reserved GiB exact | Peak reserved GiB fast |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fast · graphs | 215.7 | 381.0 | +77% | 5.67 | 4.96 |
+| Balanced · graphs | 106.7–108.7 | 158.5–160.9 | +48% | 8.92 | 8.26 |
+| Balanced · eager | 85.2–86.5 | 155.3 | +81% | 7.64 | 7.96 |
+| Accurate path · graphs | 76.4 | 108.2 | +42% | 9.26 | 8.66 |
+| Accurate path · eager | – | 99.4 | – | – | 8.24 |
+
+These runs preceded a change that releases the projection storage freed by Qwen fusion after warm-up. That change affects memory only. It lowered Balanced eager reserved memory after warm-up from 9.35 to 8.49 GiB under the default allocator and let the Accurate path finish in eager mode. Without it, that run spilled into host memory and did not finish its timing in 25 minutes.
+
+### Agreement with the exact path
+
+Fast mode is close to, but not identical with, the exact path. We compared fast mode with `cb4caef` on all 64,982 development rows for Fast and on the 2,271 validation rows for Balanced. Counts follow the [packed alternative](#packed-alternative). Ranks count any change to the retained candidate list. Sets count changed answer sets, and ordered counts also include reordering alone.
+
+| 3080 preset | Rows | Ranks | Routes | Sets | Ordered |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fast · development | 64,982 | 8,150 | 0 | 34 | 69 |
+| Balanced · validation | 2,271 | 332 | 4 | 0 | 3 |
+
+The Fast counts match the L40S prototype: 8,174 ranks, 0 routes, 35 sets and 70 ordered over 65,194 rows, which include 212 rows our local development copy lacks. The Accurate path averages one reader twice, so its answers equal Balanced.
+
+Every fast-mode result was independent of batching. For Fast and Balanced, with and without CUDA graphs, we predicted 2,292 inputs: the validation strings plus 21 edge cases. These included empty and whitespace-only strings, CJK, Cyrillic and accented text, URLs and GRID IDs, and three strings of 3,000 to 3,600 characters. Single calls, reversed and shuffled batches, and raw cascades in chunks of 1, 7 and 512 all matched the batch of 512 exactly. Repeated strings returned equal copies. All 18 distinct development strings that trigger the shared-name rule returned empty arrays, and the three that route in Balanced kept `routed`. Graph and eager execution returned identical results. Fast mode runs no `torch.compile` code, and 25 Balanced or Accurate processes and 6 Fast processes reproduced their validation digests exactly.
+
+With `fast_mode=False`, the package reproduced `cb4caef` exactly, with no tolerance: Fast on all development rows, and Balanced and the Accurate path on validation, with and without graphs. Across both branches, 31 of 34 exact-path processes reproduced the reference digest. The other three changed mmBERT probabilities in the last digits, including two with identical output, one of them eager with a single stream. ModernBERT's `torch.compile` code is the only part of the exact path that varies between processes, as noted [above](#local-rtx-3080).
+
 ## Packed alternative
 
-These separate L40S experiments replace retrieval and mmBERT with variable-length packed computation. The second variant also reuses the shared causal instruction, reduces the token budgets and overlaps CPU and GPU work. Both retain the fixed-shape Qwen readers. Neither variant ships in the package.
+These separate L40S experiments replace retrieval and mmBERT with variable-length packed computation. The second variant also reuses the shared causal instruction, reduces the token budgets and overlaps CPU and GPU work. Both retain the fixed-shape Qwen readers. The packaged [fast mode](#fast-mode-on-an-rtx-3080) follows the second variant and also fuses the Qwen projections. These measurements used the prototype.
 
 Speed changes use the fixed-shape preset as the denominator. Counts compare against stock, which matched fixed. Development covers 65,194 rows. The retained test covers 28,916 rows. Sets count changes to the returned IDs. Ordered counts also include reordering alone. These are disagreements, with no implication about which answer is correct.
 
