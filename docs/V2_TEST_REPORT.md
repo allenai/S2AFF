@@ -48,6 +48,23 @@ Link precision and recall use occurrence weights. Distinct-string Exact uses the
 | OpenAlex v3 public | 97.349 | 88.088 | 84.130 | 86.274 |
 | S2AFF v0.300 | 90.134 | 77.625 | 69.217 | 73.761 |
 
+## Follow-up production sample · 200,000 rows
+
+To narrow the confidence interval on empty correct (abstention on rows with no matching organization), we ran a separate pre-registered 200,000-row unseen production sample and evaluated the five systems once each (9,413 distinct labeled strings, 10,522 selected rows; 5,000 bootstrap draws, seed 20261223; reported separately and not pooled with the holdout). Empty rows account for an estimated 8.96% of production traffic (17,920 of 200,000).
+
+| System | Empty correct [95% CI] | Exact [95% CI] |
+| --- | ---: | ---: |
+| Fast | 87.78 [85.10, 90.40] | 96.81 [96.31, 97.28] |
+| Balanced | 89.22 [86.45, 91.93] | 97.33 [96.88, 97.77] |
+| Accurate | 89.22 [86.47, 91.93] | 97.39 [96.94, 97.82] |
+| Setpoint Fast 2.17 | 88.79 [86.11, 91.42] | 95.69 [95.10, 96.24] |
+| Setpoint Full 2.17 | 89.75 [87.24, 92.12] | 96.38 [95.88, 96.86] |
+
+- Accurate vs Setpoint Full (primary): empty correct −0.54 [−2.03, +0.66] (tied), Exact +1.01 [+0.56, +1.46].
+- Balanced vs Setpoint Full: empty correct −0.54 [−2.04, +0.67] (tied), Exact +0.95 [+0.50, +1.41].
+- Fast vs Setpoint Full: empty correct −1.98 [−3.29, −0.89] (behind), Exact +0.42 [−0.03, +0.87].
+- Fast vs Setpoint Fast: empty correct −1.01 [−2.30, +0.53] (tied), Exact +1.12 [+0.62, +1.64].
+
 ## Development results with the shared-name rule
 
 The [original pre-freeze comparison](V2_PREFREEZE_REPORT.md#what-changes-across-hardware) used v2.0. To separate the effect of the v2.0.1 rule from the execution changes, we applied the same 0.50 threshold to the saved L40S probability vectors before and after abstention. Removing the rule reproduced every v2.0 L40S micro Exact and Link F1 entry below to the original precision.
@@ -66,6 +83,7 @@ The rule fired on 17 of 54,616 old test strings per preset. Four answers were al
 - Exact requires every required ID and admits only required or optional IDs. Link F1 pools true positives, false positives and missing required links. Optional answers are neutral. Intervals use 10,000 paired paper bootstrap samples within design strata, seed 0. They condition on row selection and labels, with no adjustment for multiple comparisons.
 - A second blind reading of 15,867 rows changed 30 labels. On the 11 affected holdout rows, every system had six losses, one gain and four unchanged outcomes. Each lost 0.04073 percentage points of weighted Exact. The paired Exact differences and intervals on that holdout stayed unchanged.
 - The SHA-256 of the retained v4 labels is `75a7b9e12a264995dc63bb2ecee66af91278a85566c78a9e4a98b8f43c3771f8`. The [bundle](../README.md#neural-quickstart) manifest SHA-256 is `a63c61120badfe3b00bcd982b00771fd06a7d2a324fe89f2056c5601683d4a76`. Its weights and ROR v2.17 index are identical to v2.0. The code adds a lookup for shared names and a company exemption. It leaves the generic branch out.
+- Training, development, retained v4 test and 200,000-row follow-up datasets are published at `s3://ai2-s2-research-public/s2aff-release/v2_data/` (with source attributions and licences in its `README.md`).
 
 ## Appendix · All 29,000 rows
 

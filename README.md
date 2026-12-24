@@ -45,7 +45,7 @@ Start with **Balanced**. All three presets retrieve candidates with SPECTER3 and
 
 Exact is the percentage of affiliations with the complete allowed set of organizations. The old benchmark contains 54,616 rows from eleven sources and includes the [effect of the v2.0.1 shared-name rule](docs/V2_TEST_REPORT.md#development-results-with-the-shared-name-rule). All five S2 columns report Exact percentages using v4 labels. The holdout uses occurrence weights. The last four columns show metadata with and without a PDF, GROBID extractions and an additional non-Latin panel. The 84 rows were removed after scoring the original sample and added to validation. See [Link F1, baselines and paired intervals](docs/V2_TEST_REPORT.md).
 
-Throughput counts affiliations per second, including tokenization, retrieval, routing and postprocessing. We measured warm batches of 512 on one L40S. The GPU path uses fixed shapes and CUDA graphs by default. Pass `cuda_graphs=False` for eager inference or `device="cpu"` for CPU. See [throughput, latency, memory and exact parity](docs/V2_PERFORMANCE.md).
+Throughput counts affiliations per second, including tokenization, retrieval, routing and postprocessing. We measured warm batches of 512 on one L40S. The GPU path uses fixed shapes and CUDA graphs by default. Pass `cuda_graphs=False` for eager inference or `device="cpu"` for CPU. See [throughput, latency, memory and exact parity](docs/V2_PERFORMANCE.md). Training, development, v4 test and 200,000-row follow-up datasets are published at `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
 
 ### Migrating from v0.300
 
@@ -99,7 +99,7 @@ No activation required; commands below use `uv run --python .venv`.
 
 Download the models (expected size ~3.4 GiB):
 ```
-AWS_REGION=us-west-2 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release data/ --exclude 'v2.0.1/*'
+AWS_REGION=us-west-2 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release data/ --exclude 'v2.0.1/*' --exclude 'v2_data/*'
 ```
 
 ### Optional: Rust acceleration (faster)
