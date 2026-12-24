@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -215,7 +216,11 @@ class Reader(nn.Module):
             raise ValueError("Reader architecture mismatch")
         if model == QWEN:
             cfg.use_cache = False
-        state = None if checkpoint is None else torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
+        state = (
+            None
+            if checkpoint is None
+            else torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=os.name != "nt")
+        )
         if state is not None:
             config = state["config"]
             expected = {
@@ -225,6 +230,7 @@ class Reader(nn.Module):
                 "card_tokens": CARD_TOKENS,
             }
             if any(config.get(k) != v for k, v in expected.items()):
+                del state
                 raise ValueError("Incompatible reader checkpoint")
         if state is None or "adapter" in state:
             encoder = AutoModel.from_pretrained(

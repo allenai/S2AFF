@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 import shutil
 from pathlib import Path
@@ -53,13 +54,14 @@ def _snapshot(models: Path, root: Path, name: str) -> None:
 def _checkpoint(path: Path, base: Path, *, adapter: bool = False) -> Row:
     """Check checkpoint role and available provenance before instantiating the model."""
     check_input(path)
-    state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    state = torch.load(path, map_location="cpu", weights_only=True, mmap=os.name != "nt")
     role = "adapter" if adapter else "model"
     if (
         not isinstance(state, dict)
         or state.keys() & {"model", "adapter"} != {role}
         or not isinstance(state.get("config"), dict)
     ):
+        del state
         raise ValueError(f"Expected {'LoRA adapter' if adapter else 'full weights'}: {path}")
     config = state["config"]
     del state

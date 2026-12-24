@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import unicodedata
 from collections.abc import Iterator, Sequence
@@ -190,7 +191,7 @@ class Retriever(nn.Module):
                 str(base), config=cfg, dtype=torch.float32, attn_implementation="sdpa", **api
             )
             return cls(encoder, tok.pad_token_id), tok
-        state = torch.load(weights, map_location="cpu", mmap=True, weights_only=True)
+        state = torch.load(weights, map_location="cpu", mmap=os.name != "nt", weights_only=True)
         config = state["config"]
         expected = {
             "base": "specter3-base",
@@ -201,10 +202,13 @@ class Retriever(nn.Module):
             "withdrawn": "drop",
         }
         if any(config.get(name) != value for name, value in expected.items()):
+            del state
             raise ValueError("Incompatible SPECTER3 checkpoint configuration")
         if config.get("spec", {}).get("revision", REVISION) != REVISION:
+            del state
             raise ValueError("SPECTER3 revision mismatch")
         if any(t.is_floating_point() and t.dtype != torch.float32 for t in state["model"].values()):
+            del state
             raise ValueError("Retriever checkpoint must contain fp32 weights")
         model = cls(AutoModel.from_config(cfg, attn_implementation="sdpa", dtype=torch.float32), tok.pad_token_id)
         model.load_state_dict(state["model"])
@@ -335,8 +339,9 @@ class Index:
         manifest = json.loads((directory / "manifest.json").read_bytes())
         if manifest["files"]["index.pt"] != digest(directory / "index.pt"):
             raise ValueError("Index checksum mismatch")
-        state = torch.load(directory / "index.pt", weights_only=True, mmap=True, map_location="cpu")
+        state = torch.load(directory / "index.pt", weights_only=True, mmap=os.name != "nt", map_location="cpu")
         if state["checkpoint"] != digest(checkpoint) or state["rich"] != digest(directory / "ror_rich.jsonl"):
+            del state
             raise ValueError("Index checksum mismatch")
         model, tok = Retriever.load(base, checkpoint)
         return cls(
