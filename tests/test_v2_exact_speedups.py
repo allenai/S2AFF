@@ -1,0 +1,292 @@
+"""Exact inference shortcuts: each must reproduce the unoptimized outputs bit for bit."""
+
+from __future__ import annotations
+
+import dataclasses
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import transformers
+from s2aff import S2AFFV2
+from s2aff.v2 import reader as reader_module
+from s2aff.v2 import serving
+from s2aff.v2.api import AffiliationResult
+from s2aff.v2.cascade import Cascade
+from s2aff.v2.retriever import Index
+from torch.nn import functional as F
+from transformers import Qwen3Config, Qwen3Model
+from v2_fixtures import TEXTS, VERSION
+
+
+class Lookup:
+    def search(self, texts, k, *, rr):
+        return [[f"ror-{i}" for i in range(k)] for _ in texts]
+
+
+class Table:
+    pass
+
+
+class Reader:
+    """Records calls through both the plain and the prepared reader interfaces."""
+
+    def __init__(self, stage, table, group=None):
+        self.stage, self.builder, self.group = stage, type("B", (), {"table": table})(), group
+        self.calls, self.cards, self.prepared, self.runs = [], [], [], []
+
+    def _values(self, texts):
+        if self.stage == 0:
+            return [[{"maybe": 0.5, "certain": 0.98}[t], *([0.01] * 7)] for t in texts]
+        return [[0.7 if self.stage == 1 else 0.1, *([0.01] * 11)] for _ in texts]
+
+    def score(self, texts, lists, cards=None):
+        self.calls.extend(texts)
+        self.cards.append(cards)
+        return self._values(texts)
+
+    def prepare(self, texts, lists, cards=None):
+        self.prepared.append(list(texts))
+        self.cards.append(cards)
+        return list(texts)
+
+    def run(self, prepared):
+        self.runs.append(prepared)
+        return self._values(prepared)
+
+    def same_inputs(self, other):
+        return self.group is not None and self.group == other.group
+
+
+def test_scored_flags_skip_qwen_only_for_unscored_rows():
+    texts = ["maybe", "maybe", "certain"]
+    fast, slow = Reader(0, None), Reader(1, None)
+    pipe = Cascade(Lookup(), fast, [slow], preset="balanced")
+    full = pipe.predict(texts)
+    slow.calls.clear()
+    partial = pipe.predict(texts, scored=[False, True, True])
+    assert slow.calls == ["maybe"]
+    assert partial[1:] == full[1:]
+    assert partial[0].routed and full[0].routed
+    assert partial[0].candidates == full[0].candidates[:8]
+    with pytest.raises(ValueError, match="scored flag"):
+        pipe.predict(texts, scored=[True])
+
+
+def test_compatible_seeds_share_one_prepared_request_and_cards():
+    table = Table()
+    fast, q1, q2 = Reader(0, table), Reader(1, table, "g"), Reader(2, table, "g")
+    pipe = Cascade(Lookup(), fast, [q1, q2], preset="accurate")
+    assert pipe._cards and pipe._shared
+    out = pipe.predict(["maybe", "certain", "maybe"])
+    assert q1.prepared == [["maybe", "maybe"]] and not q2.prepared
+    assert q1.runs == q2.runs == [["maybe", "maybe"]]
+    # The fast reader's card bodies are handed to the Qwen preparation.
+    assert fast.cards[0] is q1.cards[0] and isinstance(fast.cards[0], dict)
+    plain = Cascade(Lookup(), Reader(0, table), [Reader(1, table), Reader(2, table)], preset="accurate")
+    assert not plain._shared and plain.predict(["maybe", "certain", "maybe"]) == out
+    other = Cascade(Lookup(), Reader(0, Table()), [Reader(1, table)], preset="balanced")
+    assert not other._cards
+
+
+def test_live_cpu_readers_share_inputs_exactly(bundle):
+    with S2AFFV2.from_pretrained(bundle, "accurate", device="cpu") as model:
+        pipe = model._pipeline
+        assert pipe is not None and pipe._cards and pipe._shared
+        q1, q2 = pipe.qwen
+        assert q1.builder is not q2.builder and q1.same_inputs(q2) and not pipe.fast.same_inputs(q1)
+        ids = pipe.retriever.search(TEXTS, 12, rr=True)
+        prepared = q1.prepare(TEXTS, ids)
+        assert q1.run(prepared) == q1.score(TEXTS, ids)
+        assert q2.run(prepared) == q2.score(TEXTS, ids)
+        cards: dict = {}
+        mm = pipe.fast.score(TEXTS, [x[:8] for x in ids], cards)
+        assert mm == pipe.fast.score(TEXTS, [x[:8] for x in ids])
+        assert len(cards) == sum(len(set(x[:8])) for x in ids)
+        assert q1.score(TEXTS, ids, cards) == q1.score(TEXTS, ids)
+
+
+def test_body_token_cache_is_exact_and_bounded(bundle, monkeypatch):
+    with S2AFFV2.from_pretrained(bundle, "fast", device="cpu") as model:
+        assert model._pipeline is not None
+        builder = model._pipeline.fast.builder
+    builder._bodies.clear()
+    texts = ["North University | North", "South City", "North University | North", "City"]
+    expected = [seq[: reader_module.CARD_TOKENS] for seq in builder.encode(texts)]
+    assert [list(x) for x in builder.bodies(texts)] == expected
+    assert len(builder._bodies) == 3
+    with patch.object(builder, "encode", side_effect=AssertionError("cached bodies are re-encoded")):
+        assert [list(x) for x in builder.bodies(texts[::-1])] == expected[::-1]
+    monkeypatch.setattr(reader_module, "BODY_CACHE", 2)
+    assert [list(x) for x in builder.bodies(["North", "South", "City"])] == [
+        s[: reader_module.CARD_TOKENS] for s in builder.encode(["North", "South", "City"])
+    ]
+    assert len(builder._bodies) <= 2
+
+
+def test_duplicates_run_once_with_independent_copies(bundle, monkeypatch):
+    with S2AFFV2.from_pretrained(bundle, "balanced", device="cpu") as model:
+        expected = [model.predict(t) for t in TEXTS]
+        assert model._pipeline is not None
+        original = model._pipeline.predict
+        seen = []
+
+        def record(texts, **kwargs):
+            seen.extend(texts)
+            return original(texts, **kwargs)
+
+        monkeypatch.setattr(model._pipeline, "predict", record)
+        texts = [TEXTS[1], TEXTS[0], TEXTS[1], TEXTS[2], TEXTS[1]]
+        results = model.predict(texts)
+        assert seen == [TEXTS[1], TEXTS[0], TEXTS[2]]
+        assert results == [expected[1], expected[0], expected[1], expected[2], expected[1]]
+        results[0].ror_ids.clear()
+        results[0].probabilities.clear()
+        assert results[2] == expected[1] and results[4] == expected[1]
+
+
+@pytest.mark.parametrize("preset", ["fast", "balanced", "accurate"])
+def test_shared_name_abstention_before_qwen(bundle, monkeypatch, preset):
+    with S2AFFV2.from_pretrained(bundle, preset, device="cpu") as model:
+        pipe = model._pipeline
+        assert pipe is not None
+        reference = pipe.predict(TEXTS)
+        name = "north university"
+        model._bundle = dataclasses.replace(model._bundle, shared_names=frozenset({name}))
+        calls = []
+        original = pipe.predict
+
+        def record(texts, **kwargs):
+            calls.append((list(texts), kwargs.get("scored")))
+            return original(texts, **kwargs)
+
+        monkeypatch.setattr(pipe, "predict", record)
+        texts = ["North University", TEXTS[1], "North University."]
+        results = model.predict(texts)
+        routed = original(["North University"])[0].routed
+        assert routed == (preset != "fast")
+        empty = AffiliationResult([], [], preset, VERSION, routed)
+        assert results[0] == results[2] == empty
+        assert results[1] == model._result(reference[1], False)
+        if preset == "fast":
+            assert calls == [([TEXTS[1]], None)]
+        else:
+            # CPU runs one string per call. Abstentions still route, but skip Qwen.
+            assert calls == [(["North University"], [False]), ([TEXTS[1]], None), (["North University."], [False])]
+
+
+@pytest.mark.parametrize("k", [8, 12])
+def test_prefix_ranking_matches_full_depth_with_ties_and_nan(k):
+    gen = torch.Generator().manual_seed(7)
+    index = object.__new__(Index)
+    base = F.normalize(torch.randn((61, 64), generator=gen))
+    # Duplicate cards give exact score ties inside, at and beyond the prefix.
+    index.matrix = torch.cat([base, base[:20], base[:5]])
+    index._fixed_shapes = True
+    queries = F.normalize(torch.randn((70, 64), generator=gen))
+    queries[3] = base[2]
+    queries[40] = 0
+    queries[41, 0] = float("nan")
+    head = k + 2
+    full_scores, full_ids = index._ranked(queries, 50)
+    with patch.object(index, "_scores", wraps=index._scores) as scores:
+        values, ids = index._ranked(queries, 50, head)
+    assert ids == [r[:head] for r in full_ids]
+    assert [list(map(repr, v)) for v in values] == [list(map(repr, r[:head])) for r in full_scores]
+    assert scores.call_count > 3  # Three blocks, and at least one is replayed at the full depth.
+    assert index._top(queries, 50, head) == [r[:head] for r in index._top(queries, 50)]
+    distinct = object.__new__(Index)
+    distinct.matrix, distinct._fixed_shapes = base, True
+    reference = [r[:head] for r in distinct._top(queries[:40], 50)]
+    with patch.object(distinct, "_scores", wraps=distinct._scores) as scores:
+        assert distinct._top(queries[:40], 50, head) == reference
+    assert scores.call_count == 2  # Two blocks without ties, so no replay.
+    counts = [0, 2, 3, 12, 0, 2] * 2
+    vectors = F.normalize(torch.randn((len(counts) + sum(counts), 64), generator=gen))
+    vectors[1] = base[0]
+    vectors[len(counts)] = base[1]
+    assert index._round_robin(vectors, counts, k, 50, head) == index._round_robin(vectors, counts, k, 50)
+
+
+def test_precision_checked_once_per_request_and_still_enforced():
+    from test_v2_retriever import encoder, tokenizer
+
+    index = Index(encoder(), tokenizer(), [str(i) for i in range(40)], F.normalize(torch.randn(40, 32)))
+    index._fixed_shapes = True
+    texts = ["North", "South " * 300, "North University City; South University City", "City " * 40]
+    expected = index.search(texts)
+    with patch.object(index.model, "check_precision", wraps=index.model.check_precision) as check:
+        assert index.search(texts) == expected
+    assert check.call_count == 1
+    index.model.bfloat16()
+    with pytest.raises(ValueError, match="fp32"):
+        index.search(texts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="pinned CUDA stack")
+@torch.inference_mode()
+def test_graphs_share_one_pool_and_stream_across_encoders_exactly():
+    pytest.importorskip("triton")
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires Ampere or newer")
+    torch.manual_seed(5)
+
+    def qwen(width):
+        cfg = Qwen3Config(
+            vocab_size=64,
+            pad_token_id=0,
+            hidden_size=width,
+            intermediate_size=width * 3,
+            num_attention_heads=8,
+            num_key_value_heads=4,
+            num_hidden_layers=2,
+            head_dim=64,
+            use_cache=False,
+            attn_implementation="sdpa",
+        )
+        return Qwen3Model(cfg).eval().to(device="cuda", dtype=torch.float16)
+
+    models = [qwen(512), qwen(256)]
+    shapes = frozenset({(2, 64), (1, 128), (4, 64)})
+    arena = serving._Arena(torch.device("cuda", torch.cuda.current_device()))
+    graphs = [serving._EncoderGraphs(m, shapes, retrieval=False, arena=arena) for m in models]
+    try:
+        assert graphs[0]._stream is graphs[1]._stream and graphs[0]._lock is graphs[1]._lock
+        cases = []
+        for height, width in sorted(shapes) * 2:
+            ids = torch.randint(1, 64, (height, width), device="cuda")
+            mask = torch.arange(width, device="cuda") < torch.randint(9, width, (height,), device="cuda")[:, None]
+            cases.append((ids, mask))
+        expected = [[m(input_ids=i, attention_mask=a).last_hidden_state for i, a in cases] for m in models]
+        # Interleave the two encoders so each replay may reuse the other's intermediate memory.
+        for j, (ids, mask) in enumerate(cases):
+            for g, m, e in zip(graphs, models, expected, strict=True):
+                out = g.replay(m, ids, mask)
+                assert out is not None and torch.equal(out, e[j])
+        assert all(entry is not None for g in graphs for entry in g._cache.values())
+
+        def one(job):
+            g, m, j = job
+            with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+                out = g.replay(m, *cases[j])
+                torch.cuda.current_stream().synchronize()
+                return torch.equal(out, expected[models.index(m)][j])
+
+        jobs = [(g, m, j) for j in range(len(cases)) for g, m in zip(graphs, models, strict=True)] * 4
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert all(pool.map(one, jobs))
+    finally:
+        for g in graphs:
+            g.close()
+    elsewhere = object.__new__(serving._Arena)
+    elsewhere.device = torch.device("cuda", 99)
+    with pytest.raises(ValueError, match="one device"):
+        serving._EncoderGraphs(models[0], shapes, retrieval=False, arena=elsewhere)
+    # A serving context gives every stage on one device the same arena.
+    stages = [SimpleNamespace(_fixed_shapes=True, _graphs=None, reader=SimpleNamespace(encoder=m)) for m in models]
+    with serving.cuda_graphs(*stages):
+        first, second = (stage._graphs for stage in stages)
+        assert first is not None and second is not None and first._arena is second._arena
+    assert all(stage._graphs is None for stage in stages)

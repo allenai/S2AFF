@@ -96,6 +96,26 @@ We separately checked 3,022 whole and split retrieval rankings per preset on L40
 
 Test inference was input-only on L40S. All 86,748 ordered answer lists matched stock and the frozen v2.0.1 predictions before we joined the v4 labels. We did not collect test scores, routes or rankings. The [v4 rescore](V2_TEST_REPORT.md) uses those verified answers. The original 84 rows were removed after scoring.
 
+## Local RTX 3080
+
+The shared graph pool matters most on GPUs with little memory. We compared the parent commit `cb4caef` with this change on one 10 GB RTX 3080 under WSL2. Both used the same v2.0.1 bundle, Torch 2.10.0+cu128, Triton 3.6.0 and a fresh process with empty Inductor and Triton caches. Throughput is the median of three warm passes over the 4,096 distinct timing strings. The duplicate batch has 4,096 strings with 842 distinct values, arranged as papers with 2 to 15 authors and 1 to 4 affiliations each. Accurate needs about 11 GB for two Qwen readers, so "Accurate path" wraps the Balanced Qwen reader in two scorers. It exercises the shared Accurate inputs but averages two identical seeds.
+
+| Preset · mode | Strings/s before | Strings/s after | Duplicate batch before | Duplicate batch after | Peak reserved GiB before | Peak reserved GiB after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast · graphs | 205.3 | 216.0 | 219.2 | 974.7 | 7.71 | 5.84 |
+| Fast · eager | 135.3 | 142.2 | 144.7 | 653.4 | 4.40 | 4.40 |
+| Balanced · graphs | 19.4 | 111.6 | 31.0 | 554.4 | 11.72 | 9.04 |
+| Balanced · eager | 83.2 | 85.0 | 88.1 | 437.4 | 7.61 | 7.61 |
+| Accurate path · graphs, first 512 strings | 5.6 | 82.4 | – | – | 11.73 | 8.41 |
+| Accurate path · graphs | – | 68.7 | – | – | – | 9.30 |
+| Accurate path · eager | 59.6 | 61.2 | – | – | 7.61 | 7.61 |
+
+The old Accurate path did not finish four passes over 4,096 strings in 30 minutes, so its row uses the first 512 timing strings for both commits. Before the change, Balanced graphs reserved more than the card holds and ran at a quarter of eager speed. With one pool they run 31% faster than eager. Device memory still reaches about 10 GB, so leave headroom on smaller cards.
+
+Every comparison matched exactly, with no tolerance. Fast covered all 64,982 development rows and 73,174 public results, including 19 shared-name abstentions and the duplicate batch. Balanced and the Accurate path covered the 2,271 validation rows, 226 of them routed, plus the timing and duplicate public results. A separate Balanced check of 536 public results included all 19 abstentions. Three of them route, and they kept `routed` without running Qwen. We compared candidate order, every probability, routing and answers between the two commits and between eager and graph execution in each commit.
+
+ModernBERT compiles its MLP with `torch.compile`. Reusing an Inductor cache written by an earlier process changed mmBERT probabilities in the last digits on our machine, with or without this change. Use empty or identical compile caches when comparing digests across processes.
+
 ## Packed alternative
 
 These separate L40S experiments replace retrieval and mmBERT with variable-length packed computation. The second variant also reuses the shared causal instruction, reduces the token budgets and overlaps CPU and GPU work. Both retain the fixed-shape Qwen readers. Neither variant ships in the package.

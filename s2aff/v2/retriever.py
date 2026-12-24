@@ -218,8 +218,9 @@ class Retriever(nn.Module):
         """Last non-padding token, normalized in fp32 outside mixed precision."""
         return self._vectors(ids, mask, None)
 
-    def _vectors(self, ids: Tensor, mask: Tensor, graphs: _EncoderGraphs | None) -> Tensor:
-        self.check_precision()
+    def _vectors(self, ids: Tensor, mask: Tensor, graphs: _EncoderGraphs | None, *, checked: bool = False) -> Tensor:
+        if not checked:
+            self.check_precision()
         hidden = graphs.replay(self.encoder, ids, mask) if graphs is not None else None
         if hidden is None:
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=ids.is_cuda):
@@ -359,6 +360,8 @@ class Index:
         if not self._fixed_shapes:
             return self.model.encode(seqs, 4096)
         device = self.matrix.device
+        # Weights stay fixed during one request. Check them once, not per microbatch.
+        self.model.check_precision()
         vectors = self.matrix.new_empty(len(seqs), self.matrix.shape[1])
         shapes = ((len(s), 1) for s in seqs)
         for group, height, width in fixed_batches(shapes, multiple=32, budget=2048, size=64, limit=QUERY_LIMIT):
@@ -373,25 +376,59 @@ class Index:
             mask = torch.arange(width, device=device) < payload[:, width : width + 1]
             # All-valid rows can select a different causal SDPA kernel. fixed_batches isolates them.
             graphs = self._graphs if len(seqs[group[0]]) < width else None
-            encoded = self.model(ids, mask) if graphs is None else self.model._vectors(ids, mask, graphs)
+            encoded = self.model._vectors(ids, mask, graphs, checked=True)
             vectors[payload[: len(group), -1]] = encoded[: len(group)]
         return vectors
 
     def _blocks(self, queries: Tensor, depth: int) -> Iterator[tuple[Tensor, Tensor]]:
         """Use the same dot-product reduction for single requests and full GPU batches."""
-        block = 32 if self._fixed_shapes else len(queries)
+        block = self._block(queries)
         for part in queries.split(block):
-            padded = F.pad(part, (0, 0, 0, block - len(part))) if len(part) < block else part
-            values, ids = (padded @ self.matrix.T).topk(depth, dim=1)
+            values, ids = self._scores(part, block).topk(depth, dim=1)
             yield values[: len(part)], ids[: len(part)]
 
-    def _top(self, queries: Tensor, depth: int) -> list[list[int]]:
-        return torch.cat([idx for _, idx in self._blocks(queries, depth)]).tolist()
+    def _block(self, queries: Tensor) -> int:
+        return 32 if self._fixed_shapes else len(queries)
 
-    def _round_robin(self, vectors: Tensor, counts: list[int], k: int, depth: int) -> list[list[int]]:
-        """Score the full batch and its segments together, replaying ambiguous splits."""
-        values, ids = zip(*self._blocks(vectors, depth), strict=True)
-        pairs = list(zip(torch.cat(values).tolist(), torch.cat(ids).tolist(), strict=True))
+    def _scores(self, part: Tensor, block: int) -> Tensor:
+        padded = F.pad(part, (0, 0, 0, block - len(part))) if len(part) < block else part
+        return padded @ self.matrix.T
+
+    def _ranked(
+        self, queries: Tensor, depth: int, head: int | None = None
+    ) -> tuple[list[list[float]], list[list[int]]]:
+        """Return the first ``head`` entries of each row's ``topk(depth)``, values and indices.
+
+        When ``head < depth``, rank only ``head`` entries. Strictly decreasing values fix
+        that prefix. Any equal or NaN value replays the whole block at the original depth,
+        so tie order always comes from the reference ``topk(depth)`` call.
+        """
+        if head is None or head >= depth:
+            values, ids = zip(*self._blocks(queries, depth), strict=True)
+            return torch.cat(values).tolist(), torch.cat(ids).tolist()
+        values, ids = zip(*self._blocks(queries, head), strict=True)
+        scores, hits = torch.cat(values).tolist(), torch.cat(ids).tolist()
+        block = self._block(queries)
+        for b in sorted({i // block for i, row in enumerate(scores) if not all(map(float.__gt__, row, row[1:]))}):
+            part = queries[b * block : (b + 1) * block]
+            exact, order = self._scores(part, block).topk(depth, dim=1)
+            at = b * block
+            scores[at : at + len(part)] = exact[: len(part), :head].tolist()
+            hits[at : at + len(part)] = order[: len(part), :head].tolist()
+        return scores, hits
+
+    def _top(self, queries: Tensor, depth: int, head: int | None = None) -> list[list[int]]:
+        return self._ranked(queries, depth, head)[1]
+
+    def _round_robin(
+        self, vectors: Tensor, counts: list[int], k: int, depth: int, head: int | None = None
+    ) -> list[list[int]]:
+        """Score the full batch and its segments together, replaying ambiguous splits.
+
+        The stable path reads at most the first ``k + 1`` entries of any list, and the
+        replay uses the original depth, so ``head = k + 2`` returns the same order.
+        """
+        pairs = list(zip(*self._ranked(vectors, depth, head), strict=True))
         hits: list[list[int]] = []
         at = len(counts)
         for i, count in enumerate(counts):
@@ -413,6 +450,9 @@ class Index:
             raise ValueError("Invalid retrieval depth")
         output = []
         depth = min(len(self.ids), max(50, k))
+        # Every use reads at most k identities and k + 1 values of a ranked list.
+        # A strictly decreasing prefix of k + 2 values fixes those exactly.
+        head = min(depth, k + 2)
         batched = (
             self._fixed_shapes
             and rr
@@ -433,9 +473,9 @@ class Index:
             encoded = self._queries([*batch, *flat] if combine else batch)
             queries = encoded[: len(batch)] if combine else encoded
             if batched and flat:
-                hits = self._round_robin(encoded, list(map(len, parts)), k, depth)
+                hits = self._round_robin(encoded, list(map(len, parts)), k, depth, head)
             else:
-                hits = self._top(queries, depth)
+                hits = self._top(queries, depth, head)
             if flat and not batched:
                 vecs = encoded[len(batch) :] if combine else self._queries(flat)
                 offset = 0

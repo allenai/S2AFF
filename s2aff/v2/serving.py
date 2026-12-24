@@ -87,11 +87,32 @@ class _Replay:
         return self.output.clone()
 
 
+class _Arena:
+    """One replay stream, lock and graph memory pool shared by the encoders of one serving context.
+
+    Graphs in one pool may reuse each other's intermediate memory, and a replay may
+    overwrite another graph's static output. Every replay therefore runs on this one
+    stream under this one lock and copies its output before the lock is released.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.stream = torch.cuda.Stream(device=device)
+        self.lock = Lock()
+        with torch.cuda.device(device):
+            self.pool = torch.cuda.graph_pool_handle()
+
+
 class _EncoderGraphs:
     """One immutable encoder, device, precision and padded mask convention per cache."""
 
     def __init__(
-        self, encoder: ModernBertModel | Qwen3Model, shapes: frozenset[tuple[int, int]], *, retrieval: bool
+        self,
+        encoder: ModernBertModel | Qwen3Model,
+        shapes: frozenset[tuple[int, int]],
+        *,
+        retrieval: bool,
+        arena: _Arena | None = None,
     ) -> None:
         self._encoder = encoder
         self._shapes = shapes
@@ -99,8 +120,13 @@ class _EncoderGraphs:
         weight = next(encoder.parameters())
         self._device = weight.device
         self._dtype = weight.dtype
-        self._stream = torch.cuda.Stream(device=self._device)
-        self._lock = Lock()
+        if arena is None:
+            arena = _Arena(self._device)
+        elif arena.device != self._device:
+            raise ValueError("A graph arena serves one device")
+        self._arena = arena
+        self._stream = arena.stream
+        self._lock = arena.lock
         self._cache: dict[tuple[int, int], _Replay | None] = {}
         self._closed = False
         self._optimized = _fixed.prepare(encoder, retrieval=retrieval)
@@ -132,7 +158,7 @@ class _EncoderGraphs:
             del expected
             fn(static_ids, static_mask)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=self._stream):
+            with torch.cuda.graph(graph, pool=self._arena.pool, stream=self._stream):
                 output = fn(static_ids, static_mask)
         return _Replay(static_ids, static_mask, graph, output, fn is self._optimized)
 
@@ -172,7 +198,7 @@ class _EncoderGraphs:
             return result
 
 
-def _for_stage(stage: Index | Scorer) -> _EncoderGraphs | None:
+def _for_stage(stage: Index | Scorer, arenas: dict[torch.device, _Arena] | None = None) -> _EncoderGraphs | None:
     from .adapters import LoRALinear
     from .retriever import Index
 
@@ -196,7 +222,10 @@ def _for_stage(stage: Index | Scorer) -> _EncoderGraphs | None:
     dtype = torch.float32 if retrieval else torch.float16
     if device.type != "cuda" or any(p.device != device or p.dtype != dtype for p in encoder.parameters()):
         return None
-    return _EncoderGraphs(encoder, shapes, retrieval=retrieval)
+    arena = None
+    if arenas is not None:
+        arena = arenas.get(device) or arenas.setdefault(device, _Arena(device))
+    return _EncoderGraphs(encoder, shapes, retrieval=retrieval, arena=arena)
 
 
 def captured_shapes(stage: Index | Scorer) -> int:
@@ -215,12 +244,15 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     Enter once before accepting requests and exit after draining them. Keep weights and
     device placement fixed. Loading a state dict retires that encoder's graphs until the
     next context. CPU, dynamic batches and unrecognized configurations stay eager.
+    All graphs on one device share a memory pool, a replay stream and a lock, so
+    replays of different stages are serialized on the GPU.
     """
+    arenas: dict[torch.device, _Arena] = {}
     with ExitStack() as stack:
         for stage in stages:
             if stage._graphs is not None:
                 raise RuntimeError("CUDA graphs already enabled on this stage")
-            graphs = _for_stage(stage)
+            graphs = _for_stage(stage, arenas)
             if graphs is not None:
                 hook = graphs._encoder.register_load_state_dict_pre_hook(lambda *args, cache=graphs: cache.close())
                 stack.callback(hook.remove)

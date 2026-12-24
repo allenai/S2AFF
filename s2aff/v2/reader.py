@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import random
+from array import array
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -20,6 +22,7 @@ from .serving import _EncoderGraphs
 
 MMBERT = "base"
 QWEN = "qwen3-1.7b"
+BODY_CACHE = 65536
 
 
 def sample_ids(row: Row, rng: random.Random, list_sizes: Sequence[int] = LIST_SIZES) -> list[str]:
@@ -78,6 +81,9 @@ class Builder:
         self.marks = self.encode([f"[{j}]" for j in positions])
         keys = [(w, k) for w in sorted(qcards.TAG_WORDS.values()) for k in positions]
         self.tags = dict(zip(keys, self.encode([f" | {w} [{k}]" for w, k in keys]), strict=True))
+        # Many card bodies do not depend on the query. Tokenizing a string alone or in a
+        # batch gives the same IDs, so truncated bodies are cached across requests.
+        self._bodies: dict[str, array[int]] = {}
 
     def encode(self, texts: list[str]) -> list[list[int]]:
         """Encode without adding implicit special tokens."""
@@ -87,28 +93,61 @@ class Builder:
             for item in self.tok.encode_batch_fast(texts[i : i + 2048], add_special_tokens=False)
         ]
 
+    def bodies(self, texts: list[str]) -> list[array[int]]:
+        """Truncated card body tokens, from a bounded cache that is cleared when full."""
+        cache = self._bodies
+        found = [cache.get(text) for text in texts]
+        missing = list(dict.fromkeys(t for t, got in zip(texts, found, strict=True) if got is None))
+        if missing:
+            if len(cache) + len(missing) > BODY_CACHE:
+                cache.clear()
+            new = {t: array("i", seq[:CARD_TOKENS]) for t, seq in zip(missing, self.encode(missing), strict=True)}
+            if len(new) <= BODY_CACHE:
+                cache.update(new)
+            found = [new[t] if got is None else got for t, got in zip(texts, found, strict=True)]
+        return cast("list[array[int]]", found)
+
+    def same_inputs(self, other: Builder) -> bool:
+        """True when both builders produce identical packed inputs for every row."""
+        return self is other or (
+            self.model == other.model
+            and self.table is other.table
+            and (self.pad, self.cls, self.sep) == (other.pad, other.cls, other.sep)
+            and self.tok.encode_special_tokens == other.tok.encode_special_tokens
+            and self.marks == other.marks
+            and self.tags == other.tags
+            and self.tok.to_str() == other.tok.to_str()
+        )
+
 
 class Inputs:
     """Cache query-dependent bodies. List order and relationship tags remain dynamic."""
 
-    def __init__(self, builder: Builder, rows: list[Row]) -> None:
+    def __init__(self, builder: Builder, rows: list[Row], cards: dict[tuple[str, str], str] | None = None) -> None:
+        """Optionally share ``cards``, card body text keyed by (string, ROR ID), between readers."""
         self.builder = builder
         self.rows = rows
         self.prefixes = [[builder.cls, *s, builder.sep] for s in builder.encode([r["string"] for r in rows])]
+        if cards is None:
+            cards = {}
         index: dict[str, int] = {}
         self.bodies: list[dict[str, int]] = []
         for r in rows:
             ids = candidates(r)
             if max(len(ids), len(r.get("required", []))) > max(LIST_SIZES):
                 raise ValueError("Reader capacity exceeded")
-            q = qcards.Query(r["string"])
-            self.bodies.append(
-                {
-                    rid: index.setdefault(builder.table.body(rid, q), len(index))
-                    for rid in dict.fromkeys(ids + r.get("required", []))
-                }
-            )
-        self.body_tokens = [seq[:CARD_TOKENS] for seq in builder.encode(list(index))]
+            text = r["string"]
+            q = None
+            positions = {}
+            for rid in dict.fromkeys(ids + r.get("required", [])):
+                body = cards.get((text, rid))
+                if body is None:
+                    if q is None:
+                        q = qcards.Query(text)
+                    body = cards[text, rid] = builder.table.body(rid, q)
+                positions[rid] = index.setdefault(body, len(index))
+            self.bodies.append(positions)
+        self.body_tokens: Sequence[Sequence[int]] = builder.bodies(list(index))
 
     def pack(self, i: int, rng: random.Random | None = None) -> ListInput:
         """Truncate only the card body, preserving all tags and trailing answer slots."""
@@ -186,6 +225,10 @@ class Reader(nn.Module):
         return self._logits(batch, width)
 
     def _logits(self, batch: list[ListInput], width: int, graphs: _EncoderGraphs | None = None) -> Tensor:
+        return self._run(self._tensors(batch, width), graphs)
+
+    def _tensors(self, batch: list[ListInput], width: int) -> _Tensors:
+        """Upload padded token IDs, the attention mask and flat readout offsets."""
         lengths = np.array([len(x.tokens) for x in batch])
         ids = np.full((len(batch), width), self.pad, dtype=np.int64)
         for i, x in enumerate(batch):
@@ -196,8 +239,13 @@ class Reader(nn.Module):
         positions = torch.from_numpy(offsets).to(device, non_blocking=True)
         tokens = torch.from_numpy(ids).to(device, non_blocking=True)
         attention = torch.from_numpy(mask).to(device, non_blocking=True)
+        return _Tensors(tokens, attention, positions, bool(lengths[0] < width))
+
+    def _run(self, inputs: _Tensors, graphs: _EncoderGraphs | None = None) -> Tensor:
+        tokens, attention, positions = inputs.tokens, inputs.attention, inputs.positions
+        device = positions.device
         hidden = None
-        if graphs is not None and not self.training and lengths[0] < width:
+        if graphs is not None and not self.training and inputs.padded:
             hidden = graphs.replay(self.encoder, tokens, attention)
         if hidden is None:
             with torch.autocast("cuda", dtype=self.amp_dtype, enabled=self.training and device.type == "cuda"):
@@ -287,10 +335,21 @@ class Scorer:
         self._fixed_shapes = fp16 and self.reader.head.weight.is_cuda
         self._graphs: _EncoderGraphs | None = None
 
-    def _scores(self, inputs: Inputs) -> Iterator[tuple[list[ListInput], Tensor]]:
+    def same_inputs(self, other: Scorer) -> bool:
+        """True when ``other`` packs and uploads identical tensors, so one upload serves both."""
+        return self is other or (
+            self._fixed_shapes == other._fixed_shapes
+            and (self.budget, self.size) == (other.budget, other.size)
+            and self.reader.pad == other.reader.pad
+            and self.reader.head.weight.device == other.reader.head.weight.device
+            and self.builder.same_inputs(other.builder)
+        )
+
+    def _groups(self, inputs: Inputs) -> Iterator[tuple[list[ListInput], list[ListInput], int, int]]:
+        """Yield real rows, padded rows, padded width and the number of real readouts."""
         if not self._fixed_shapes:
             for batch in batches(inputs, self.budget, self.size):
-                yield batch, self.reader(batch).sigmoid()
+                yield batch, batch, (max(len(x.tokens) for x in batch) + 7) // 8 * 8, sum(len(x.ends) for x in batch)
             return
         # Serving and saved predictions must use the same shapes. Repeated rows
         # fill the GPU batch only; no extra readouts reach a decision or a loss.
@@ -299,30 +358,64 @@ class Scorer:
         for group, height, width in fixed_batches(shapes, multiple=64, budget=self.budget, size=self.size):
             real = [items[i] for i in group]
             padded = real + [real[-1]] * (height - len(real))
-            values = self.reader._logits(padded, width, self._graphs).sigmoid()
-            yield real, values[: len(real) * len(real[0].ends)]
+            yield real, padded, width, len(real) * len(real[0].ends)
 
     @torch.inference_mode()
-    def score(self, texts: Sequence[str], lists: Sequence[list[str]]) -> list[list[float]]:
-        """Score only the supplied candidates. Never pass labels into prediction."""
-        inputs = Inputs(self.builder, [{"string": s, "candidates": c} for s, c in zip(texts, lists, strict=True)])
+    def prepare(
+        self, texts: Sequence[str], lists: Sequence[list[str]], cards: dict[tuple[str, str], str] | None = None
+    ) -> Prepared:
+        """Pack and upload one request. Readers with ``same_inputs`` can share the result."""
+        inputs = Inputs(
+            self.builder, [{"string": s, "candidates": c} for s, c in zip(texts, lists, strict=True)], cards
+        )
+        groups = [
+            (real, self.reader._tensors(padded, width), count) for real, padded, width, count in self._groups(inputs)
+        ]
+        return Prepared(len(texts), groups)
+
+    @torch.inference_mode()
+    def run(self, prepared: Prepared) -> list[list[float]]:
+        """Score a prepared request in the original row order."""
         # Avoid one GPU synchronization per score vector. Keep the original
         # sigmoid and head shapes, then transfer the entire request once.
         layout: list[tuple[int, int]] = []
         chunks = []
-        for batch, scores in self._scores(inputs):
+        for batch, tensors, count in prepared.groups:
             layout.extend((row.index, len(row.ends)) for row in batch)
-            chunks.append(scores)
+            chunks.append(self.reader._run(tensors, self._graphs).sigmoid()[:count])
         if not chunks:
             return []
         values = torch.cat(chunks).cpu().numpy()
         if not np.isfinite(values).all():
             raise FloatingPointError("Nonfinite reader score")
-        result: list[list[float]] = [[] for _ in texts]
+        result: list[list[float]] = [[] for _ in range(prepared.rows)]
         at = 0
         for index, count in layout:
             result[index] = values[at : at + count].tolist()
             at += count
-        if at != len(values) or len(layout) != len(texts):
+        if at != len(values) or len(layout) != prepared.rows:
             raise RuntimeError("Reader returned misaligned scores")
         return result
+
+    @torch.inference_mode()
+    def score(
+        self, texts: Sequence[str], lists: Sequence[list[str]], cards: dict[tuple[str, str], str] | None = None
+    ) -> list[list[float]]:
+        """Score only the supplied candidates. Never pass labels into prediction."""
+        return self.run(self.prepare(texts, lists, cards))
+
+
+@dataclass(frozen=True)
+class _Tensors:
+    tokens: Tensor
+    attention: Tensor
+    positions: Tensor
+    padded: bool
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """One request packed into reader microbatches and uploaded to the reader device."""
+
+    rows: int
+    groups: list[tuple[list[ListInput], _Tensors, int]]

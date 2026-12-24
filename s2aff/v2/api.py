@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Self, overload
@@ -110,9 +110,12 @@ class S2AFFV2:
     def ror_version(self) -> str:
         return self._bundle.ror_version
 
-    def _result(self, text: str, prediction: Prediction) -> AffiliationResult:
+    def _abstains(self, text: str) -> bool:
         names = self._bundle.shared_names
-        if names is not None and shared_names.abstains(text, names):
+        return names is not None and shared_names.abstains(text, names)
+
+    def _result(self, prediction: Prediction, abstain: bool) -> AffiliationResult:
+        if abstain:
             return AffiliationResult([], [], self.preset, self.ror_version, prediction.routed)
         stage = "mmbert"
         if prediction.routed:
@@ -128,17 +131,40 @@ class S2AFFV2:
     def predict(self, affiliations: list[str]) -> list[AffiliationResult]: ...
 
     def predict(self, affiliations: str | list[str]) -> AffiliationResult | list[AffiliationResult]:
-        """Return one result per input, preserving duplicates, order and empty matches."""
+        """Return one result per input, preserving duplicates, order and empty matches.
+
+        Each distinct string runs once. Fixed shapes keep every result independent of
+        neighboring inputs, so repeated strings receive copies of the same result.
+        """
         if self._pipeline is None:
             raise RuntimeError("S2AFFV2 is closed")
         texts = [affiliations] if isinstance(affiliations, str) else affiliations
         if not isinstance(texts, list) or any(not isinstance(t, str) for t in texts):
             raise TypeError("Expected a string or a list of affiliation strings")
-        results = []
-        for start in range(0, len(texts), self._batch_size):
-            batch = texts[start : start + self._batch_size]
-            predictions = self._pipeline.predict(batch)
-            results.extend(self._result(text, item) for text, item in zip(batch, predictions, strict=True))
+        abstain = {text: self._abstains(text) for text in dict.fromkeys(texts)}
+        done: dict[str, AffiliationResult] = {}
+        # Fast never routes, so an abstention needs no model output at all. Other
+        # presets still run mmBERT to report routing, but skip Qwen for these rows.
+        pending = list(abstain)
+        if self.preset == "fast":
+            done = {
+                text: AffiliationResult([], [], self.preset, self.ror_version, False)
+                for text in pending
+                if abstain[text]
+            }
+            pending = [text for text in pending if not abstain[text]]
+        for start in range(0, len(pending), self._batch_size):
+            batch = pending[start : start + self._batch_size]
+            skip = [abstain[text] for text in batch]
+            if any(skip):
+                predictions = self._pipeline.predict(batch, scored=[not x for x in skip])
+            else:
+                predictions = self._pipeline.predict(batch)
+            for text, item in zip(batch, predictions, strict=True):
+                done[text] = self._result(item, abstain[text])
+        results = [
+            replace(done[t], ror_ids=list(done[t].ror_ids), probabilities=list(done[t].probabilities)) for t in texts
+        ]
         return results[0] if isinstance(affiliations, str) else results
 
     def close(self) -> None:
