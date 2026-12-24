@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -15,10 +16,18 @@ from s2aff.v2 import reader as reader_module
 from s2aff.v2 import serving
 from s2aff.v2.api import AffiliationResult
 from s2aff.v2.cascade import Cascade
+from s2aff.v2.reader import Scorer
 from s2aff.v2.retriever import Index
 from torch.nn import functional as F
-from transformers import Qwen3Config, Qwen3Model
+from transformers import ModernBertConfig, ModernBertModel, Qwen3Config, Qwen3Model
 from v2_fixtures import TEXTS, VERSION
+
+
+def stages(model: S2AFFV2) -> tuple[Cascade, Scorer, list[Scorer]]:
+    """The live pipeline with its concrete reader types."""
+    pipe = model._pipeline
+    assert pipe is not None
+    return pipe, cast(Scorer, pipe.fast), cast("list[Scorer]", list(pipe.qwen))
 
 
 class Lookup:
@@ -93,25 +102,23 @@ def test_compatible_seeds_share_one_prepared_request_and_cards():
 
 def test_live_cpu_readers_share_inputs_exactly(bundle):
     with S2AFFV2.from_pretrained(bundle, "accurate", device="cpu") as model:
-        pipe = model._pipeline
-        assert pipe is not None and pipe._cards and pipe._shared
-        q1, q2 = pipe.qwen
-        assert q1.builder is not q2.builder and q1.same_inputs(q2) and not pipe.fast.same_inputs(q1)
+        pipe, fast, (q1, q2) = stages(model)
+        assert pipe._cards and pipe._shared
+        assert q1.builder is not q2.builder and q1.same_inputs(q2) and not fast.same_inputs(q1)
         ids = pipe.retriever.search(TEXTS, 12, rr=True)
         prepared = q1.prepare(TEXTS, ids)
         assert q1.run(prepared) == q1.score(TEXTS, ids)
         assert q2.run(prepared) == q2.score(TEXTS, ids)
         cards: dict = {}
-        mm = pipe.fast.score(TEXTS, [x[:8] for x in ids], cards)
-        assert mm == pipe.fast.score(TEXTS, [x[:8] for x in ids])
+        mm = fast.score(TEXTS, [x[:8] for x in ids], cards)
+        assert mm == fast.score(TEXTS, [x[:8] for x in ids])
         assert len(cards) == sum(len(set(x[:8])) for x in ids)
         assert q1.score(TEXTS, ids, cards) == q1.score(TEXTS, ids)
 
 
 def test_body_token_cache_is_exact_and_bounded(bundle, monkeypatch):
     with S2AFFV2.from_pretrained(bundle, "fast", device="cpu") as model:
-        assert model._pipeline is not None
-        builder = model._pipeline.fast.builder
+        builder = stages(model)[1].builder
     builder._bodies.clear()
     texts = ["North University | North", "South City", "North University | North", "City"]
     expected = [seq[: reader_module.CARD_TOKENS] for seq in builder.encode(texts)]
@@ -284,9 +291,97 @@ def test_graphs_share_one_pool_and_stream_across_encoders_exactly():
     elsewhere.device = torch.device("cuda", 99)
     with pytest.raises(ValueError, match="one device"):
         serving._EncoderGraphs(models[0], shapes, retrieval=False, arena=elsewhere)
-    # A serving context gives every stage on one device the same arena.
+    # A serving context shares one arena per device, except that each additional Qwen
+    # reader gets its own, so Accurate's seeds can replay concurrently.
     stages = [SimpleNamespace(_fixed_shapes=True, _graphs=None, reader=SimpleNamespace(encoder=m)) for m in models]
-    with serving.cuda_graphs(*stages):
-        first, second = (stage._graphs for stage in stages)
-        assert first is not None and second is not None and first._arena is second._arena
-    assert all(stage._graphs is None for stage in stages)
+    mm = ModernBertModel(
+        ModernBertConfig(
+            vocab_size=64,
+            pad_token_id=0,
+            hidden_size=64,
+            intermediate_size=96,
+            num_attention_heads=4,
+            num_hidden_layers=1,
+            reference_compile=False,
+            attn_implementation="sdpa",
+        )
+    )
+    mm_stage = SimpleNamespace(
+        _fixed_shapes=True, _graphs=None, reader=SimpleNamespace(encoder=mm.eval().cuda().half())
+    )
+    with serving.cuda_graphs(*cast("list[Any]", [stages[0], mm_stage, stages[1]])):
+        first, fast, second = (stage._graphs for stage in (stages[0], mm_stage, stages[1]))
+        assert first is not None and second is not None and fast is not None
+        assert fast._arena is first._arena and second._arena is not first._arena
+        assert second._stream is not first._stream and second._arena.pool != first._arena.pool
+    assert all(stage._graphs is None for stage in (*stages, mm_stage))
+
+
+class Pair(Reader):
+    """A prepared reader that also offers a concurrent runner for compatible seeds."""
+
+    def concurrent(self, others):
+        readers = [self, *others]
+        self.pairs = getattr(self, "pairs", 0)
+
+        def run(prepared):
+            self.pairs += 1
+            return [reader.run(prepared) for reader in readers]
+
+        return run
+
+
+def test_cascade_runs_compatible_seeds_through_the_concurrent_runner():
+    table = Table()
+    fast, q1, q2 = Reader(0, table), Pair(1, table, "g"), Pair(2, table, "g")
+    pipe = Cascade(Lookup(), fast, [q1, q2], preset="accurate")
+    assert pipe._concurrent is not None
+    out = pipe.predict(["maybe", "certain", "maybe"])
+    assert q1.pairs == 1 and q1.prepared == [["maybe", "maybe"]] and q1.runs == q2.runs
+    plain = Cascade(Lookup(), Reader(0, table), [Reader(1, table), Reader(2, table)], preset="accurate")
+    assert plain._concurrent is None and plain.predict(["maybe", "certain", "maybe"]) == out
+    # Incompatible inputs, or a single seed, never use the runner.
+    assert Cascade(Lookup(), fast, [Pair(1, table, "a"), Pair(2, table, "b")], preset="accurate")._concurrent is None
+    assert Cascade(Lookup(), fast, [q1, q2], preset="balanced")._concurrent is None
+
+
+def test_cpu_seeds_run_sequentially(bundle):
+    with S2AFFV2.from_pretrained(bundle, "accurate", device="cpu") as model:
+        pipe, _, (q1, q2) = stages(model)
+        assert pipe._shared and pipe._concurrent is None
+        assert q1.concurrent([q2]) is None and q1.concurrent([]) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("graphs", [False, True])
+def test_two_stream_seeds_match_sequential_scores_exactly(bundle, graphs):
+    with S2AFFV2.from_pretrained(bundle, "accurate", device="cuda", cuda_graphs=graphs) as model:
+        pipe, fast, (q1, q2) = stages(model)
+        assert isinstance(pipe._concurrent, reader_module.Concurrent)
+        assert q1.concurrent([q1]) is None and q1.concurrent([fast]) is None
+        streams = pipe._concurrent.streams
+        assert len(streams) == 2 and streams[0] != streams[1]
+        if graphs:
+            assert q1._graphs is not None and q2._graphs is not None and fast._graphs is not None
+            assert q1._graphs._arena is not q2._graphs._arena
+            assert q1._graphs._arena is fast._graphs._arena
+        texts = [*TEXTS, "East Institute of Technology", "West College, City; North University Hospital"] * 7
+        ids = pipe.retriever.search(texts, 12, rr=True)
+        prepared = q1.prepare(texts, ids)
+        sequential = [q1.run(prepared), q2.run(prepared)]
+        for _ in range(3):
+            assert pipe._concurrent(prepared) == sequential
+        assert pipe._concurrent(q1.prepare([], [])) == [[], []]
+        expected = pipe.predict(texts)
+        concurrent, pipe._concurrent = pipe._concurrent, None
+        assert pipe.predict(texts) == expected
+        pipe._concurrent = concurrent
+        # A failing seed still joins the started streams, and the runner stays usable.
+        with (
+            patch.object(q2, "launch", side_effect=RuntimeError("seed failed")),
+            pytest.raises(RuntimeError, match="seed failed"),
+        ):
+            concurrent(prepared)
+        assert concurrent(prepared) == sequential
+        if graphs:
+            assert serving.captured_shapes(q1) > 0 and serving.captured_shapes(q2) > 0

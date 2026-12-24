@@ -373,9 +373,29 @@ class Scorer:
         ]
         return Prepared(len(texts), groups)
 
+    @property
+    def device(self) -> torch.device:
+        return self.reader.head.weight.device
+
+    def concurrent(self, others: Sequence[Scorer]) -> Concurrent | None:
+        """Score one shared request with this reader and ``others`` on one CUDA stream each.
+
+        Returns None unless every reader is a CUDA scorer that accepts the same prepared
+        inputs on the same device. Callers then run the readers one after another.
+        """
+        readers = [self, *others]
+        if (
+            len(readers) < 2
+            or self.device.type != "cuda"
+            or any(not isinstance(r, Scorer) or r.device != self.device or not self.same_inputs(r) for r in others)
+            or len({id(r) for r in readers}) != len(readers)
+        ):
+            return None
+        return Concurrent(readers)
+
     @torch.inference_mode()
-    def run(self, prepared: Prepared) -> list[list[float]]:
-        """Score a prepared request in the original row order."""
+    def launch(self, prepared: Prepared) -> Launched:
+        """Enqueue a prepared request on the current stream without waiting for the device."""
         # Avoid one GPU synchronization per score vector. Keep the original
         # sigmoid and head shapes, then transfer the entire request once.
         layout: list[tuple[int, int]] = []
@@ -383,19 +403,28 @@ class Scorer:
         for batch, tensors, count in prepared.groups:
             layout.extend((row.index, len(row.ends)) for row in batch)
             chunks.append(self.reader._run(tensors, self._graphs).sigmoid()[:count])
-        if not chunks:
+        return Launched(prepared.rows, layout, torch.cat(chunks) if chunks else None)
+
+    @torch.inference_mode()
+    def collect(self, launched: Launched) -> list[list[float]]:
+        """Copy launched scores to the host in the original row order."""
+        if launched.values is None:
             return []
-        values = torch.cat(chunks).cpu().numpy()
+        values = launched.values.cpu().numpy()
         if not np.isfinite(values).all():
             raise FloatingPointError("Nonfinite reader score")
-        result: list[list[float]] = [[] for _ in range(prepared.rows)]
+        result: list[list[float]] = [[] for _ in range(launched.rows)]
         at = 0
-        for index, count in layout:
+        for index, count in launched.layout:
             result[index] = values[at : at + count].tolist()
             at += count
-        if at != len(values) or len(layout) != prepared.rows:
+        if at != len(values) or len(launched.layout) != launched.rows:
             raise RuntimeError("Reader returned misaligned scores")
         return result
+
+    def run(self, prepared: Prepared) -> list[list[float]]:
+        """Score a prepared request in the original row order."""
+        return self.collect(self.launch(prepared))
 
     @torch.inference_mode()
     def score(
@@ -419,3 +448,51 @@ class Prepared:
 
     rows: int
     groups: list[tuple[list[ListInput], _Tensors, int]]
+
+
+@dataclass(frozen=True)
+class Launched:
+    """Scores of one prepared request, enqueued on the device in microbatch order."""
+
+    rows: int
+    layout: list[tuple[int, int]]
+    values: Tensor | None
+
+
+class Concurrent:
+    """Run readers that share one prepared request concurrently, one CUDA stream each.
+
+    Each reader performs exactly the same kernels as a sequential call, so the scores
+    are identical. Graph replays overlap only when the readers use different graph
+    arenas, which ``serving.cuda_graphs`` assigns to every additional Qwen reader.
+    """
+
+    def __init__(self, readers: Sequence[Scorer]) -> None:
+        self.readers = list(readers)
+        self.device = self.readers[0].device
+        self.streams = [torch.cuda.Stream(device=self.device) for _ in self.readers]
+
+    @torch.inference_mode()
+    def __call__(self, prepared: Prepared) -> list[list[list[float]]]:
+        """Return one score list per reader, in reader order."""
+        launched: list[Launched] = []
+        with torch.cuda.device(self.device):
+            main = torch.cuda.current_stream()
+            started = []
+            try:
+                for reader, stream in zip(self.readers, self.streams, strict=True):
+                    # The prepared tensors were uploaded on the calling stream.
+                    stream.wait_stream(main)
+                    started.append(stream)
+                    with torch.cuda.stream(stream):
+                        launched.append(reader.launch(prepared))
+            finally:
+                # Join every started stream, even after an error. Memory allocated on
+                # the calling stream, including the prepared inputs, is then reused
+                # only after both readers have finished with it.
+                for stream in started:
+                    main.wait_stream(stream)
+            for item in launched:
+                if item.values is not None:
+                    item.values.record_stream(main)
+        return [reader.collect(item) for reader, item in zip(self.readers, launched, strict=True)]

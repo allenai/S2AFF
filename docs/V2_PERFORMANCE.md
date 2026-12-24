@@ -116,6 +116,12 @@ Every comparison matched exactly, with no tolerance. Fast covered all 64,982 dev
 
 ModernBERT compiles its MLP with `torch.compile`. Reusing an Inductor cache written by an earlier process changed mmBERT probabilities in the last digits on our machine, with or without this change. Use empty or identical compile caches when comparing digests across processes.
 
+### Two-stream Accurate seeds
+
+Accurate now scores its two Qwen seeds concurrently on two CUDA streams, each with its own graph pool. On the 3080, two of three fresh graph processes and one eager process reproduced the `cb4caef` validation digest exactly, as did two sequential control processes. The third graph process changed mmBERT probabilities by at most 0.0004 in 2,045 of 2,271 rows. One of them crossed the 0.98 routing bound, so that row also reran with 12 candidates. Every answer stayed the same. mmBERT finishes before the two streams start, and in-process comparisons of concurrent and sequential scoring found no difference, so we attribute this to ModernBERT's per-process compilation.
+
+The three graph processes ran at 61.2, 70.0 and 76.0 strings/s with two streams. The two sequential processes ran at 67.8 and 74.0, within the same process-to-process spread. In eager mode, two processes ran at 50.5 and 60.8 strings/s with two streams and one ran at 61.5 sequentially. Peak reserved memory rose from 9.30 to 9.37 GiB with graphs and from 7.61 to 7.85 GiB in eager mode. This path runs one reader twice on a card that is already full, so it does not predict the effect for real Accurate on a larger GPU. L40S measurements are pending.
+
 ## Packed alternative
 
 These separate L40S experiments replace retrieval and mmBERT with variable-length packed computation. The second variant also reuses the shared causal instruction, reduces the token budgets and overlaps CPU and GPU work. Both retain the fixed-shape Qwen readers. Neither variant ships in the package.

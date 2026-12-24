@@ -39,6 +39,12 @@ class Prepares(Protocol):
     def run(self, prepared: Any) -> list[list[float]]: ...
 
 
+class Concurrent(Protocol):
+    """Score one prepared request with every seed, in seed order."""
+
+    def __call__(self, prepared: Any) -> list[list[list[float]]]: ...
+
+
 def _table(reader: object) -> object | None:
     """The card table of a reader that accepts shared card bodies, if any."""
     builder = getattr(reader, "builder", None)
@@ -132,6 +138,9 @@ class Cascade:
         first = self.qwen[0] if self.qwen else None
         same = getattr(first, "same_inputs", None)
         self._shared = len(self.qwen) > 1 and callable(same) and all(same(reader) for reader in self.qwen[1:])
+        # CUDA seeds that share the upload also run concurrently, one stream each.
+        pair = getattr(first, "concurrent", None) if self._shared else None
+        self._concurrent: Concurrent | None = pair(self.qwen[1:]) if callable(pair) else None
 
     def predict(self, texts: Sequence[str], *, scored: Sequence[bool] | None = None) -> list[Prediction]:
         """Retrieve once and score the selected prefix, preserving duplicate queries and order.
@@ -170,7 +179,10 @@ class Cascade:
             readers = [cast(Prepares, reader) for reader in self.qwen]
             if self._shared:
                 prepared = readers[0].prepare(queries, lists, cards)
-                scores = [reader.run(prepared) for reader in readers]
+                if self._concurrent is not None:
+                    scores = self._concurrent(prepared)
+                else:
+                    scores = [reader.run(prepared) for reader in readers]
             elif cards is not None:
                 scores = [reader.score(queries, lists, cards) for reader in readers]
             else:

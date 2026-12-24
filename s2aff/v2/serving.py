@@ -103,6 +103,28 @@ class _Arena:
             self.pool = torch.cuda.graph_pool_handle()
 
 
+class _Arenas:
+    """Arenas of one serving context: one per device, plus one per additional Qwen reader.
+
+    Accurate's second Qwen seed replays on its own stream and memory pool, so the two
+    seeds can run concurrently. All other encoders on a device share the first arena.
+    """
+
+    def __init__(self) -> None:
+        self._arenas: dict[tuple[torch.device, int], _Arena] = {}
+        self._readers: dict[torch.device, int] = {}
+
+    def get(self, device: torch.device, *, reader: bool) -> _Arena:
+        lane = 0
+        if reader:
+            lane = self._readers.get(device, 0)
+            self._readers[device] = lane + 1
+        key = (device, lane)
+        if key not in self._arenas:
+            self._arenas[key] = _Arena(device)
+        return self._arenas[key]
+
+
 class _EncoderGraphs:
     """One immutable encoder, device, precision and padded mask convention per cache."""
 
@@ -198,7 +220,7 @@ class _EncoderGraphs:
             return result
 
 
-def _for_stage(stage: Index | Scorer, arenas: dict[torch.device, _Arena] | None = None) -> _EncoderGraphs | None:
+def _for_stage(stage: Index | Scorer, arenas: _Arenas | None = None) -> _EncoderGraphs | None:
     from .adapters import LoRALinear
     from .retriever import Index
 
@@ -224,7 +246,7 @@ def _for_stage(stage: Index | Scorer, arenas: dict[torch.device, _Arena] | None 
         return None
     arena = None
     if arenas is not None:
-        arena = arenas.get(device) or arenas.setdefault(device, _Arena(device))
+        arena = arenas.get(device, reader=isinstance(encoder, transformers.Qwen3Model) and not retrieval)
     return _EncoderGraphs(encoder, shapes, retrieval=retrieval, arena=arena)
 
 
@@ -244,10 +266,11 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     Enter once before accepting requests and exit after draining them. Keep weights and
     device placement fixed. Loading a state dict retires that encoder's graphs until the
     next context. CPU, dynamic batches and unrecognized configurations stay eager.
-    All graphs on one device share a memory pool, a replay stream and a lock, so
-    replays of different stages are serialized on the GPU.
+    The graphs on one device share a memory pool, a replay stream and a lock, so
+    replays of different stages are serialized on the GPU. Each Qwen reader after
+    the first gets its own arena, so Accurate's two seeds can replay concurrently.
     """
-    arenas: dict[torch.device, _Arena] = {}
+    arenas = _Arenas()
     with ExitStack() as stack:
         for stage in stages:
             if stage._graphs is not None:
