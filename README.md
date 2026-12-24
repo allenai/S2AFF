@@ -127,7 +127,7 @@ Sometimes the ROR database has issues that we'd like to patch. For example, the 
 ```json
 {"ror_id": "https://ror.org/02b34td92", "action": "remove", "key": "aliases", "value": "ai"}
 ```
-The actions can be `remove` or `add`. Key is usually `aliases` or `acronyms`. Make sure to make a commit to update the main repo with your changes.
+The actions can be `remove` or `append`. Key is usually `aliases` or `acronyms`. Make sure to make a commit to update the main repo with your changes.
 
 ## Performance on Gold Data
 Included in this repository in the `data` directory is a dataset of some challenging raw affiliation strings that have been manually assigned
