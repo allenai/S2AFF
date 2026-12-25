@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import _packed, qcards, serving
+from . import qcards, serving
 from .cascade import PRESETS, QWEN_COUNTS, Cascade, Prediction, offline
 from .eval import aligned, inputs, prediction
 from .io import Row, digest, write_rows
@@ -156,14 +156,11 @@ def run(args: argparse.Namespace) -> Row:
     mm = load_scorer(MMBERT, args.mm_base, table, args.mm[0], "cuda", live=True)
     qwen = [load_scorer(QWEN, args.qwen_base, table, p, "cuda", live=True) for p, _ in args.qwen]
     pipeline = Cascade(index, mm, qwen, preset=args.preset, rr=not args.plain)
-    if args.fast_mode and not _packed.enable(index, mm, qwen):
-        raise SystemExit("Fast mode is unavailable on this GPU or software stack")
     stages: dict[str, Index | Scorer] = {"retriever": index, "mmbert": mm}
     for i, reader in enumerate(qwen, 1):
         stages[f"qwen_{i}"] = reader
     report: Row = {
         "cuda_graphs": args.cuda_graphs,
-        "fast_mode": args.fast_mode,
         "gpu": torch.cuda.get_device_name(),
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
@@ -214,11 +211,6 @@ def main() -> None:
         "--cuda-graphs", action="store_true", help="Time CUDA graphs and require exact parity with live eager inference"
     )
     parser.add_argument("--smoke", action="store_true", help="Only 200 sampled rows per suite and one timed pass")
-    parser.add_argument(
-        "--fast-mode",
-        action="store_true",
-        help="Time fast mode. Its answers are close to, not identical with, the offline predictions",
-    )
     report = run(parser.parse_args())
     if not all(t["pass"] for t in report["suites"].values()):
         raise SystemExit("Live parity criteria failed")

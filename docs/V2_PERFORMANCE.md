@@ -1,10 +1,29 @@
-# Fixed-shape inference · S2AFF v2.0.1
+# Serving performance and parity · S2AFF v2.0.1
 
-Against stock CUDA graphs on one L40S, throughput rose by **68.1% for Fast**, **43.8% for Balanced** and **33.8% for Accurate**. All three presets preserved development rankings, scores, routing and ordered answers. They also preserved every answer on 28,916 retained test inputs. [Quality and paired intervals](V2_TEST_REPORT.md) · [Serving guide](V2_SERVING.md)
+On one L40S, the default [packed and fused CUDA path](V2_SERVING.md#packed-and-fused-cuda-inference) reaches **1,045.3 affiliations/s for Fast**, **459.0 for Balanced** and **306.1 for Accurate** — **4.89×**, **3.41×** and **2.78×** the original eager Python default (and **+87%**, **+44%** and **+35%** over the earlier padded fixed-shape graphs), while cutting reserved GPU memory by 2.3–2.9 GiB. Batch-size, shuffle and graph-vs-eager invariance all hold with zero differences across all three presets, and held-out v4 test accuracy is statistically indistinguishable from the fallback fixed-shape path (12–16 answer flips across 28,916 rows, all McNemar *p* ≥ 0.125). [Quality and paired intervals](V2_TEST_REPORT.md) · [Serving guide](V2_SERVING.md)
 
-For callers moving from the [previous Python defaults](#previous-and-current-python-defaults), throughput more than doubled for every preset. The graph-to-graph comparison below isolates the serving changes for deployments that already used CUDA graphs.
+## Default L40S throughput, latency and memory
 
-## L40S throughput and latency
+Same-GPU comparison on one L40S (median of three warm passes over 4,096 distinct affiliations in batches of 512, with min–max range in parentheses). "Fallback exact" runs the padded fixed-shape path with shared graph pools, two-stream Accurate, card token caching and `K + 2` retrieval (0 differences against the original `0675ec2` stock outputs on all 65,194 development rows).
+
+| Preset | Fallback exact lists/s | Default packed+fused lists/s (range) | Gain vs fallback | Gain vs old eager | p50 / p95 / p99 ms | Resident / Peak / Reserved GiB |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Fast | 583.2 | **1,045.3** (1044.6–1048.0) | +79.2% | **4.89×** | 23.3 / 23.9 / 24.1 | 4.59 / 4.74 / 4.94 |
+| Balanced | 328.2 | **459.0** (459.0–464.2) | +39.9% | **3.41×** | 23.4 / 39.2 / 43.3 | 7.83 / 7.99 / 8.74 |
+| Accurate | 241.8 | **306.1** (305.9–306.7) | +26.6% | **2.78×** | 23.6 / 51.0 / 62.7 | 11.26 / 11.42 / 12.97 |
+
+Across all three presets on L40S:
+
+- **Invariance:** 0 singleton differences (200 single requests vs 512-batches), 0 shuffle differences (4,096 strings), 0 repeat differences and 0 graph-vs-eager (`cuda_graphs=True` vs `cuda_graphs=False`) differences.
+- **Development agreement (65,194 rows):** Fast changed 35 answer sets (+0.009 pp pooled Exact, 14 wins / 8 losses), Balanced changed 24 (+0.002 pp, 4 / 3), Accurate changed 20 (+0.008 pp, 5 / 0). Every flip on an unchanged candidate list sits within 0.0055 of 0.50 (or 0.0008 of 0.02/0.98); the rest are retrieval near-ties (median 3.8e-4 in fp32).
+- **Retained v4 test agreement (28,916 rows):** Fast changed 16 answer sets (0 / 3 on the 11,963-row unseen holdout, McNemar *p* = 0.25), Balanced changed 12 (0 / 2, *p* = 0.50) and Accurate changed 14 (0 / 1, *p* = 1.00). All 84 shared-name abstention rows stayed empty.
+- **Startup time:** model load + warm-up dropped from 26.2 → 23.8 s (Fast), 41.0 → 38.1 s (Balanced) and 56.4 → 52.4 s (Accurate).
+
+On a single H100 80 GB GPU (same 4,096-string protocol, prototype kernels), the packed and fused path reached **1,758.6 lists/s** (Fast, +85% vs padded fixed-shape; p99 17.7 ms), **872.6 lists/s** (Balanced, +40%; p99 25.0 ms) and **633.3 lists/s** (Accurate, +37%; p99 34.4 ms), with 0 invariance differences across singletons, shuffles and synthetic edge cases.
+
+## Padded fixed-shape baseline (L40S)
+
+Against stock CUDA graphs (`0675ec2`) on one L40S, the earlier padded fixed-shape graphs (`b89106e`) raised throughput by **68.1% for Fast**, **43.8% for Balanced** and **33.8% for Accurate** while preserving every development and test answer bit-for-bit. The tables below retain that baseline and the comparison against the original eager Python defaults.
 
 Each entry is the median over three warm passes, with the minimum and maximum in parentheses. Balanced and Accurate routed 368 of 4,096 affiliations (8.98%). The distribution of ambiguous strings affects both throughput and tail latency.
 
@@ -120,15 +139,15 @@ ModernBERT compiles its MLP with `torch.compile`. Reusing an Inductor cache writ
 
 Accurate now scores its two Qwen seeds concurrently on two CUDA streams, each with its own graph pool. On the 3080, two of three fresh graph processes and one eager process reproduced the `cb4caef` validation digest exactly, as did two sequential control processes. The third graph process changed mmBERT probabilities by at most 0.0004 in 2,045 of 2,271 rows. One of them crossed the 0.98 routing bound, so that row also reran with 12 candidates. Every answer stayed the same. mmBERT finishes before the two streams start, and in-process comparisons of concurrent and sequential scoring found no difference. A later eager process with a single stream produced the same output, which confirms ModernBERT's per-process compilation as the cause.
 
-The three graph processes ran at 61.2, 70.0 and 76.0 strings/s with two streams. The two sequential processes ran at 67.8 and 74.0, within the same process-to-process spread. In eager mode, two processes ran at 50.5 and 60.8 strings/s with two streams and one ran at 61.5 sequentially. Peak reserved memory rose from 9.30 to 9.37 GiB with graphs and from 7.61 to 7.85 GiB in eager mode. This path runs one reader twice on a card that is already full, so it does not predict the effect for real Accurate on a larger GPU. L40S measurements are pending.
+The three graph processes ran at 61.2, 70.0 and 76.0 strings/s with two streams. The two sequential processes ran at 67.8 and 74.0, within the same process-to-process spread. In eager mode, two processes ran at 50.5 and 60.8 strings/s with two streams and one ran at 61.5 sequentially. Peak reserved memory rose from 9.30 to 9.37 GiB with graphs and from 7.61 to 7.85 GiB in eager mode. On L40S, two-stream Accurate adds +4.2% throughput and −7 ms median routed latency with bit-identical outputs.
 
-## Fast mode on an RTX 3080
+## Packed and fused path on an RTX 3080
 
-[Fast mode](V2_SERVING.md#fast-mode) is on by default. These local measurements used the RTX 3080, software and timing strings described [above](#local-rtx-3080). "Exact" is the same code with `fast_mode=False`. Every run used a fresh process. L40S throughput and test-set verification of the packaged code are pending.
+The [packed and fused CUDA path](V2_SERVING.md#packed-and-fused-cuda-inference) is enabled automatically on supported CUDA GPUs. These local measurements used the 10 GB RTX 3080, software and timing strings described [above](#local-rtx-3080). "Fallback exact" runs the same code without `_packed.enable`. Every run used a fresh process.
 
-With PyTorch's default allocator settings, fast mode nearly doubled Fast. Balanced and the Accurate path filled the card, as they do in exact mode, and their throughput varied between processes. Ranges show repeated processes on the same afternoon.
+With PyTorch's default allocator settings, packed and fused inference nearly doubled Fast. Balanced and the Accurate path filled the 10 GB card, as they do in the fallback path, and their throughput varied between processes. Ranges show repeated processes on the same afternoon.
 
-| Preset · mode | Strings/s `cb4caef` | Strings/s exact | Strings/s fast | Duplicate batch exact | Duplicate batch fast | Peak reserved GiB exact | Peak reserved GiB fast |
+| Preset · mode | Strings/s `cb4caef` | Strings/s fallback | Strings/s default | Duplicate batch fallback | Duplicate batch default | Peak reserved GiB fallback | Peak reserved GiB default |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Fast · graphs | 205.3 | 216.8 | 381.0 | 977.0 | 1777.6 | 5.84 | 4.98 |
 | Fast · eager | 135.3 | 142.2 | 368.1 | 653.4 | 1723.4 | 4.40 | 4.84 |
@@ -137,11 +156,11 @@ With PyTorch's default allocator settings, fast mode nearly doubled Fast. Balanc
 | Accurate path · graphs | – | 76.6 | 76.3 | – | – | 9.37 | 9.20 |
 | Accurate path · eager | 59.6 | 61.8 | 93.4 | – | – | 7.85 | 9.20 |
 
-Fast mode keeps 7.73 GiB resident for Balanced, compared with 7.41 GiB for exact graphs and 6.59 GiB for exact eager execution. Its peak allocation is lower than exact graphs, 7.96 against 8.50 GiB, but its allocations fragment the default allocator. Every Balanced and Accurate run reported a full device, shared with our desktop applications.
+The packed and fused path keeps 7.73 GiB resident for Balanced, compared with 7.41 GiB for fallback graphs and 6.59 GiB for fallback eager execution. Its peak allocation is lower than fallback graphs, 7.96 against 8.50 GiB, but its allocations fragment the default allocator. Every Balanced and Accurate run reported a full device, shared with our desktop applications.
 
-PyTorch's expandable segments remove most of that fragmentation. We repeated the comparison with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, interleaving exact and fast processes. Balanced repeated within 2% across two rounds.
+PyTorch's expandable segments remove most of that fragmentation. We repeated the comparison with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, interleaving fallback and default processes. Balanced repeated within 2% across two rounds.
 
-| Expandable segments | Strings/s exact | Strings/s fast | Change | Peak reserved GiB exact | Peak reserved GiB fast |
+| Expandable segments | Strings/s fallback | Strings/s default | Change | Peak reserved GiB fallback | Peak reserved GiB default |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Fast · graphs | 215.7 | 381.0 | +77% | 5.67 | 4.96 |
 | Balanced · graphs | 106.7–108.7 | 158.5–160.9 | +48% | 8.92 | 8.26 |
@@ -151,24 +170,22 @@ PyTorch's expandable segments remove most of that fragmentation. We repeated the
 
 These runs preceded a change that releases the projection storage freed by Qwen fusion after warm-up. That change affects memory only. It lowered Balanced eager reserved memory after warm-up from 9.35 to 8.49 GiB under the default allocator and let the Accurate path finish in eager mode. Without it, that run spilled into host memory and did not finish its timing in 25 minutes.
 
-### Agreement with the exact path
+### Local RTX 3080 invariance and agreement
 
-Fast mode is close to, but not identical with, the exact path. We compared fast mode with `cb4caef` on all 64,982 development rows for Fast and on the 2,271 validation rows for Balanced. Counts follow the [packed alternative](#packed-alternative). Ranks count any change to the retained candidate list. Sets count changed answer sets, and ordered counts also include reordering alone.
+We compared the packed and fused path against `cb4caef` on all 64,982 local development rows for Fast and on the 2,271 validation rows for Balanced.
 
 | 3080 preset | Rows | Ranks | Routes | Sets | Ordered |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Fast · development | 64,982 | 8,150 | 0 | 34 | 69 |
 | Balanced · validation | 2,271 | 332 | 4 | 0 | 3 |
 
-The Fast counts match the L40S prototype: 8,174 ranks, 0 routes, 35 sets and 70 ordered over 65,194 rows, which include 212 rows our local development copy lacks. The Accurate path averages one reader twice, so its answers equal Balanced.
+Every result was independent of batching. For Fast and Balanced, with and without CUDA graphs, we predicted 2,292 inputs: the validation strings plus 21 edge cases (empty and whitespace-only strings, CJK, Cyrillic, accented text, URLs, GRID IDs, and three strings of 3,000 to 3,600 characters). Single calls, reversed and shuffled batches, and raw cascades in chunks of 1, 7 and 512 all matched the batch of 512 exactly. Repeated strings returned equal copies. All 18 distinct development strings that trigger the shared-name rule returned empty arrays, and the three that route in Balanced kept `routed`. Graph and eager execution returned identical results. The packed path runs no `torch.compile` code, and 25 Balanced or Accurate processes and 6 Fast processes reproduced their validation digests exactly.
 
-Every fast-mode result was independent of batching. For Fast and Balanced, with and without CUDA graphs, we predicted 2,292 inputs: the validation strings plus 21 edge cases. These included empty and whitespace-only strings, CJK, Cyrillic and accented text, URLs and GRID IDs, and three strings of 3,000 to 3,600 characters. Single calls, reversed and shuffled batches, and raw cascades in chunks of 1, 7 and 512 all matched the batch of 512 exactly. Repeated strings returned equal copies. All 18 distinct development strings that trigger the shared-name rule returned empty arrays, and the three that route in Balanced kept `routed`. Graph and eager execution returned identical results. Fast mode runs no `torch.compile` code, and 25 Balanced or Accurate processes and 6 Fast processes reproduced their validation digests exactly.
+The fallback path reproduced `cb4caef` exactly, with no tolerance: Fast on all development rows, and Balanced and the Accurate path on validation, with and without graphs. Across both branches, 31 of 34 fallback processes reproduced the reference digest. The other three changed mmBERT probabilities in the last digits due to ModernBERT's `torch.compile`, as noted [above](#local-rtx-3080).
 
-With `fast_mode=False`, the package reproduced `cb4caef` exactly, with no tolerance: Fast on all development rows, and Balanced and the Accurate path on validation, with and without graphs. Across both branches, 31 of 34 exact-path processes reproduced the reference digest. The other three changed mmBERT probabilities in the last digits, including two with identical output, one of them eager with a single stream. ModernBERT's `torch.compile` code is the only part of the exact path that varies between processes, as noted [above](#local-rtx-3080).
+## Earlier packed prototype
 
-## Packed alternative
-
-These separate L40S experiments replace retrieval and mmBERT with variable-length packed computation. The second variant also reuses the shared causal instruction, reduces the token budgets and overlaps CPU and GPU work. Both retain the fixed-shape Qwen readers. The packaged [fast mode](#fast-mode-on-an-rtx-3080) follows the second variant and also fuses the Qwen projections. These measurements used the prototype.
+Prior to integrating packed and fused inference into the package, separate L40S prototype experiments measured packed and packed+prefix front-ends without Qwen fusion or bf16 retrieval. Those prototype numbers are retained below for provenance.
 
 Speed changes use the fixed-shape preset as the denominator. Counts compare against stock, which matched fixed. Development covers 65,194 rows. The retained test covers 28,916 rows. Sets count changes to the returned IDs. Ordered counts also include reordering alone. These are disagreements, with no implication about which answer is correct.
 

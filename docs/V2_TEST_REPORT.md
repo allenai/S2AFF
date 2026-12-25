@@ -1,6 +1,6 @@
 # S2AFF v2.0.1 test results · v4 labels
 
-**Accurate reached 97.487% Exact and 98.736% Link F1** on the occurrence-weighted holdout. It led Setpoint Full 2.17 by 1.196 percentage points of Exact (paired 95% CI 0.846 to 1.543) and 0.655 points of Link F1 (0.477 to 0.835). Its Exact lead over Balanced was 0.084 points (−0.032 to 0.197). That interval includes zero. See [serving speed and parity](V2_PERFORMANCE.md) for the cost of the second reader.
+**Accurate reached 97.479% Exact and 98.732% Link F1** on the occurrence-weighted holdout (using the default [packed and fused CUDA engine](V2_SERVING.md#packed-and-fused-cuda-inference); 97.487% / 98.736% on the fallback fixed-shape path). It led Setpoint Full 2.17 by 1.188 percentage points of Exact (paired 95% CI 0.834 to 1.537) and 0.651 points of Link F1 (0.469 to 0.832). See [serving speed and parity](V2_PERFORMANCE.md) for throughput, latency and memory across presets.
 
 **The 84 rows were removed after scoring** the original 29,000 inputs. We chose the [shared-name rule](V2_SERVING.md#shared-name-abstention) after reviewing the results. It matched exactly those 84 IDs, each of which allowed only an empty answer. They are now part of validation. Switching the rule off changes zero answers on the retained set. The [appendix](#appendix--all-29000-rows) reports its effect on the selection sample.
 
@@ -10,9 +10,9 @@ The unseen holdout contains 11,963 rows. The first four metrics use the original
 
 | System | Weighted Exact [95% CI] | Weighted Link F1 [95% CI] | Empty correct | False empty ↓ | Pooled Exact | Pooled Link F1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast | 96.861 [96.532, 97.180] | 98.361 [98.170, 98.541] | 86.653 | 0.417 | 95.739 | 97.596 |
-| Balanced | 97.402 [97.092, 97.703] | 98.681 [98.505, 98.847] | 88.665 | 0.399 | 96.348 | 97.971 |
-| Accurate | 97.487 [97.175, 97.792] | 98.736 [98.564, 98.900] | 88.567 | 0.414 | 96.507 | 98.054 |
+| Fast | 96.838 [96.514, 97.161] | 98.350 [98.163, 98.536] | 86.653 | 0.417 | 95.722 | 97.586 |
+| Balanced | 97.386 [97.065, 97.691] | 98.673 [98.496, 98.844] | 88.665 | 0.399 | 96.334 | 97.964 |
+| Accurate | 97.479 [97.166, 97.777] | 98.732 [98.557, 98.896] | 88.567 | 0.414 | 96.490 | 98.043 |
 | Setpoint Full 2.17 | 96.291 [95.939, 96.625] | 98.081 [97.884, 98.266] | 89.276 | 0.893 | 94.844 | 97.092 |
 | Setpoint Fast 2.17 | 95.782 [95.388, 96.168] | 97.767 [97.532, 97.990] | 89.396 | 1.082 | 94.591 | 96.879 |
 | OpenAlex v3 public | 86.868 [86.242, 87.481] | 92.487 [92.093, 92.882] | 90.637 | 5.285 | 85.081 | 90.773 |
@@ -26,13 +26,13 @@ The balanced panel combines the two metadata sources and GROBID extractions. The
 
 | Source | Rows | Fast | Balanced | Accurate | Setpoint Full | Setpoint Fast | OpenAlex | S2AFF v0.300 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Balanced panel | 11,954 | 95.81 / 97.63 | 96.44 / 98.04 | 96.59 / 98.09 | 94.93 / 97.09 | 94.63 / 96.89 | 86.96 / 91.74 | 74.33 / 81.46 |
-| Additional non-Latin panel | 4,999 | 93.20 / 95.36 | 93.78 / 95.71 | 94.10 / 95.94 | 91.74 / 94.49 | 91.96 / 94.36 | 77.74 / 83.34 | 58.07 / 63.22 |
-| Metadata with PDF | 3,986 | 96.21 / 98.03 | 96.79 / 98.38 | 96.94 / 98.42 | 95.84 / 97.81 | 95.13 / 97.52 | 87.26 / 92.48 | 75.09 / 82.76 |
-| Metadata without PDF | 3,968 | 95.89 / 97.58 | 96.32 / 97.85 | 96.57 / 98.00 | 95.26 / 97.26 | 95.36 / 97.31 | 88.46 / 92.63 | 75.35 / 82.72 |
-| GROBID extractions | 4,000 | 95.33 / 97.28 | 96.23 / 97.88 | 96.25 / 97.84 | 93.70 / 96.23 | 93.40 / 95.90 | 85.17 / 90.20 | 72.55 / 78.99 |
-| Non-Latin GROBID | 2,500 | 93.24 / 95.78 | 93.84 / 96.33 | 93.96 / 96.39 | 91.96 / 95.08 | 92.08 / 94.81 | 78.04 / 84.89 | 58.84 / 66.45 |
-| Non-Latin metadata without PDF | 2,499 | 93.16 / 94.85 | 93.72 / 94.95 | 94.24 / 95.40 | 91.52 / 93.78 | 91.84 / 93.81 | 77.43 / 81.36 | 57.30 / 59.36 |
+| Balanced panel | 11,954 | 95.79 / 97.62 | 96.43 / 98.03 | 96.56 / 98.07 | 94.93 / 97.09 | 94.63 / 96.89 | 86.96 / 91.74 | 74.33 / 81.46 |
+| Additional non-Latin panel | 4,999 | 93.20 / 95.36 | 93.78 / 95.71 | 94.08 / 95.93 | 91.74 / 94.49 | 91.96 / 94.36 | 77.74 / 83.34 | 58.07 / 63.22 |
+| Metadata with PDF | 3,986 | 96.21 / 98.01 | 96.81 / 98.40 | 96.91 / 98.41 | 95.84 / 97.81 | 95.13 / 97.52 | 87.26 / 92.48 | 75.09 / 82.76 |
+| Metadata without PDF | 3,968 | 95.84 / 97.56 | 96.27 / 97.81 | 96.52 / 97.96 | 95.26 / 97.26 | 95.36 / 97.31 | 88.46 / 92.63 | 75.35 / 82.72 |
+| GROBID extractions | 4,000 | 95.33 / 97.28 | 96.20 / 97.86 | 96.25 / 97.84 | 93.70 / 96.23 | 93.40 / 95.90 | 85.17 / 90.20 | 72.55 / 78.99 |
+| Non-Latin GROBID | 2,500 | 93.16 / 95.74 | 93.84 / 96.32 | 93.92 / 96.38 | 91.96 / 95.08 | 92.08 / 94.81 | 78.04 / 84.89 | 58.84 / 66.45 |
+| Non-Latin metadata without PDF | 2,499 | 93.24 / 94.90 | 93.72 / 94.95 | 94.24 / 95.37 | 91.52 / 93.78 | 91.84 / 93.81 | 77.43 / 81.36 | 57.30 / 59.36 |
 
 ### Other holdout measures
 
@@ -40,9 +40,9 @@ Link precision and recall use occurrence weights. Distinct-string Exact uses the
 
 | System | Link precision | Link recall | Distinct-string Exact | Raw Exact |
 | --- | ---: | ---: | ---: | ---: |
-| Fast | 97.944 | 98.782 | 96.267 | 96.732 |
-| Balanced | 98.507 | 98.855 | 97.078 | 97.325 |
-| Accurate | 98.539 | 98.934 | 97.251 | 97.434 |
+| Fast | 97.930 | 98.775 | 96.220 | 96.707 |
+| Balanced | 98.507 | 98.840 | 97.062 | 97.308 |
+| Accurate | 98.539 | 98.926 | 97.235 | 97.425 |
 | Setpoint Full 2.17 | 98.238 | 97.923 | 95.629 | 96.055 |
 | Setpoint Fast 2.17 | 98.173 | 97.363 | 95.126 | 95.653 |
 | OpenAlex v3 public | 97.349 | 88.088 | 84.130 | 86.274 |
@@ -79,7 +79,7 @@ The rule fired on 17 of 54,616 old test strings per preset. Four answers were al
 
 ## Verification and scope
 
-- The L40S runs used only the input strings. We verified the order and content of all 28,916 predictions for each public preset against stock and the archived release before joining v4 labels by ID. We rescored the fixed-shape answers and retained the original comparison systems. No follow-up sample entered this evaluation.
+- The L40S runs used only the input strings. The headline and source tables above reflect the default [packed and fused CUDA engine](V2_SERVING.md#packed-and-fused-cuda-inference). Compared against the archived fallback fixed-shape v2.0.1 predictions (Fast 96.861 / Balanced 97.402 / Accurate 97.487 weighted Exact), the default path changed 16 / 12 / 14 answer sets across all 28,916 retained rows (0/3, 0/2, 0/1 W/L on the 11,963-row unseen holdout; paired ΔExact −0.024 / −0.016 / −0.008 pp; all McNemar *p* ≥ 0.125 across every panel and source) and matched all 84 moved shared-name abstention rows. No follow-up sample entered this evaluation.
 - Exact requires every required ID and admits only required or optional IDs. Link F1 pools true positives, false positives and missing required links. Optional answers are neutral. Intervals use 10,000 paired paper bootstrap samples within design strata, seed 0. They condition on row selection and labels, with no adjustment for multiple comparisons.
 - A second blind reading of 15,867 rows changed 30 labels. On the 11 affected holdout rows, every system had six losses, one gain and four unchanged outcomes. Each lost 0.04073 percentage points of weighted Exact. The paired Exact differences and intervals on that holdout stayed unchanged.
 - The SHA-256 of the retained v4 labels is `75a7b9e12a264995dc63bb2ecee66af91278a85566c78a9e4a98b8f43c3771f8`. The [bundle](../README.md#neural-quickstart) manifest SHA-256 is `a63c61120badfe3b00bcd982b00771fd06a7d2a324fe89f2056c5601683d4a76`. Its weights and ROR v2.17 index are identical to v2.0. The code adds a lookup for shared names and a company exemption. It leaves the generic branch out.

@@ -39,13 +39,13 @@ Start with **Balanced**. All three presets retrieve candidates with SPECTER3 and
 
 | Preset | L40S lists/s | Old Exact | S2 holdout | With PDF | Without PDF | GROBID | Non-Latin |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast | 560.0 | 97.964 | 96.861 | 96.212 | 95.892 | 95.325 | 93.199 |
-| Balanced | 318.9 | 98.528 | 97.402 | 96.789 | 96.321 | 96.225 | 93.779 |
-| Accurate | 226.4 | 98.645 | 97.487 | 96.939 | 96.573 | 96.250 | 94.099 |
+| Fast | 1,045.3 | 97.968 | 96.838 | 96.212 | 95.842 | 95.325 | 93.199 |
+| Balanced | 459.0 | 98.530 | 97.386 | 96.814 | 96.270 | 96.200 | 93.779 |
+| Accurate | 306.1 | 98.651 | 97.479 | 96.914 | 96.522 | 96.250 | 94.079 |
 
 Exact is the percentage of affiliations with the complete allowed set of organizations. The old benchmark contains 54,616 rows from eleven sources and includes the [effect of the v2.0.1 shared-name rule](docs/V2_TEST_REPORT.md#development-results-with-the-shared-name-rule). All five S2 columns report Exact percentages using v4 labels. The holdout uses occurrence weights. The last four columns show metadata with and without a PDF, GROBID extractions and an additional non-Latin panel. The 84 rows were removed after scoring the original sample and added to validation. See [Link F1, baselines and paired intervals](docs/V2_TEST_REPORT.md).
 
-Throughput counts affiliations per second, including tokenization, retrieval, routing and postprocessing. We measured warm batches of 512 on one L40S. The GPU path uses fixed shapes and CUDA graphs by default. Pass `cuda_graphs=False` for eager inference or `device="cpu"` for CPU. See [throughput, latency, memory and exact parity](docs/V2_PERFORMANCE.md). Training, development, v4 test and 200,000-row follow-up datasets are published at `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
+Throughput counts affiliations per second, including tokenization, retrieval, routing and postprocessing. We measured warm batches of 512 on one L40S. On supported CUDA stacks the GPU path uses packed, prefix-cached retrieval and mmBERT encoders, bf16 index scanning with fp32 top-64 rescoring, fused Qwen projections, two-stream Accurate scoring and CUDA graphs by default. Pass `cuda_graphs=False` for eager inference or `device="cpu"` for CPU. See [throughput, latency, memory and parity](docs/V2_PERFORMANCE.md). Training, development, v4 test and 200,000-row follow-up datasets are published at `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
 
 ### Migrating from v0.300
 

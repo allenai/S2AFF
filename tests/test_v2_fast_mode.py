@@ -17,7 +17,6 @@ import pytest
 import s2aff.v2
 import torch
 from s2aff import S2AFFV2
-from s2aff.timo.interface_v2 import PredictorConfig
 from s2aff.v2 import _fixed, _packed, retriever, serving
 from s2aff.v2.reader import ListInput, Reader, Scorer
 from torch.nn import functional as F
@@ -140,18 +139,19 @@ def test_cpu_and_unsupported_models_use_the_exact_path(bundle):
     assert _packed.unavailable(torch.device("cpu")) == "fast mode requires CUDA"
     with S2AFFV2.from_pretrained(bundle, "accurate", device="cpu") as model:
         pipe = model._pipeline
-        assert pipe is not None and not model.fast_mode
+        assert pipe is not None
         assert getattr(pipe.retriever, "_packed", None) is None
+        assert getattr(pipe.fast, "_packed", None) is None
         assert all(getattr(r, "_fused", None) is None for r in pipe.qwen)
         exact = model.predict(TEXTS)
-    with S2AFFV2.from_pretrained(bundle, "accurate", device="cpu", fast_mode=False) as model:
-        assert not model.fast_mode and model.predict(TEXTS) == exact
+        assert [model.predict(t) for t in TEXTS] == exact
     if torch.cuda.device_count() > 0:
-        # The tiny bundle's architectures are not the deployed ones, so fast mode stays off.
+        # The tiny bundle's architectures are not the deployed ones, so the packed path stays off.
         with S2AFFV2.from_pretrained(bundle, "balanced", device="cuda") as model:
-            assert not model.fast_mode
-    assert PredictorConfig().fast_mode is True
-    assert PredictorConfig(fast_mode=False).fast_mode is False
+            pipe = model._pipeline
+            assert pipe is not None
+            assert getattr(pipe.retriever, "_packed", None) is None
+            assert getattr(pipe.fast, "_packed", None) is None
 
 
 def test_missing_triton_falls_back_to_the_exact_path(bundle, monkeypatch, caplog):
@@ -170,44 +170,21 @@ def test_missing_triton_falls_back_to_the_exact_path(bundle, monkeypatch, caplog
     monkeypatch.setattr(_packed.transformers, "__version__", _packed._TRANSFORMERS)
     reason = _packed._probe(torch.device("cuda:0"))
     assert reason is not None and reason.startswith("Triton is unavailable")
-    with S2AFFV2.from_pretrained(bundle, "balanced", device="cpu", fast_mode=True) as model:
-        assert not model.fast_mode
+    with S2AFFV2.from_pretrained(bundle, "balanced", device="cpu") as model:
+        pipe = model._pipeline
+        assert pipe is not None and getattr(pipe.retriever, "_packed", None) is None
         batched = model.predict(TEXTS)
         assert [model.predict(t) for t in TEXTS] == batched
-    with S2AFFV2.from_pretrained(bundle, "balanced", device="cpu", fast_mode=False) as model:
-        assert model.predict(TEXTS) == batched
     if torch.cuda.device_count() > 0:
         # Check only the decision on CUDA: PyTorch has already cached that Triton exists, so
         # ModernBERT's own torch.compile would fail here, unlike on a machine without Triton.
         with (
             caplog.at_level(logging.INFO, logger=_packed.__name__),
-            S2AFFV2.from_pretrained(bundle, "balanced", device="cuda", fast_mode=True) as model,
+            S2AFFV2.from_pretrained(bundle, "balanced", device="cuda") as model,
         ):
-            assert not model.fast_mode
+            pipe = model._pipeline
+            assert pipe is not None and getattr(pipe.retriever, "_packed", None) is None
         assert "Triton is unavailable" in caplog.text
-
-
-def test_timo_reads_fast_mode_from_the_environment(monkeypatch):
-    monkeypatch.setenv("S2AFF_V2_FAST_MODE", "false")
-    assert PredictorConfig().fast_mode is False
-
-
-def test_timo_passes_the_fast_mode_setting(bundle, monkeypatch):
-    from s2aff.timo import interface_v2
-
-    seen = {}
-    original = S2AFFV2.from_pretrained
-
-    def record(*args, **kwargs):
-        seen.update(kwargs)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(interface_v2.S2AFFV2, "from_pretrained", record)
-    predictor = interface_v2.Predictor(PredictorConfig(preset="fast", device="cpu", fast_mode=False), str(bundle))
-    try:
-        assert seen["fast_mode"] is False and not predictor.s2aff.fast_mode
-    finally:
-        predictor.close()
 
 
 def test_enable_refuses_after_graphs_and_reports_unsupported(bundle):
@@ -471,7 +448,8 @@ def test_real_bundle_fast_mode_is_invariant_and_handles_edge_cases(graphs):
         with extra.open(encoding="utf8") as stream:
             texts += [json.loads(line)["string"] for line in stream][:500]
     with S2AFFV2.from_pretrained(REAL, "balanced", cuda_graphs=graphs) as model:
-        assert model.fast_mode
+        pipe = model._pipeline
+        assert pipe is not None and getattr(pipe.retriever, "_packed", None) is not None
         batched = model.predict(texts)
         assert [model.predict(t) for t in texts] == batched
         order = list(range(len(texts)))

@@ -41,15 +41,12 @@ class S2AFFV2:
         preset: Preset,
         batch_size: int,
         resources: ExitStack,
-        *,
-        fast_mode: bool = False,
     ) -> None:
         self._pipeline: Cascade | None = pipeline
         self._bundle = bundle
         self._preset = preset
         self._batch_size = batch_size
         self._resources = resources
-        self._fast_mode = fast_mode
 
     @classmethod
     def from_pretrained(
@@ -59,7 +56,6 @@ class S2AFFV2:
         cuda_graphs: bool = True,
         device: str | None = None,
         *,
-        fast_mode: bool = True,
         manifest_sha256: str | None = None,
         ror_version: str | None = None,
         shared_name_guard: bool | None = None,
@@ -71,11 +67,6 @@ class S2AFFV2:
             preset: One of fast, balanced or accurate.
             cuda_graphs: Enable fixed-shape CUDA replay on supported devices. Disable for eager execution.
             device: CPU or CUDA device string. Defaults to CUDA if available.
-            fast_mode: On a supported CUDA stack, use packed and prefix-cached retrieval and
-                mmBERT encoders, a bf16 retrieval scan with exact fp32 rescoring and fused
-                Qwen projections. Results stay independent of batching but are not
-                bit-identical to v2.0.1. False, CPU and unsupported stacks use the exact
-                v2.0.1 path. Check ``fast_mode`` on the loaded model.
             manifest_sha256: Optional trusted SHA-256 of the root manifest itself.
             ror_version: Optional required release in addition to internal consistency.
             shared_name_guard: Default on for bundles with the shared-name index.
@@ -109,23 +100,19 @@ class S2AFFV2:
             for name in _bundle.QWEN_WEIGHTS[: QWEN_COUNTS[preset]]
         ]
         pipeline = Cascade(index, mm, qwen, preset=preset, rr=True)
-        fast = fast_mode and kind == "cuda" and _packed.enable(index, mm, qwen)
+        if kind == "cuda":
+            _packed.enable(index, mm, qwen)
         with ExitStack() as stack:
             if cuda_graphs:
                 stack.enter_context(serving.cuda_graphs(index, mm, *qwen))
             # CPU kernels use dynamic padding. Fix their input to one query to keep
             # both retrieval and reader scores invariant to neighboring strings.
             batch = 512 if kind == "cuda" else 1
-            return cls(pipeline, bundle, preset, batch, stack.pop_all(), fast_mode=fast)
+            return cls(pipeline, bundle, preset, batch, stack.pop_all())
 
     @property
     def preset(self) -> Preset:
         return self._preset
-
-    @property
-    def fast_mode(self) -> bool:
-        """Whether fast mode is active. False on CPU, unsupported stacks or when disabled."""
-        return self._fast_mode
 
     @property
     def ror_version(self) -> str:

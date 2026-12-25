@@ -27,19 +27,17 @@ Starting with bundle 2.0.1, all three presets abstain by default when a bare nam
 
 The API checks the rule before scoring. A match returns two empty output arrays and preserves `routed`. Fast never routes, so its matches skip all models. Balanced and Accurate still run retrieval and mmBERT to report `routed`, but skip Qwen for matches. The underlying candidate lists, probabilities and routing decisions stay available to raw reader and cascade benchmarks. To recover the original answers, use `S2AFFV2.from_pretrained("./bundle", shared_name_guard=False)` or set `S2AFF_V2_SHARED_NAME_GUARD=false` in TIMO. Explicit `True` requires the index. Omitting the setting honors the bundle default, so archived 2.0 bundles without an index retain their original behavior. Index and manifest checks run even with the rule disabled.
 
-### Fast mode
+### Packed and fused CUDA inference
 
-`fast_mode=True` is the default in `S2AFFV2.from_pretrained` and the TIMO adapter (`S2AFF_V2_FAST_MODE`). It applies to all three presets and is unrelated to the Fast preset. On a supported CUDA stack it replaces three parts of the exact path:
+On supported CUDA stacks, `S2AFFV2.from_pretrained` and the TIMO adapter automatically enable packed and fused execution across all three presets:
 
 - Retrieval and mmBERT pack all strings of a request into fixed token buffers without padding and use FlashAttention variable-length attention. Retrieval computes the shared instruction prefix once and reuses its keys and values for every query.
 - Retrieval scans the registry with a bf16 copy of the index, then rescores the top 64 candidates per query in fp32 in fixed groups of 64 queries. Requests that need deeper rankings scan more candidates.
-- The Qwen readers fuse their Q/K/V and gate/up projections. The fused buffers reuse the original fp16 parameter storage, and the parameters become views of them, so the readers need no extra memory.
+- The Qwen readers fuse their Q/K/V and gate/up projections. The fused buffers reuse the original fp16 parameter storage, and the parameters become views of them, so the readers need no extra memory. Accurate scores both Qwen seeds concurrently on two CUDA streams from one shared upload.
 
-Answers are close to, but not bit-identical with, v2.0.1. Each packed buffer has a fixed shape, and a list longer than 1,024 reader tokens runs alone, so results still do not depend on batch size, order or neighboring strings, with or without CUDA graphs. CUDA graphs capture the two packed encoders once each. Fast mode runs no `torch.compile` code, so results do not depend on compile caches or the process. It keeps about 0.3 GiB more resident than exact graphs and 1.1 GiB more than exact eager execution, mostly for bf16 copies of the retriever and index. On GPUs with about 10 GB, set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` before starting Python. On an RTX 3080 it lowered peak reserved memory for Balanced from 9.2 to 8.3 GiB and avoided spilling into host memory ([measurements](V2_PERFORMANCE.md#fast-mode-on-an-rtx-3080)).
+Each packed buffer has a fixed shape, and a list longer than 1,024 reader tokens runs alone, so results do not depend on batch size, order or neighboring strings, with or without CUDA graphs (`cuda_graphs=True` and `cuda_graphs=False` produce identical outputs). CUDA graphs capture the two packed encoders once each. This path runs no `torch.compile` code, so results do not depend on compile caches or the process. On one L40S it reaches 1,045.3 (Fast), 459.0 (Balanced) and 306.1 (Accurate) affiliations/s while reducing peak and reserved VRAM below earlier fixed-shape graphs ([measurements](V2_PERFORMANCE.md)). On GPUs with about 10 GB, set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` before starting Python: on an RTX 3080 it lowered peak reserved memory for Balanced from 9.2 to 8.3 GiB and avoided spilling into host memory ([RTX 3080 table](V2_PERFORMANCE.md#packed-and-fused-path-on-an-rtx-3080)).
 
-Fast mode needs an NVIDIA GPU with compute capability 8.0 or newer, Transformers 4.57.6, Triton and a PyTorch build with FlashAttention. It also requires the released retriever, mmBERT and Qwen architectures on one device. Otherwise the loader logs the reason and serves the exact path. CPU always uses the exact path. A kernel compilation failure or an out-of-memory error during warm-up also falls back. `model.fast_mode` reports whether fast mode is active. Pass `fast_mode=False` for output identical to v2.0.1.
-
-With the low-level API, call `s2aff.v2._packed.enable(index, mm, qwen)` before entering `cuda_graphs`. The benchmark's `--fast-mode` flag does the same. Fast mode is a private interface for now.
+Packed and fused execution needs an NVIDIA GPU with compute capability 8.0 or newer, Transformers 4.57.6, Triton and a PyTorch build with FlashAttention, plus the released retriever, mmBERT and Qwen architectures on one device. Otherwise the loader logs the reason and falls back automatically to the exact fixed-shape path (which CPU always uses). A kernel compilation failure or an out-of-memory error during warm-up also falls back automatically.
 
 ## Local bundle
 
@@ -111,7 +109,7 @@ predictor: s2aff.timo.interface_v2.Predictor
 predictor_config: s2aff.timo.interface_v2.PredictorConfig
 ```
 
-`Predictor(config, artifacts_dir)` loads one model. `predict_batch(instances)` returns one `Prediction` per instance. Set `S2AFF_V2_PRESET`, `S2AFF_V2_DEVICE`, `S2AFF_V2_CUDA_GRAPHS`, `S2AFF_V2_FAST_MODE`, `S2AFF_V2_ROR_VERSION` and `S2AFF_V2_MANIFEST_SHA256` at startup as needed. Defaults match the Python API. Call `close()` when the predictor shuts down.
+`Predictor(config, artifacts_dir)` loads one model. `predict_batch(instances)` returns one `Prediction` per instance. Set `S2AFF_V2_PRESET`, `S2AFF_V2_DEVICE`, `S2AFF_V2_CUDA_GRAPHS`, `S2AFF_V2_ROR_VERSION` and `S2AFF_V2_MANIFEST_SHA256` at startup as needed. Defaults match the Python API. Call `close()` when the predictor shuts down.
 
 | Meaning | v0.300 | v2 |
 | --- | --- | --- |
