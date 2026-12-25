@@ -1,9 +1,37 @@
 import logging
 import os
+from functools import partial
+from typing import TYPE_CHECKING, cast
 
 from s2aff.flags import _normalize_pipeline
-from s2aff.model import parse_ner_prediction
-from s2aff.rust_backend import rust_available
+
+if TYPE_CHECKING:
+    from s2aff.v2 import S2AFFV2 as S2AFFV2
+
+
+def __getattr__(name: str):
+    """Expose the optional neural pipeline without importing it for legacy calls."""
+    if name == "S2AFFV2":
+        from s2aff.v2 import S2AFFV2
+
+        return S2AFFV2
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# Keep importing s2aff.v2 independent of the legacy model stack and S3 discovery.
+def parse_ner_prediction(ner_prediction, ror_index):
+    """Parse a legacy NER prediction with the v0.300 model."""
+    from s2aff.model import parse_ner_prediction as parse
+
+    return parse(ner_prediction, ror_index)
+
+
+def rust_available() -> bool:
+    """Check for the optional legacy backend on first use."""
+    from s2aff.rust_backend import rust_available as available
+
+    return available()
+
 
 logger = logging.getLogger("s2aff")
 logger.setLevel(logging.WARNING)
@@ -318,6 +346,9 @@ class S2AFF:
                     stage1_candidates_list[i] = []
                     stage1_scores_list[i] = []
 
+            # Both lists are populated in pairs, including the empty rows above.
+            stage1_candidates_list = cast(list[list[str]], stage1_candidates_list)
+            stage1_scores_list = cast(list[list[float]], stage1_scores_list)
             indices_to_rerank = [
                 i
                 for i, m in enumerate(meta)
@@ -348,7 +379,10 @@ class S2AFF:
                 output_scores_and_thresh = self._apply_thresholds(
                     candidates,
                     scores,
-                    lambda: (reranked_candidates_map.get(i, candidates), reranked_scores_map.get(i, scores)),
+                    lambda i=i, candidates=candidates, scores=scores: (
+                        reranked_candidates_map.get(i, candidates),
+                        reranked_scores_map.get(i, scores),
+                    ),
                 )
 
                 display_name = self._display_name(output_scores_and_thresh[0][0])
@@ -406,7 +440,7 @@ class S2AFF:
                     )
 
             output_scores_and_thresh = self._apply_thresholds(
-                candidates, scores, lambda: self._rerank_one(raw_affiliation, candidates, scores)
+                candidates, scores, partial(self._rerank_one, raw_affiliation, candidates, scores)
             )
 
             display_name = self._display_name(output_scores_and_thresh[0][0])

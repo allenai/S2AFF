@@ -1,0 +1,193 @@
+"""Fixed-threshold routing between the fast reader and one or two Qwen seeds."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, cast
+
+from . import HIGH, LOW, TAU
+
+Preset = Literal["fast", "balanced", "accurate"]
+QWEN_COUNTS = {"fast": 0, "balanced": 1, "accurate": 2}
+PRESETS = tuple(QWEN_COUNTS)
+FAST_K = 8
+QWEN_K = 12
+
+
+class Search(Protocol):
+    def search(self, texts: Sequence[str], k: int, *, rr: bool) -> list[list[str]]: ...
+
+
+class Scores(Protocol):
+    def score(self, texts: Sequence[str], lists: Sequence[list[str]]) -> list[list[float]]: ...
+
+
+Cards = dict[tuple[str, str], str]
+
+
+class Prepares(Protocol):
+    """A reader that shares card bodies and packed inputs with compatible readers."""
+
+    def score(
+        self, texts: Sequence[str], lists: Sequence[list[str]], cards: Cards | None = None
+    ) -> list[list[float]]: ...
+
+    def prepare(self, texts: Sequence[str], lists: Sequence[list[str]], cards: Cards | None = None) -> Any: ...
+
+    def run(self, prepared: Any) -> list[list[float]]: ...
+
+
+class Concurrent(Protocol):
+    """Score one prepared request with every seed, in seed order."""
+
+    def __call__(self, prepared: Any) -> list[list[list[float]]]: ...
+
+
+def _table(reader: object) -> object | None:
+    """The card table of a reader that accepts shared card bodies, if any."""
+    builder = getattr(reader, "builder", None)
+    return getattr(builder, "table", None) if callable(getattr(reader, "prepare", None)) else None
+
+
+@dataclass(frozen=True)
+class Prediction:
+    """A ranked, aligned probability vector from the final stage for this row."""
+
+    candidates: list[str]
+    probabilities: list[float]
+    routed: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            not self.candidates
+            or len(self.candidates) != len(self.probabilities)
+            or any(not isinstance(c, str) or not c for c in self.candidates)
+            or len(set(self.candidates)) != len(self.candidates)
+            or not all(type(p) in (float, int) and 0 <= p <= 1 for p in self.probabilities)
+        ):
+            raise ValueError("Invalid candidate or probability vector")
+
+    @property
+    def answer(self) -> list[str]:
+        """Keep all records meeting the fixed threshold in retrieval order."""
+        return [c for c, p in zip(self.candidates, self.probabilities, strict=True) if p >= TAU]
+
+    @property
+    def uncertain(self) -> bool:
+        return any(LOW < p < HIGH for p in self.probabilities)
+
+
+def average(members: Sequence[Prediction], *, routed: bool = False) -> Prediction:
+    """Average aligned candidate probabilities without thresholding individual seeds."""
+    if not members or any(m.candidates != members[0].candidates for m in members):
+        raise ValueError("Ensemble requires aligned candidate IDs")
+    values = [math.fsum(ps) / len(ps) for ps in zip(*(m.probabilities for m in members), strict=True)]
+    return Prediction(members[0].candidates, values, routed)
+
+
+def offline(preset: str, fast: Prediction | None, qwen: Sequence[Prediction]) -> Prediction:
+    """Replay a cascade from already-scored vectors for one affiliation."""
+    if preset not in PRESETS:
+        raise ValueError("Unknown preset")
+    if qwen and (
+        any(m.candidates != qwen[0].candidates for m in qwen)
+        or (fast and qwen[0].candidates[:FAST_K] != fast.candidates)
+    ):
+        raise ValueError("Reference readers used different retrieval lists")
+    if fast is None or len(fast.candidates) != FAST_K:
+        raise ValueError("Expected mmBERT at K=8")
+    if preset == "fast" or not fast.uncertain:
+        return fast
+    n = QWEN_COUNTS[preset]
+    if len(qwen) < n or len(qwen[0].candidates) != QWEN_K:
+        raise ValueError("Missing Qwen predictions at K=12")
+    return average(qwen[:n], routed=True)
+
+
+class Cascade:
+    """Run exactly the readers needed by the selected preset on each batch."""
+
+    def __init__(
+        self,
+        retriever: Search,
+        fast: Scores | None,
+        qwen: Sequence[Scores] = (),
+        *,
+        preset: str = "balanced",
+        rr: bool = True,
+    ) -> None:
+        if preset not in PRESETS:
+            raise ValueError("Unknown preset")
+        if fast is None:
+            raise ValueError("Missing mmBERT reader")
+        n = QWEN_COUNTS[preset]
+        if len(qwen) < n or (n == 2 and qwen[0] is qwen[1]):
+            raise ValueError(f"{preset} requires {n} distinct Qwen readers")
+        self.retriever = retriever
+        self.fast = fast
+        self.qwen = qwen[:n]
+        self.preset = preset
+        self.rr = rr
+        # Card bodies depend only on the string, the record and the table. Readers that
+        # share one table reuse the bodies built for mmBERT's first eight candidates.
+        table = _table(fast)
+        self._cards = table is not None and all(_table(reader) is table for reader in self.qwen)
+        # Seeds with identical tokenization and batching share one packed upload.
+        first = self.qwen[0] if self.qwen else None
+        same = getattr(first, "same_inputs", None)
+        self._shared = len(self.qwen) > 1 and callable(same) and all(same(reader) for reader in self.qwen[1:])
+        # CUDA seeds that share the upload also run concurrently, one stream each.
+        pair = getattr(first, "concurrent", None) if self._shared else None
+        self._concurrent: Concurrent | None = pair(self.qwen[1:]) if callable(pair) else None
+
+    def predict(self, texts: Sequence[str], *, scored: Sequence[bool] | None = None) -> list[Prediction]:
+        """Retrieve once and score the selected prefix, preserving duplicate queries and order.
+
+        Args:
+            texts: Affiliation strings.
+            scored: Optional per-row flags. A row marked False needs only its routing
+                decision. If it routes, it keeps the mmBERT vector with ``routed=True``
+                and no Qwen reader scores it. Callers must discard its probabilities.
+        """
+        if isinstance(texts, str) or any(not isinstance(t, str) for t in texts):
+            raise TypeError("Expected a sequence of affiliation strings")
+        if scored is not None and len(scored) != len(texts):
+            raise ValueError("Expected one scored flag per string")
+        if not texts:
+            return []
+        k = FAST_K if self.preset == "fast" else QWEN_K
+        ranked = self.retriever.search(texts, k, rr=self.rr)
+        if len(ranked) != len(texts) or any(len(x) != k or len(set(x)) != k for x in ranked):
+            raise ValueError("Invalid retrieval coverage")
+        lists = [x[:FAST_K] for x in ranked]
+        cards: Cards | None = {} if self._cards and self.qwen else None
+        values = (
+            self.fast.score(texts, lists) if cards is None else cast(Prepares, self.fast).score(texts, lists, cards)
+        )
+        output = [Prediction(c, p) for c, p in zip(lists, values, strict=True)]
+        selected = [i for i, item in enumerate(output) if self.qwen and item.uncertain]
+        if scored is not None:
+            for i in selected:
+                if not scored[i]:
+                    output[i] = Prediction(output[i].candidates, output[i].probabilities, routed=True)
+            selected = [i for i in selected if scored[i]]
+        if selected:
+            queries = [texts[i] for i in selected]
+            lists = [ranked[i] for i in selected]
+            readers = [cast(Prepares, reader) for reader in self.qwen]
+            if self._shared:
+                prepared = readers[0].prepare(queries, lists, cards)
+                if self._concurrent is not None:
+                    scores = self._concurrent(prepared)
+                else:
+                    scores = [reader.run(prepared) for reader in readers]
+            elif cards is not None:
+                scores = [reader.score(queries, lists, cards) for reader in readers]
+            else:
+                scores = [reader.score(queries, lists) for reader in self.qwen]
+            for idx, vectors in zip(selected, zip(*scores, strict=True), strict=True):
+                members = [Prediction(ranked[idx], p) for p in vectors]
+                output[idx] = average(members, routed=True)
+        return output

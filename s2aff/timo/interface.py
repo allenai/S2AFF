@@ -7,16 +7,16 @@ as a definition of the objects it expects, and those it returns.
 """
 
 import logging
-from typing import List, Optional
-from os.path import join, basename, exists
+from os.path import basename, exists, join
+from typing import Optional
+
 import torch
 
-from pydantic import BaseModel, BaseSettings, Field
-
 from s2aff import S2AFF
-from s2aff.ror import RORIndex
-from s2aff.model import NERPredictor, PairwiseRORLightGBMReranker
 from s2aff.consts import PATHS
+from s2aff.model import NERPredictor, PairwiseRORLightGBMReranker
+from s2aff.ror import RORIndex
+from s2aff.timo._pydantic import BaseModel, BaseSettings, Field
 
 logger = logging.getLogger("s2aff")
 
@@ -50,10 +50,10 @@ class Prediction(BaseModel):
     ror_id: str = Field(description="ROR id for the top result")
     display_name: str = Field(description="Standardized name for the top result")
     score: float = Field(description="Score from the LightGBM stage model for the top result")
-    main: List[str] = Field(description="Main affiliation strings from NER step")
-    child: List[str] = Field(description="Child affiliation strings from NER step")
-    address: List[str] = Field(description="Address affiliation strings from NER step")
-    ror_version: Optional[str] = Field(
+    main: list[str] = Field(description="Main affiliation strings from NER step")
+    child: list[str] = Field(description="Child affiliation strings from NER step")
+    address: list[str] = Field(description="Address affiliation strings from NER step")
+    ror_version: Optional[str] = Field(  # noqa: UP045 - Pydantic evaluates this annotation on Python 3.9
         default=None, description="ROR data version the answer was computed with, also set for no-matches"
     )
 
@@ -114,7 +114,7 @@ class Predictor:
             try:
                 torch.cuda.init()
                 reason = "no reason reported"
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - diagnostics must never prevent the CPU fallback
                 reason = str(e)
             logger.warning(
                 "CUDA unavailable - running NER on CPU (torch %s, built against CUDA %s): %s",
@@ -163,7 +163,7 @@ class Predictor:
 
         return prediction_instance
 
-    def predict_batch(self, instances: List[Instance]) -> List[Prediction]:
+    def predict_batch(self, instances: list[Instance]) -> list[Prediction]:
         """
         Method called by the client application. One or more Instances will
         be provided, and the caller expects a corresponding Prediction for

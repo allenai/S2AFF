@@ -36,12 +36,13 @@ dependencies = [
 
 [project.optional-dependencies]
 rust = ["s2aff_rust==0.302"]
+v2 = ["ijson>=3.3", "tokenizers>=0.22.2"]
 
 [project.urls]
 Homepage = "https://github.com/allenai/S2AFF"
 
 [tool.setuptools]
-packages = {find = {where = ["."]}}
+packages = {find = {where = ["."], exclude = ["scratch", "scratch.*", "build", "build.*", "dist", "dist.*"]}}
 
 [tool.uv.sources]
 s2aff_rust = { path = "s2aff_rust" }

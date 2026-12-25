@@ -54,7 +54,7 @@ jobs:
         run: PYO3_PYTHON=$GITHUB_WORKSPACE/.venv/bin/python cargo test --release
 
       - name: Install dependencies
-        run: uv pip install -e .
+        run: uv pip install -e ".[v2]"
 
       - name: Run fast tests (no model downloads)
         env:
@@ -106,14 +106,14 @@ jobs:
         run: uv pip install -e s2aff_rust
 
       - name: Install dependencies
-        run: uv pip install -e .
+        run: uv pip install -e ".[v2]"
 
       - name: Download models from S3
         run: |
           source .venv/bin/activate
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ner_model/ data/ner_model/
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/pairwise_model/ data/pairwise_model/
-          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*"
+          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*" --exclude "v2.0.1/*" --exclude "v2_data/*"
 
       - name: Verify models downloaded
         run: |
@@ -163,6 +163,9 @@ jobs:
         run: |
           uv pip install .
           .venv/bin/python -I -c "from s2aff.rust_backend import rust_available; assert not rust_available()"
+
+      - name: Install the v2 test dependencies without Rust
+        run: uv pip install -e ".[v2]"
 
       - name: Run tests with coverage threshold
         env:
