@@ -55,7 +55,7 @@ Keep using `S2AFF` and the original TIMO predictor for the legacy contract. To m
 
 To refresh the registry, use [`python update_ror.py v2`](docs/V2_PIPELINE.md#registry-refresh) with the versioned ROR dump, Wikidata aliases and certified retriever. Write the new registry to a fresh directory. [Export a new bundle](docs/V2_SERVING.md#local-bundle) to rebuild the shared-name lookup and checksums, rerun parity checks, and pin the new manifest and ROR version together. Keep the downloaded release intact.
 
-[Model and data attribution](NOTICE) · [Training and evaluation](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
+[Technical report & Pareto plots](docs/V2_REPORT.md) · [Model and data attribution](NOTICE) · [Training and evaluation](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
 
 ## Legacy pipeline
 
