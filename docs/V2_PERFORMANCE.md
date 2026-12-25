@@ -93,6 +93,8 @@ For the second L40S run, the same reader comparison uses the previous eager defa
 
 ## Exact parity
 
+This section describes the padded fixed-shape baseline, now the fallback exact path. The default packed and fused v4 results are at the [top of this page](#default-l40s-throughput-latency-and-memory) and in the [test report](V2_TEST_REPORT.md).
+
 The table summarizes the L40S runs across all three presets. Each difference counts affected rows. We compared the complete ordered K8 or K12 retrieval list, all eight mmBERT probabilities, each invoked Qwen reader’s twelve probabilities, the final vector, routing, public scores and ordered IDs. We compared the values directly, with no tolerance. We also verified SHA-256 digests of whole-query and segment embeddings as well as the full comparison records. The routed count is shared by Balanced and Accurate. Fast never routes.
 
 | Development suite | Rows | Routed per cascade | Rank Δ | Score Δ | Route Δ | Answer Δ |
@@ -202,7 +204,7 @@ The two packed variants produced the same ordered answers on this sample.
 
 ## Measurement method
 
-- We loaded the same [v2.0.1 manifest](../README.md#neural-quickstart) for each run. Its SHA-256 is `a63c61120badfe3b00bcd982b00771fd06a7d2a324fe89f2056c5601683d4a76`. The stock code was `0675ec2` with CUDA graphs enabled except in the direct comparison of Python defaults. The new default was `b89106e`. Both used the shared-name rule, round-robin retrieval, 64-token cards, a 0.50 threshold and unchanged fp32/bf16 retrieval and fp16 reader weights.
+- We loaded the same [v2.0.1 manifest](../README.md#neural-quickstart) for each run. Its SHA-256 is `a63c61120badfe3b00bcd982b00771fd06a7d2a324fe89f2056c5601683d4a76`. The stock code was `0675ec2` with CUDA graphs enabled except in the direct comparison of Python defaults. The padded fixed-shape baseline was `b89106e`. Both used the shared-name rule, round-robin retrieval, 64-token cards, a 0.50 threshold and unchanged fp32/bf16 retrieval and fp16 reader weights.
 
 - We used Torch 2.10.0+cu128, Transformers 4.57.6 and Triton 3.6.0. Each timing run stayed on one GPU with the same 16 CPU cores. We used `RAYON_NUM_THREADS=16`, `OMP_NUM_THREADS=4`, `MKL_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=1` and `TOKENIZERS_PARALLELISM=true` except for the frozen tokenizer control. Every configuration loaded in a fresh process. We timed batches after model loading, graph capture and warm-up with the same inputs. The 200 single requests followed the batch timings. Requests with previously unseen shapes can incur capture costs.
 
@@ -210,4 +212,4 @@ The two packed variants produced the same ordered answers on this sample.
 
 - Resident memory is live PyTorch allocation after warm-up. Peak is the maximum allocated during batch and single requests. Reserved is the allocator high-water mark. These exclude the CUDA driver and other processes. Ranges show the variation over three passes on the same worker.
 
-- The retriever uses private bf16 projections where their output is identical. The Qwen readers keep separate fp16 projections to preserve the original reduction order. Each optimized CUDA shape must match the reference hidden states before capture. On a mismatch it uses the ordinary graph. CPU uses eager execution.
+- In the padded fixed-shape baseline, the retriever uses private bf16 projections where their output is identical, and the Qwen readers keep separate fp16 projections to preserve the original reduction order. Each optimized CUDA shape must match the reference hidden states before capture. On a mismatch it uses the ordinary graph. The default packed and fused path instead fuses the Qwen projections and skips per-shape verification; its parity checks are listed at the top of this page. CPU uses eager execution.

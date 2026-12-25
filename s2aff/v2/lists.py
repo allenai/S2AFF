@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def ranked(index: Search, records: Sequence[Row], *, rr: bool) -> Iterator[Row]:
 
 def load_index(base: Path, weights: Path, release: Path, device: str, fold: int | None) -> Index:
     """Do not use an in-fold model to construct a training list."""
-    config = torch.load(weights, map_location="cpu", weights_only=True, mmap=True)["config"]
+    config = torch.load(weights, map_location="cpu", weights_only=True, mmap=os.name != "nt")["config"]
     expected = None if fold is None else f"{fold}/2"
     if config.get("holdout") != expected or config.get("smoke"):
         raise ValueError("Unexpected retriever holdout or smoke checkpoint")

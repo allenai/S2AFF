@@ -77,6 +77,8 @@ The [original pre-freeze comparison](V2_PREFREEZE_REPORT.md#what-changes-across-
 
 The rule fired on 17 of 54,616 old test strings per preset. Four answers were already empty. All 13 changed answers went from correct to incorrect, reducing micro Exact by 0.024 percentage points. It also removed one correct answer on T2 dev and one on production dev. It never fired on the 1,817 core S2 gap dev rows. All three presets returned the expected empty answers for the 84 validation additions. Fixed and stock execution agreed throughout.
 
+These development rows come from the fallback fixed-shape path. With the rule on, the default packed and fused path scored 97.968 (Fast), 98.530 (Balanced) and 98.651 (Accurate) old micro Exact, as listed in the [README](../README.md#choosing-a-preset).
+
 ## Verification and scope
 
 - The L40S runs used only the input strings. The headline and source tables above reflect the default [packed and fused CUDA engine](V2_SERVING.md#packed-and-fused-cuda-inference). Compared against the archived fallback fixed-shape v2.0.1 predictions (Fast 96.861 / Balanced 97.402 / Accurate 97.487 weighted Exact), the default path changed 16 / 12 / 14 answer sets across all 28,916 retained rows (0/3, 0/2, 0/1 W/L on the 11,963-row unseen holdout; paired ΔExact −0.024 / −0.016 / −0.008 pp; all McNemar *p* ≥ 0.125 across every panel and source) and matched all 84 moved shared-name abstention rows. No follow-up sample entered this evaluation.

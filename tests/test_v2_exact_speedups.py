@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, cast
@@ -392,3 +395,172 @@ def test_two_stream_seeds_match_sequential_scores_exactly(bundle, graphs):
         assert concurrent(prepared) == sequential
         if graphs:
             assert serving.captured_shapes(q1) > 0 and serving.captured_shapes(q2) > 0
+
+
+class Busy:
+    """A pipeline stand-in that records how many requests overlap."""
+
+    def __init__(self) -> None:
+        self.active = self.most = self.calls = 0
+        self.guard = threading.Lock()
+
+    def predict(self, texts, scored=None):
+        with self.guard:
+            self.active += 1
+            self.calls += 1
+            self.most = max(self.most, self.active)
+        time.sleep(0.02)
+        with self.guard:
+            self.active -= 1
+        return [SimpleNamespace(answer=[], probabilities=[], routed=False) for _ in texts]
+
+
+def test_predict_calls_and_close_are_serialized_across_threads(bundle):
+    model = S2AFFV2.from_pretrained(bundle, "balanced", device="cpu")
+    busy = Busy()
+    model._pipeline = cast(Any, busy)
+    texts = [f"{text} {i}" for i, text in enumerate(TEXTS * 8)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = [cast(AffiliationResult, r) for r in pool.map(model.predict, texts)]
+    assert busy.calls == len(texts) and busy.most == 1 and all(r.ror_ids == [] for r in results)
+    # close() waits for the running request, then later calls fail cleanly.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(lambda: model.predict([texts[0]] * 3))
+        deadline = time.monotonic() + 30
+        while not busy.active and time.monotonic() < deadline:
+            time.sleep(0.001)
+        model.close()
+        assert len(running.result()) == 3 and busy.calls == len(texts) + 1
+    model.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        model.predict("North University")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")
+@pytest.mark.parametrize("preset", ["fast", "accurate"])
+def test_concurrent_predict_during_cold_graph_capture_matches_eager(bundle, preset):
+    texts = [*TEXTS, "East Institute of Technology", "West College, City; North University Hospital", "South " * 90]
+    jobs = [texts[i % len(texts) :] + texts[: i % len(texts)] for i in range(12)]
+    with S2AFFV2.from_pretrained(bundle, preset, device="cuda:0", cuda_graphs=False) as eager:
+        expected = [eager.predict(job) for job in jobs]
+    with S2AFFV2.from_pretrained(bundle, preset, device="cuda:0") as model:
+        _, fast, _ = stages(model)
+        assert serving.captured_shapes(fast) == 0
+        start = threading.Barrier(6)
+
+        def one(job):
+            start.wait()
+            return model.predict(job)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            got = list(pool.map(one, jobs[:6])) + list(pool.map(model.predict, jobs[6:]))
+        assert got == expected and serving.captured_shapes(fast) > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_static_graph_captures_once_under_concurrent_cold_calls_and_closes_safely():
+    arena = serving._Arena(torch.device("cuda", torch.cuda.current_device()))
+    calls = []
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        calls.append(x.shape)
+        return torch.tanh(x) * 3 + x
+
+    graph = serving._StaticGraph(fn, arena)
+    inputs = [torch.randn((32, 64), device="cuda") for _ in range(8)]
+    expected = [fn(x) for x in inputs]
+    calls.clear()
+    start = threading.Barrier(8)
+
+    def worker(i: int) -> bool:
+        start.wait()
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            out = [graph.run([x]) for x in inputs[i:] + inputs[:i]]
+            torch.cuda.current_stream().synchronize()
+        order = expected[i:] + expected[:i]
+        return all(r is not None and torch.equal(r, e) for r, e in zip(out, order, strict=True))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert all(pool.map(worker, range(8)))
+    # Two warm-up calls and one capture: no thread replayed a half-captured graph.
+    assert graph.captured() == 1 and len(calls) == 3
+    assert graph.run([torch.randn((16, 64), device="cuda")]) is None
+    stop = threading.Event()
+
+    def spin() -> bool:
+        ok = True
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            while not stop.is_set():
+                out = graph.run([inputs[0]])
+                torch.cuda.current_stream().synchronize()
+                ok &= out is None or torch.equal(out, expected[0])
+        return ok
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        spinning = [pool.submit(spin) for _ in range(4)]
+        time.sleep(0.05)
+        graph.close()
+        time.sleep(0.02)
+        stop.set()
+        assert all(f.result() for f in spinning)
+    assert graph.run([inputs[0]]) is None and graph._fn is None and graph.captured() == 0
+    graph.close()
+
+
+def test_closed_static_graph_drops_its_function_and_never_reads_shapes(monkeypatch):
+    arena = SimpleNamespace(lock=threading.Lock(), stream=SimpleNamespace(synchronize=lambda: None), device="cuda:1")
+    graph = serving._StaticGraph(lambda *x: x[0], cast(Any, arena))
+    graph.close()
+    assert graph._fn is None
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(graph, "_matches", lambda inputs: pytest.fail("read shapes after close"))
+    with torch.inference_mode():
+        assert graph.run([torch.zeros(1)]) is None
+
+
+class TritonFailure(Exception):
+    """Stands in for ``triton.errors.TritonError``, which is not a RuntimeError."""
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")
+@pytest.mark.parametrize("failure", [RuntimeError, TritonFailure, torch.cuda.OutOfMemoryError])
+@torch.inference_mode()
+def test_failed_optimized_kernels_capture_the_reference_encoder(monkeypatch, failure):
+    monkeypatch.setattr(serving._fixed, "triton_errors", lambda: (TritonFailure,))
+    torch.manual_seed(7)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        pad_token_id=0,
+        hidden_size=256,
+        intermediate_size=768,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        num_hidden_layers=2,
+        head_dim=32,
+        use_cache=False,
+        attn_implementation="sdpa",
+    )
+    model = Qwen3Model(cfg).eval().to(device="cuda", dtype=torch.float16)
+    calls = []
+
+    def broken(ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        calls.append(ids.shape)
+        raise failure("cannot compile")
+
+    shapes = frozenset({(2, 64), (1, 128)})
+    graphs = serving._EncoderGraphs(model, shapes, retrieval=False, forward=broken)
+    try:
+        for height, width in sorted(shapes):
+            ids = torch.randint(1, 64, (height, width), device="cuda")
+            mask = torch.arange(width, device="cuda") < torch.randint(9, width, (height,), device="cuda")[:, None]
+            out = graphs.replay(model, ids, mask)
+            if failure is torch.cuda.OutOfMemoryError:
+                # Out of memory is not a kernel defect: keep the optimized forward and run eagerly.
+                assert out is None and graphs._optimized is broken
+            else:
+                assert out is not None and torch.equal(out, serving._fixed_hidden(model, ids, mask))
+                assert graphs._optimized is None and not cast(Any, graphs._cache[(height, width)]).optimized
+        assert len(calls) == (2 if failure is torch.cuda.OutOfMemoryError else 1)
+    finally:
+        graphs.close()

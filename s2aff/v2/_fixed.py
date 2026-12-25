@@ -26,6 +26,19 @@ _LOG = logging.getLogger(__name__)
 Forward = Callable[[Tensor, Tensor], Tensor]
 
 
+class KernelError(RuntimeError):
+    """A Triton kernel failed to compile or launch. Callers fall back to the reference encoder."""
+
+
+def triton_errors() -> tuple[type[Exception], ...]:
+    """Triton's own error type, which is not a RuntimeError, or nothing when Triton is unavailable."""
+    try:
+        from ._fixed_kernels import TritonError
+    except (ImportError, OSError):
+        return ()
+    return (TritonError,)
+
+
 def _inverse(x: Tensor, epsilon: float) -> Tensor:
     # Use the original PyTorch reduction and rsqrt, including the fp32 accumulator.
     return torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + epsilon)
@@ -106,6 +119,7 @@ class FusedQwen(_Qwen):
         # The registry keys on the model, so a strong reference here would keep it alive forever.
         self.model = weakref.proxy(model)
         self.shapes = shapes
+        self.failed = False
         with torch.no_grad():
             for layer in model.layers:
                 attn, mlp = layer.self_attn, layer.mlp
@@ -129,16 +143,25 @@ class FusedQwen(_Qwen):
         return fused
 
     def valid(self) -> bool:
-        """True while every projection is still a view of its fused weight."""
-        return all(
-            layer.self_attn.q_proj.weight.data_ptr() == qkv.data_ptr()
-            and layer.mlp.gate_proj.weight.data_ptr() == gate.data_ptr()
+        """True while every projection is still a view of its fused weight and no kernel has failed."""
+        return not self.failed and all(
+            _views(qkv, (layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj))
+            and _views(gate, (layer.mlp.gate_proj, layer.mlp.up_proj))
             and layer.self_attn.o_proj.weight is out
             and layer.mlp.down_proj.weight is down
             for layer, (qkv, gate, out, down) in zip(self.model.layers, self.weights, strict=True)
         )
 
     def __call__(self, ids: Tensor, mask: Tensor) -> Tensor:
+        # Triton launches on the current CUDA device, which may differ from the input's.
+        with torch.cuda.device(ids.device):
+            try:
+                return self._forward(ids, mask)
+            except triton_errors() as error:
+                self.failed = True
+                raise KernelError("Could not compile fused Qwen kernels") from error
+
+    def _forward(self, ids: Tensor, mask: Tensor) -> Tensor:
         from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
         from . import _fixed_kernels
@@ -161,6 +184,17 @@ class FusedQwen(_Qwen):
             gate, up = F.linear(x, gate_weight).chunk(2, -1)
             hidden = hidden + F.linear(F.silu(gate) * up, down)
         return self.model.norm(hidden)
+
+
+def _views(fused: Tensor, modules: tuple[Any, ...]) -> bool:
+    """True when the modules' weights are consecutive row blocks of ``fused``, in order."""
+    at = fused.data_ptr()
+    for module in modules:
+        weight = module.weight
+        if weight.data_ptr() != at or weight.untyped_storage().data_ptr() != fused.untyped_storage().data_ptr():
+            return False
+        at += weight.numel() * weight.element_size()
+    return at == fused.data_ptr() + fused.numel() * fused.element_size()
 
 
 def fusable(encoder: Any) -> str | None:
@@ -263,6 +297,6 @@ def prepare(encoder: Any, *, retrieval: bool) -> Forward | None:
             return kernel(ids, mask)
         except _fixed_kernels.TritonError as error:
             # Use the same per-shape eager fallback as other graph capture errors.
-            raise RuntimeError("Could not compile fixed-shape CUDA kernels") from error
+            raise KernelError("Could not compile fixed-shape CUDA kernels") from error
 
     return run

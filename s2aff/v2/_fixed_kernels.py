@@ -39,7 +39,8 @@ def _norm(X, INV, WEIGHT, OUT, D: tl.constexpr, RETRIEVAL: tl.constexpr):
 
 
 @triton.jit
-def _qk(QKV, INV, C, S, WQ, WK, LENGTH: tl.constexpr, RETRIEVAL: tl.constexpr):
+def _qk(QKV, INV, C, S, WQ, WK, LENGTH, RETRIEVAL: tl.constexpr):
+    # LENGTH is a runtime width, so every fixed bucket width shares one compiled kernel.
     # One group of eight heads. Q occupies groups 0 and 1, K group 2. Leave V intact.
     row = tl.program_id(0)
     slot = tl.program_id(1) * 8 + tl.arange(0, 8)

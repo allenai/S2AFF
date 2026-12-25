@@ -113,7 +113,7 @@ jobs:
           source .venv/bin/activate
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ner_model/ data/ner_model/
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/pairwise_model/ data/pairwise_model/
-          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*" --exclude "v2.0.1/*"
+          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*" --exclude "v2.0.1/*" --exclude "v2_data/*"
 
       - name: Verify models downloaded
         run: |

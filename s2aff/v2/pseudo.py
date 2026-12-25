@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def score_teacher(path: Path, base: Path, table: qcards.Table, data: list[Row], 
 
 def check_teachers(paths: Sequence[Path], gold_hash: str, rich_hash: str) -> None:
     """Require two matched seeds, neither trained with silver labels."""
-    configs = [torch.load(p, weights_only=True, mmap=True, map_location="cpu")["config"] for p in paths]
+    configs = [torch.load(p, weights_only=True, mmap=os.name != "nt", map_location="cpu")["config"] for p in paths]
     if len(configs) != 2 or {c["seed"] for c in configs} != {SEED, SEED + 1}:
         raise ValueError("Expected two independent teacher seeds")
     for cfg in configs:

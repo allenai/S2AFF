@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 from array import array
@@ -17,6 +18,7 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokeniz
 
 from . import CARD_TOKENS, LIST_SIZES, adapters, qcards
 from ._batching import fixed_batches
+from ._fixed import KernelError
 from ._packed import Batch
 from .io import Row, candidates
 from .serving import _EncoderGraphs
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from ._fixed import FusedQwen
     from ._packed import PackedReader
 
+_LOG = logging.getLogger(__name__)
 MMBERT = "base"
 QWEN = "qwen3-1.7b"
 BODY_CACHE = 65536
@@ -255,15 +258,20 @@ class Reader(nn.Module):
         hidden = None
         if graphs is not None and not self.training and inputs.padded:
             hidden = graphs.replay(self.encoder, tokens, attention)
-        elif (
-            fused is not None
+        if (
+            hidden is None
+            and fused is not None
             and not self.training
             and inputs.padded
             and (tokens.shape[0], tokens.shape[1]) in fused.shapes
             and fused.valid()
         ):
-            # Without graphs, fast mode runs the same fused function on the same shapes.
-            hidden = fused(tokens, attention)
+            # Without graphs, or after a graph miss, run the same fused function on the same shapes.
+            try:
+                hidden = fused(tokens, attention)
+            except KernelError as error:
+                # ``fused`` is now invalid, so later calls go straight to the reference encoder.
+                _LOG.warning("Fused Qwen kernels failed, using the reference encoder (%s)", error)
         if hidden is None:
             with torch.autocast("cuda", dtype=self.amp_dtype, enabled=self.training and device.type == "cuda"):
                 hidden = self.encoder(input_ids=tokens, attention_mask=attention).last_hidden_state
@@ -431,7 +439,7 @@ class Scorer:
             layout.extend((row.index, len(row.ends)) for row in batch)
             if isinstance(tensors, Batch):
                 if self._packed is None:
-                    raise RuntimeError("Packed inputs require a fast-mode reader")
+                    raise RuntimeError("Packed inputs require a packed mmBERT reader")
                 logits = self._packed.run(tensors)
             else:
                 logits = self.reader._run(tensors, self._graphs, self._fused)

@@ -6,6 +6,7 @@ import math
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import RLock
 from types import TracebackType
 from typing import Self, overload
 
@@ -32,7 +33,11 @@ def _calibrate(p: float, temperature: float) -> float:
 
 
 class S2AFFV2:
-    """Load a verified local bundle once, then predict strings or ordered batches."""
+    """Load a verified local bundle once, then predict strings or ordered batches.
+
+    One instance is safe to share between threads. Calls to ``predict`` and ``close``
+    run one at a time, so a cold CUDA graph capture never overlaps another request.
+    """
 
     def __init__(
         self,
@@ -47,6 +52,7 @@ class S2AFFV2:
         self._preset = preset
         self._batch_size = batch_size
         self._resources = resources
+        self._lock = RLock()
 
     @classmethod
     def from_pretrained(
@@ -143,12 +149,20 @@ class S2AFFV2:
 
         Each distinct string runs once. Fixed shapes keep every result independent of
         neighboring inputs, so repeated strings receive copies of the same result.
+        Concurrent calls from several threads are serialized.
         """
-        if self._pipeline is None:
-            raise RuntimeError("S2AFFV2 is closed")
-        texts = [affiliations] if isinstance(affiliations, str) else affiliations
-        if not isinstance(texts, list) or any(not isinstance(t, str) for t in texts):
-            raise TypeError("Expected a string or a list of affiliation strings")
+        with self._lock:
+            pipeline = self._pipeline
+            if pipeline is None:
+                raise RuntimeError("S2AFFV2 is closed")
+            texts = [affiliations] if isinstance(affiliations, str) else affiliations
+            if not isinstance(texts, list) or any(not isinstance(t, str) for t in texts):
+                raise TypeError("Expected a string or a list of affiliation strings")
+            return self._predict(pipeline, affiliations, texts)
+
+    def _predict(
+        self, pipeline: Cascade, affiliations: str | list[str], texts: list[str]
+    ) -> AffiliationResult | list[AffiliationResult]:
         abstain = {text: self._abstains(text) for text in dict.fromkeys(texts)}
         done: dict[str, AffiliationResult] = {}
         # Fast never routes, so an abstention needs no model output at all. Other
@@ -165,9 +179,9 @@ class S2AFFV2:
             batch = pending[start : start + self._batch_size]
             skip = [abstain[text] for text in batch]
             if any(skip):
-                predictions = self._pipeline.predict(batch, scored=[not x for x in skip])
+                predictions = pipeline.predict(batch, scored=[not x for x in skip])
             else:
-                predictions = self._pipeline.predict(batch)
+                predictions = pipeline.predict(batch)
             for text, item in zip(batch, predictions, strict=True):
                 done[text] = self._result(item, abstain[text])
         results = [
@@ -176,9 +190,10 @@ class S2AFFV2:
         return results[0] if isinstance(affiliations, str) else results
 
     def close(self) -> None:
-        """Release graphs and model references after draining outstanding requests."""
-        self._resources.close()
-        self._pipeline = None
+        """Release graphs and model references after the running request, if any. Idempotent."""
+        with self._lock:
+            self._resources.close()
+            self._pipeline = None
 
     def __enter__(self) -> Self:
         if self._pipeline is None:

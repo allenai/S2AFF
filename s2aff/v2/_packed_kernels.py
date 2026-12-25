@@ -25,7 +25,8 @@ else:
 
 
 @triton.jit
-def _modern_rope(P, C, S, N: tl.constexpr, B: tl.constexpr):
+def _modern_rope(P, C, S, N, B: tl.constexpr):
+    # N is a runtime token count, so unpadded long lists share one compiled kernel.
     # 12 heads of 64 values each for Q, then for K. Rotate both in place and leave V intact.
     i = tl.program_id(0) * B + tl.arange(0, B)
     keep = i < N * 768
@@ -77,7 +78,7 @@ def _rms(P, W, O, EPS: tl.constexpr):
 
 
 @triton.jit
-def _glu(P, O, N: tl.constexpr, H: tl.constexpr, B: tl.constexpr, GELU: tl.constexpr):
+def _glu(P, O, N, H: tl.constexpr, B: tl.constexpr, GELU: tl.constexpr):
     i = tl.program_id(0) * B + tl.arange(0, B)
     valid = i < N * H
     j = (i // H) * 2 * H + i % H

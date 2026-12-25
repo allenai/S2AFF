@@ -31,6 +31,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 if TYPE_CHECKING:
+    from . import _fixed
     from .reader import ListInput, Reader, Scorer
     from .retriever import Index
     from .serving import _StaticGraph
@@ -193,7 +194,7 @@ _CHECKED: dict[torch.device, str | None] = {}
 def unavailable(device: torch.device) -> str | None:
     """Why fast mode cannot run on ``device``, or None if the stack supports it."""
     if device.type != "cuda" or not torch.version.cuda:
-        return "fast mode requires CUDA"
+        return "the packed/fused CUDA path requires CUDA"
     count = torch.cuda.device_count()
     if count == 0:
         return "no CUDA device is visible"
@@ -211,9 +212,9 @@ def unavailable(device: torch.device) -> str | None:
 @torch.inference_mode()
 def _probe(device: torch.device) -> str | None:
     if torch.cuda.get_device_capability(device)[0] < 8:
-        return "fast mode requires an NVIDIA GPU with compute capability 8.0 or newer"
+        return "the packed/fused CUDA path requires an NVIDIA GPU with compute capability 8.0 or newer"
     if transformers.__version__ != _TRANSFORMERS:
-        return f"fast mode is verified only with Transformers {_TRANSFORMERS}"
+        return f"the packed/fused CUDA path is verified only with Transformers {_TRANSFORMERS}"
     try:
         from . import _fixed_kernels, _packed_kernels  # noqa: F401
     except (ImportError, OSError) as error:
@@ -222,13 +223,17 @@ def _probe(device: torch.device) -> str | None:
     if available is None or not available():
         return "this PyTorch build has no FlashAttention"
     try:
-        cu = torch.tensor([0, 3, 5], dtype=torch.int32, device=device)
-        for dtype, heads, causal, window in ((torch.float16, 1, False, (2, 2)), (torch.bfloat16, 2, True, (-1, -1))):
-            q = torch.ones((5, 2, 64), dtype=dtype, device=device)
-            kv = torch.ones((5, 2 // heads, 64), dtype=dtype, device=device)
-            out = _varlen(q, kv, kv, cu, cu, 3, causal, window)
-            if out.shape != q.shape or not torch.isfinite(out).all():
-                return "FlashAttention returned an unexpected result"
+        with torch.cuda.device(device):
+            cu = torch.tensor([0, 3, 5], dtype=torch.int32, device=device)
+            for dtype, heads, causal, window in (
+                (torch.float16, 1, False, (2, 2)),
+                (torch.bfloat16, 2, True, (-1, -1)),
+            ):
+                q = torch.ones((5, 2, 64), dtype=dtype, device=device)
+                kv = torch.ones((5, 2 // heads, 64), dtype=dtype, device=device)
+                out = _varlen(q, kv, kv, cu, cu, 3, causal, window)
+                if out.shape != q.shape or not torch.isfinite(out).all():
+                    return "FlashAttention returned an unexpected result"
     except (RuntimeError, TypeError) as error:
         return f"variable-length FlashAttention is unavailable ({error})"
     return None
@@ -264,6 +269,11 @@ class PackedReader:
 
     def forward(self, ids: Tensor, pos: Tensor, cu: Tensor, ends: Tensor, maximum: int) -> Tensor:
         """Head logits at the readout tokens."""
+        # Triton launches on the current CUDA device, which may differ from the model's.
+        with torch.cuda.device(self.device):
+            return self._forward(ids, pos, cu, ends, maximum)
+
+    def _forward(self, ids: Tensor, pos: Tensor, cu: Tensor, ends: Tensor, maximum: int) -> Tensor:
         from . import _packed_kernels as kernels
 
         encoder: Any = self.encoder
@@ -373,6 +383,11 @@ class PackedIndex:
 
     def forward(self, ids: Tensor, pos: Tensor, cu_q: Tensor, cu_k: Tensor, index: Tensor, ends: Tensor) -> Tensor:
         """Normalized fp32 vectors of the last token of each suffix row."""
+        # Triton launches on the current CUDA device, which may differ from the model's.
+        with torch.cuda.device(self.device):
+            return self._forward(ids, pos, cu_q, cu_k, index, ends)
+
+    def _forward(self, ids: Tensor, pos: Tensor, cu_q: Tensor, cu_k: Tensor, index: Tensor, ends: Tensor) -> Tensor:
         from . import _packed_kernels as kernels
 
         encoder: Any = self.encoder
@@ -443,29 +458,71 @@ class PackedIndex:
 Forward = Callable[..., Tensor]
 
 
-def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
-    """Switch a CUDA serving pipeline to fast mode, or leave every stage exact.
+def _invalidate(index: weakref.ref[Index]) -> Callable[..., None]:
+    """A load_state_dict pre-hook that retires the private bf16 projection copies of a packed retriever."""
 
-    Returns whether fast mode is active. Call before ``serving.cuda_graphs``. Fast mode
-    stays off, with a log message, when the device, the software stack or a model
-    architecture is unsupported, when a kernel fails to compile or when memory runs out.
+    def hook(*args: Any) -> None:
+        owner = index()
+        if owner is not None and owner._packed is not None:
+            _LOG.warning("Retriever weights changed, using the exact v2.0.1 path")
+            if owner._packed.graph is not None:
+                owner._packed.graph.close()
+            owner._packed = None
+
+    return hook
+
+
+@torch.inference_mode()
+def _warm_up(
+    packed_index: PackedIndex, packed_reader: PackedReader, qwen: Sequence[Scorer], device: torch.device
+) -> list[_fixed.FusedQwen]:
+    """Fuse the Qwen readers and compile every Triton kernel, so failures fall back before serving.
+
+    On failure, the locals of this frame, including any fused reader, die with it.
     """
     from . import _fixed, serving
 
+    payload, sizes, _ = pack_static([[0, 0]], [[1]], READER_TOKENS, READER_SLOTS, READER_LENGTH, READER_OUTPUTS)
+    with torch.cuda.device(device):
+        packed_index.encode(["warm-up"])
+        packed_reader.forward(*upload(payload, sizes, packed_reader.device), READER_LENGTH)
+        fused = [_fixed.FusedQwen.of(reader.reader.encoder, serving._QWEN) for reader in qwen]
+        height, width = min(serving._QWEN, key=lambda shape: shape[0] * shape[1])
+        for forward, reader in zip(fused, qwen, strict=True):
+            ids = torch.zeros((height, width), dtype=torch.long, device=reader.device)
+            forward(ids, torch.ones_like(ids, dtype=torch.bool))
+        torch.cuda.synchronize(device)
+    return fused
+
+
+def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
+    """Switch a CUDA serving pipeline to the packed/fused CUDA path, or leave every stage exact.
+
+    Returns whether the packed/fused path is active. Call before ``serving.cuda_graphs``.
+    It stays off, with a warning, when the device, the software stack or a model
+    architecture is unsupported, when a kernel fails to compile, when memory runs out
+    or when warm-up fails for any other reason. Loading new retriever weights retires
+    the packed retriever, which keeps private bf16 copies of its projections.
+    """
+    from . import _fixed
+
     stages: list[Index | Scorer] = [index, fast, *qwen]
     if any(stage._graphs is not None for stage in stages):
-        raise RuntimeError("Enable fast mode before CUDA graphs")
+        raise RuntimeError("Enable the packed/fused CUDA path before CUDA graphs")
     if index._packed is not None or fast._packed is not None or any(q._fused is not None for q in qwen):
         return True
-    reason = unavailable(index.matrix.device)
-    devices = {index.matrix.device, fast.device, *(q.device for q in qwen)}
+    device = index.matrix.device
+    reason = unavailable(device)
+    devices = {device, fast.device, *(q.device for q in qwen)}
     if reason is None and len(devices) != 1:
-        reason = "fast mode requires every stage on one device"
+        reason = "the packed/fused CUDA path requires every stage on one device"
     if reason is not None:
-        _LOG.info("Using the exact v2.0.1 path: %s", reason)
+        _LOG.warning("Using the exact v2.0.1 path: %s", reason)
         return False
-    from ._fixed_kernels import TritonError
-
+    packed_index: PackedIndex | None = None
+    packed_reader: PackedReader | None = None
+    fused: list[_fixed.FusedQwen] = []
+    failure: str | None = None
     try:
         for reader in qwen:
             problem = _fixed.fusable(reader.reader.encoder)
@@ -473,31 +530,30 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
                 raise Unsupported(problem)
         packed_index = PackedIndex(index)
         packed_reader = PackedReader(fast.reader)
-        # Compile every Triton kernel now, so failures fall back before serving.
-        payload, sizes, _ = pack_static([[0, 0]], [[1]], READER_TOKENS, READER_SLOTS, READER_LENGTH, READER_OUTPUTS)
-        with torch.inference_mode():
-            packed_index.encode(["warm-up"])
-            packed_reader.forward(*upload(payload, sizes, packed_reader.device), READER_LENGTH)
-            fused = [_fixed.FusedQwen.of(reader.reader.encoder, serving._QWEN) for reader in qwen]
-            height, width = min(serving._QWEN, key=lambda shape: shape[0] * shape[1])
-            for forward, reader in zip(fused, qwen, strict=True):
-                ids = torch.zeros((height, width), dtype=torch.long, device=reader.device)
-                forward(ids, torch.ones_like(ids, dtype=torch.bool))
-        torch.cuda.synchronize(packed_reader.device)
-        # Fusion frees each Qwen layer's original projection storage. Return those cached
-        # blocks to the driver, or they fragment the allocator and raise peak reserved
-        # memory by about 1 GiB with Balanced.
-        torch.cuda.empty_cache()
+        fused = _warm_up(packed_index, packed_reader, qwen, device)
     except Unsupported as error:
-        _LOG.info("Using the exact v2.0.1 path: %s", error)
-        return False
+        failure = str(error)
     except torch.cuda.OutOfMemoryError:
-        _LOG.warning("Using the exact v2.0.1 path: insufficient GPU memory for fast mode")
+        failure = "insufficient GPU memory for the packed/fused CUDA path"
+    except Exception as error:  # noqa: BLE001 - any warm-up failure must leave the exact path serving
+        # For example a read-only Triton cache, a failed ptxas call or an unexpected value.
+        failure = f"packed/fused CUDA kernels failed ({type(error).__name__}: {error})"
+    if failure is not None:
+        # Drop every partial object before returning cached blocks to the driver.
+        index._packed = fast._packed = None
+        for reader in qwen:
+            reader._fused = None
+        packed_index = packed_reader = None
+        fused = []
         torch.cuda.empty_cache()
+        _LOG.warning("Using the exact v2.0.1 path: %s", failure)
         return False
-    except (RuntimeError, TritonError) as error:
-        _LOG.warning("Using the exact v2.0.1 path: fast-mode kernels failed (%s)", error)
-        return False
+    assert packed_index is not None and packed_reader is not None
+    # Fusion frees each Qwen layer's original projection storage. Return those cached
+    # blocks to the driver, or they fragment the allocator and raise peak reserved
+    # memory by about 1 GiB with Balanced.
+    torch.cuda.empty_cache()
+    packed_index.encoder.register_load_state_dict_pre_hook(_invalidate(weakref.ref(index)))
     index._packed = packed_index
     fast._packed = packed_reader
     for reader, forward in zip(qwen, fused, strict=True):

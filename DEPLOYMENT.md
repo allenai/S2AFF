@@ -48,7 +48,7 @@ Use the same version for both Python distributions and the registry key.
 
 ```bash
 # Download release artifacts
-aws s3 sync s3://ai2-s2-research-public/s2aff-release/ ./artifacts/ --exclude 'v2.0.1/*'
+aws s3 sync s3://ai2-s2-research-public/s2aff-release/ ./artifacts/ --exclude 'v2.0.1/*' --exclude 'v2_data/*'
 
 # Create tarball
 tar -czf model_artifacts.tar.gz -C artifacts/ .

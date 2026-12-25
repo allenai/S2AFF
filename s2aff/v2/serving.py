@@ -182,13 +182,24 @@ class _EncoderGraphs:
             # Verify every new bucket against the original encoder before capture.
             # A mismatch reverts this shape to the original graph, without widening tolerances.
             fn = self._optimized or reference
-            if self._verify and self._optimized is not None:
-                expected = reference(static_ids, static_mask)
-                if not torch.equal(fn(static_ids, static_mask), expected):
+            expected = reference(static_ids, static_mask) if self._verify and self._optimized is not None else None
+            try:
+                if expected is not None and not torch.equal(fn(static_ids, static_mask), expected):
                     _LOG.warning("Using reference encoder for non-identical CUDA shape %s", tuple(ids.shape))
                     fn = reference
-                del expected
-            fn(static_ids, static_mask)
+                fn(static_ids, static_mask)
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except (RuntimeError, *_fixed.triton_errors()) as error:
+                if fn is reference:
+                    raise
+                # Triton can import but fail to compile. Capture the reference for this
+                # and every later shape instead of leaving the shape without a graph.
+                _LOG.warning("Optimized encoder kernels failed, capturing the reference encoder (%s)", error)
+                self._optimized = None
+                fn = reference
+                fn(static_ids, static_mask)
+            del expected
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self._arena.pool, stream=self._stream):
                 output = fn(static_ids, static_mask)
@@ -218,7 +229,7 @@ class _EncoderGraphs:
                 if shape not in self._cache:
                     try:
                         self._cache[shape] = self._capture(ids, mask)
-                    except RuntimeError as error:
+                    except (RuntimeError, *_fixed.triton_errors()) as error:
                         # Negative cache entries are subject to the same finite shape bound.
                         _LOG.warning("CUDA graph capture failed for %s, using eager inference (%s)", shape, error)
                         self._cache[shape] = None
@@ -238,7 +249,8 @@ class _StaticGraph:
     """
 
     def __init__(self, fn: Callable[..., Tensor], arena: _Arena) -> None:
-        self._fn = fn
+        # ``fn`` is usually a bound method of the owner of this graph. Closing drops it to break that cycle.
+        self._fn: Callable[..., Tensor] | None = fn
         self._arena = arena
         self._lock = arena.lock
         self._stream = arena.stream
@@ -254,7 +266,7 @@ class _StaticGraph:
             if not self._closed:
                 self._closed = True
                 self._stream.synchronize()
-                self._graph = self._static = self._output = None
+                self._graph = self._static = self._output = self._fn = None
 
     def captured(self) -> int:
         with self._lock:
@@ -269,23 +281,27 @@ class _StaticGraph:
             )
         )
 
-    def _capture(self, inputs: Sequence[Tensor]) -> None:
+    def _capture(self, fn: Callable[..., Tensor], inputs: Sequence[Tensor]) -> None:
         static = tuple(t.clone() for t in inputs)
         with _CAPTURE:
             # Compile Triton and Inductor kernels, and settle lazy state, before capture.
             for _ in range(2):
-                self._fn(*static)
+                fn(*static)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self._arena.pool, stream=self._stream):
-                output = self._fn(*static)
+                output = fn(*static)
         self._static, self._graph, self._output = static, graph, output
 
     def run(self, inputs: Sequence[Tensor]) -> Tensor | None:
         """Return an independent output, or None to ask the caller to run eagerly."""
-        if not torch.is_inference_mode_enabled() or not self._matches(inputs):
+        if not torch.is_inference_mode_enabled():
             return None
         with self._lock, torch.cuda.device(self._arena.device):
-            if self._closed or self._failed or torch.cuda.is_current_stream_capturing():
+            fn = self._fn
+            if self._closed or self._failed or fn is None or torch.cuda.is_current_stream_capturing():
+                return None
+            # Read the captured shapes only under the lock: another thread may be capturing them.
+            if not self._matches(inputs):
                 return None
             caller = torch.cuda.current_stream()
             self._stream.wait_stream(caller)
@@ -293,10 +309,11 @@ class _StaticGraph:
             with torch.cuda.stream(self._stream):
                 if self._graph is None:
                     try:
-                        self._capture(inputs)
-                    except RuntimeError as error:
+                        self._capture(fn, inputs)
+                    except (RuntimeError, *_fixed.triton_errors()) as error:
                         _LOG.warning(
-                            "CUDA graph capture failed for a fast-mode encoder, using eager inference (%s)", error
+                            "CUDA graph capture failed for a packed/fused CUDA path encoder, using eager inference (%s)",
+                            error,
                         )
                         self._failed = True
                 if self._graph is not None and self._static is not None and self._output is not None:

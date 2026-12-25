@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -71,7 +72,7 @@ def verify_merge(base: Path, checkpoint: Path, table: qcards.Table, data: list[R
     """Compare two independently loaded fp16 readers on the same 200 t2_dev examples."""
     if len(data) != 200 or not torch.cuda.is_available():
         raise ValueError("Merge verification requires CUDA and exactly 200 rows")
-    state = torch.load(checkpoint, weights_only=True, mmap=True, map_location="cpu")
+    state = torch.load(checkpoint, weights_only=True, mmap=os.name != "nt", map_location="cpu")
     if "adapter" not in state or sum(t.numel() for t in state["adapter"].values()) != 34_869_249:
         raise ValueError("Expected a full rank-32 Qwen3-1.7B adapter")
 

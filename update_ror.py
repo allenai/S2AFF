@@ -219,7 +219,7 @@ def rebuild_v2(
     from s2aff.v2.retriever import Index, Retriever
     from s2aff.v2.ror_rich import build_release
 
-    if out.exists():
+    if out.exists() or out.is_symlink():
         raise FileExistsError(f"Use a new directory for the rebuilt index: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as work:
