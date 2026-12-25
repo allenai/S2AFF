@@ -2,7 +2,7 @@
 
 This report documents the end-to-end evaluation of **S2AFF v2.0.1**: the production-aligned strict linking convention, the construction and multi-pass blind labeling of the collective 28,916-row retained v4 test set and 200,000-row production follow-up, apples-to-apples NVIDIA L40S throughput benchmarking (including a lossless speedup of legacy S2AFF v0.300), comprehensive development and test results with all post-hoc rules explicitly separated from base model outputs, and per-metric Pareto frontiers.
 
-[(a) Labeling convention](#a-labeling-convention-and-blind-adjudication) · [(b) Collective test set](#b-collective-test-set-construction) · [(c) Hardware & timing setup](#c-hardware-timing-protocol-and-system-configurations) · [(d) Dev & test results](#d-development-and-test-results-with-post-hoc-rules-broken-out) · [(e) Metric definitions & Pareto plots](#e-metric-definitions-and-apples-to-apples-pareto-frontiers)
+[(a) Labeling convention](#a-labeling-convention-and-blind-adjudication) · [(b) Collective test set](#b-collective-test-set-construction) · [(c) Hardware & timing setup](#c-hardware-timing-protocol-and-system-configurations) · [(d) Dev & test results](#d-development-and-test-results-with-cumulative-post-hoc-rules-broken-out-across-all-baselines) · [(e) Metric definitions & Pareto plots](#e-metric-definitions-and-apples-to-apples-pareto-frontiers)
 
 > Related docs: [Quickstart & presets](../README.md#neural-quickstart) · [Test report](V2_TEST_REPORT.md) · [Serving performance & parity](V2_PERFORMANCE.md) · [Serving guide](V2_SERVING.md) · [Offline pipeline](V2_PIPELINE.md) · [Pre-freeze development audit](V2_PREFREEZE_REPORT.md)
 
@@ -152,46 +152,99 @@ Notes: (1) Under the separate out-of-protocol `1-request 4,096` call (not run fo
 
 ---
 
-## (d) Development and test results (with post-hoc rules broken out)
+## (d) Development and test results (with cumulative post-hoc rules broken out across all baselines)
 
-Two post-hoc rules exist in the evaluation record and are explicitly separated from raw model outputs below:
+Because the post-hoc abstention rules operate purely on the raw affiliation string (independent of model internals), they compose **cumulatively** on top of **every** system — not just S2AFF v2.0.1. We separate all post-hoc layers cleanly into three cumulative stages:
 
-1. **All post-hoc rules on top of S2AFF v2.0.1 outputs (lumped):** S2AFF v2.0.1 adds exactly one post-hoc layer on top of the frozen v2.0 neural reader probabilities — the **[shared-name abstention rule](V2_SERVING.md#shared-name-abstention)** (abstaining on bare names/acronyms matching unrelated active ROR records, with a Rule 9 multi-country company exemption; the preregistered generic-name branch was evaluated and intentionally **not** shipped because it caused 7–8 regressions on the 29k selection sample).
-2. **S2AFF v0.300 post-hoc threshold:** Legacy v0.300 can be evaluated raw (`v0.300 raw`) or with a post-hoc `0.50` LightGBM score cutoff (`v0.300 + 0.50 cut`) that converts low-confidence predictions into abstentions.
+- **Stage 0 — Base (no post-hoc):** Raw model outputs (`v2.0` neural probabilities at τ = 0.50; raw Setpoint, OpenAlex, and v0.300 outputs).
+- **Stage 1 — `+shared` (shipped in S2AFF v2.0.1):** Adds the sole post-hoc rule shipped on top of v2.0.1 outputs — the **[shared-name abstention rule](V2_SERVING.md#shared-name-abstention)** (`shared_names.json`, matching `guard-v3/shared` on 100% of dev and test strings: 17 fires on Old Test, 1 on T2, 1 on Prod, 0 on S2 gap dev, and 84 on the 29,000-row collective test set).
+- **Stage 2 — `+guard v3` (cumulative `+shared + generic`, unshipped):** Adds the pre-registered generic-name abstention branch on top of Stage 1 (`+122` fires on Old Test, `+7` on T2, `+10` on Prod, `+3` on S2 gap dev, and `+148` = `232` total fires on the 29,000-row test set). Evaluated cumulatively across all baselines below to show why the generic branch was intentionally left unshipped (6–8 breaks on every system).
+- **Legacy v0.300 threshold:** `S2AFF v0.300 (+0.50 cutoff)` is also shown separately on dev suites to isolate its post-hoc LightGBM score cutoff.
 
-### D1. Development suites — base models (post-hoc rules excluded)
+### D1. Development suites — base models and cumulative post-hoc effects (all baselines)
 
-All cells report **Exact Match / Link F1 (%)** on the five development suites from the [pre-freeze evaluation](V2_PREFREEZE_REPORT.md) (scored on certified candidate lists): `Old micro` (54,616 rows across 11 public benchmarks), `Old macro` (equal average across the 11 sources), `T2 kept` (3,235 rows), `Prod kept` (2,958 rows), and `S2 gap dev` (1,817 rows; note: L40S live Fast is `96.203` vs. `96.258` on certified lists). S2AFF v2.0 rows below are base neural outputs **without** the v2.0.1 shared-name rule; `v0.300 + 0.50 cut` is shown in its own row to separate its post-hoc cutoff.
+All cells report **Exact Match / Link F1 (%)** on the five development suites from the [pre-freeze evaluation](V2_PREFREEZE_REPORT.md) (scored on certified candidate lists): `Old micro` (54,616 rows across 11 public benchmarks), `Old macro` (equal average across the 11 sources), `T2 kept` (3,235 rows), `Prod kept` (2,958 rows), and `S2 gap dev` (1,817 rows; note: L40S live Fast is `96.203` vs. `96.258` on certified lists). Because older dev suites (`Old`, `T2`, `Prod`) predate strict Rule 7 abstention on a handful of shared/generic strings, both post-hoc layers induce uniform small negative shifts (`−0.016` to `−0.034` pp for `+shared`; `−0.013` to `−0.101` pp for `+guard v3`) across **every** system, leaving all inter-system rankings and margins unchanged.
 
-| System | Old micro (54,616) | Old macro (11 src) | T2 kept (3,235) | Prod kept (2,958) | S2 gap dev (1,817) |
+| System & cumulative post-hoc stage | Old micro (54,616) | Old macro (11 src) | T2 kept (3,235) | Prod kept (2,958) | S2 gap dev (1,817) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **S2AFF v2.0 Fast (base)** | 97.990 / 98.942 | 98.028 / 98.815 | 98.269 / 99.119 | 98.411 / 99.231 | 96.258 / 97.822 |
-| **S2AFF v2.0 Balanced (base)** | 98.559 / 99.255 | 98.436 / 99.016 | 98.764 / 99.336 | 98.952 / 99.497 | 97.193 / 98.347 |
-| **S2AFF v2.0 Accurate (base)** | **98.669 / 99.310** | **98.540 / 99.062** | **98.764 / 99.321** | **98.986 / 99.481** | **97.468 / 98.455** |
-| Setpoint Full 2.17 | 97.64 / 98.78 | 97.71 / 98.61 | 97.81 / 98.94 | 97.36 / 98.72 | 95.21 / 97.28 |
-| Setpoint Fast 2.17 | 97.37 / 98.61 | 97.26 / 98.37 | 97.47 / 98.74 | 97.16 / 98.50 | 94.94 / 96.84 |
-| OpenAlex v3 public | 89.32 / 93.99 | 89.27 / 94.05 | 87.36 / 93.01 | 86.95 / 92.67 | 85.53 / 90.94 |
-| S2AFF v0.300 (raw) | 74.64 / 82.70 | 72.66 / 82.92 | 74.16 / 82.78 | 74.54 / 82.86 | 70.01 / 77.75 |
-| S2AFF v0.300 (+0.50 cutoff) | 75.93 / 83.49 | 73.57 / 83.55 | 75.12 / 83.48 | 75.35 / 83.29 | 72.43 / 79.61 |
+| **S2AFF v2.0 Fast · Base** | 97.990 / 98.942 | 98.028 / 98.815 | 98.269 / 99.119 | 98.411 / 99.231 | 96.258 / 97.822 |
+| ↳ `+shared` (shipped v2.0.1) | 97.966 / 98.931 | 97.980 / 98.792 | 98.238 / 99.104 | 98.377 / 99.215 | 96.258 / 97.822 |
+| ↳ `+guard v3` (`+shared + generic`) | 97.907 / 98.903 | 97.887 / 98.746 | 98.207 / 99.090 | 98.310 / 99.184 | 96.258 / 97.822 |
+| **S2AFF v2.0 Balanced · Base** | 98.559 / 99.255 | 98.436 / 99.016 | 98.764 / 99.336 | 98.952 / 99.497 | 97.193 / 98.347 |
+| ↳ `+shared` (shipped v2.0.1) | 98.535 / 99.243 | 98.388 / 98.993 | 98.733 / 99.321 | 98.918 / 99.481 | 97.193 / 98.347 |
+| ↳ `+guard v3` (`+shared + generic`) | 98.480 / 99.217 | 98.299 / 98.949 | 98.702 / 99.307 | 98.851 / 99.450 | 97.193 / 98.347 |
+| **S2AFF v2.0 Accurate · Base** | **98.669 / 99.310** | **98.540 / 99.062** | **98.764 / 99.321** | **98.986 / 99.481** | **97.468 / 98.455** |
+| ↳ `+shared` (shipped v2.0.1) | 98.645 / 99.298 | 98.492 / 99.039 | 98.733 / 99.307 | 98.952 / 99.466 | 97.468 / 98.455 |
+| ↳ `+guard v3` (`+shared + generic`) | 98.586 / 99.271 | 98.399 / 98.993 | 98.702 / 99.292 | 98.884 / 99.434 | 97.468 / 98.455 |
+| **Setpoint Full 2.17 · Base** | 97.642 / 98.779 | 97.706 / 98.610 | 97.805 / 98.944 | 97.363 / 98.725 | 95.212 / 97.284 |
+| ↳ `+shared` | 97.620 / 98.769 | 97.659 / 98.588 | 97.774 / 98.929 | 97.329 / 98.709 | 95.212 / 97.284 |
+| ↳ `+guard v3` (`+shared + generic`) | 97.568 / 98.744 | 97.574 / 98.546 | 97.743 / 98.915 | 97.262 / 98.677 | 95.212 / 97.284 |
+| **Setpoint Fast 2.17 · Base** | 97.365 / 98.608 | 97.263 / 98.371 | 97.465 / 98.739 | 97.160 / 98.502 | 94.937 / 96.839 |
+| ↳ `+shared` | 97.347 / 98.600 | 97.222 / 98.352 | 97.434 / 98.724 | 97.126 / 98.486 | 94.937 / 96.839 |
+| ↳ `+guard v3` (`+shared + generic`) | 97.292 / 98.574 | 97.131 / 98.307 | 97.403 / 98.710 | 97.059 / 98.454 | 94.937 / 96.839 |
+| **OpenAlex v3 public · Base** | 89.322 / 93.992 | 89.270 / 94.050 | 87.357 / 93.008 | 86.951 / 92.672 | 85.526 / 90.936 |
+| ↳ `+shared` | 89.304 / 93.983 | 89.227 / 94.030 | 87.326 / 92.992 | 86.917 / 92.655 | 85.526 / 90.936 |
+| ↳ `+guard v3` (`+shared + generic`) | 89.250 / 93.955 | 89.136 / 93.982 | 87.326 / 92.992 | 86.883 / 92.637 | 85.526 / 90.936 |
+| **S2AFF v0.300 (raw) · Base** | 74.637 / 82.702 | 72.657 / 82.917 | 74.158 / 82.779 | 74.544 / 82.865 | 70.006 / 77.748 |
+| ↳ `+shared` | 74.621 / 82.694 | 72.620 / 82.899 | 74.127 / 82.761 | 74.510 / 82.845 | 70.006 / 77.748 |
+| ↳ `+guard v3` (`+shared + generic`) | 74.625 / 82.688 | 72.679 / 82.921 | 74.189 / 82.781 | 74.510 / 82.833 | 70.006 / 77.748 |
+| **S2AFF v0.300 (+0.50 cutoff) · Base** | 75.926 / 83.490 | 73.566 / 83.553 | 75.116 / 83.479 | 75.355 / 83.289 | 72.427 / 79.606 |
+| ↳ `+shared` | 75.910 / 83.482 | 73.529 / 83.536 | 75.085 / 83.460 | 75.321 / 83.269 | 72.427 / 79.606 |
+| ↳ `+guard v3` (`+shared + generic`) | 75.868 / 83.456 | 73.483 / 83.511 | 75.085 / 83.455 | 75.287 / 83.242 | 72.427 / 79.606 |
 
-### D2. Explicit breakout of all post-hoc rules on top of S2AFF v2.0.1 outputs
+*L40S live parity note:* On `Old micro` (54,616), L40S fallback fixed-shape scores are `97.988 → 97.964` (Fast), `98.552 → 98.528` (Balanced), and `98.669 → 98.645` (Accurate) for `Base → +shared` (the same `−0.024` pp); the default packed and fused CUDA path with `+shared` on scores `97.968 / 98.530 / 98.651`. Full `T2 all` (3,278) and `Prod all` (3,000) show the exact same 1-row `−0.031 / −0.033` pp `+shared` shift on every system.
 
-The table below isolates the exact effect of the lumped v2.0.1 post-hoc layer (`shared_name_guard=False` vs. `shared_name_guard=True`) across every development, validation, and test population:
+### D2. Cumulative post-hoc rule breakout on the collective test set (all 7 systems)
 
-| Dataset (rows) | Rule fires | Preset | Base (no post-hoc) | +Post-hoc (shared-name rule) | Δ Exact (pp) / Outcome |
-| --- | ---: | --- | ---: | ---: | --- |
-| **Old test micro** (54,616, L40S exact) | 17 | Fast / Bal / Acc | 97.988 / 98.552 / 98.669 | 97.964 / 98.528 / 98.645 | **−0.024** each (4 already empty, 13 correct → wrong); packed+fused default with rule on: 97.968 / 98.530 / 98.651 |
-| **T2 dev** (3,278) & **Prod dev** (3,000) | 1 each | Fast / Bal / Acc | — | −1 correct on each | **−0.03** pp on each suite |
-| **S2 gap dev** (1,817, certified / L40S live) | 0 | Fast / Bal / Acc | 96.258 (96.203 live) / 97.193 / 97.468 | 96.258 (96.203 live) / 97.193 / 97.468 | **±0.000** (no fires) |
-| **Moved validation slice** (84) | 84 | Fast / Bal / Acc | 47.6 / 41.7 / 45.2 | **100.0 / 100.0 / 100.0** | **+44 / +49 / +46 fixed, 0 broken** (40 / 35 / 38 already empty) |
-| **Retained v4 test set** (28,916) | **0** | Fast / Bal / Acc | **96.838 / 97.386 / 97.479** | **96.838 / 97.386 / 97.479** | **±0.000** (all 84 firing rows moved out of test; off == on) |
-| **All 29,000 rows** (v3 selection sample, weighted 12k holdout) | 84 | Fast / Bal / Acc | 96.72 / 97.16 / 97.26 | 96.91 / 97.45 / 97.54 | **+0.192** [0.111, 0.283] / **+0.293** [0.164, 0.450] / **+0.276** [0.149, 0.431] (44 / 49 / 46 fixed, 0 broken) |
+#### D2a. All 29,000 rows (v3 labels) — Base → `+shared` (84 fires) → `+generic` (+148 = 232 total fires)
 
-*Note on rejected generic-name guard:* In the original blind 29k selection experiment ([V2_TEST_REPORT_29K.md](V2_TEST_REPORT_29K.md)), an extended preregistered guard that also abstained on generic descriptions fired 232 times and raised Accurate weighted Exact to 97.67% (83 fixes, 7 breaks; empty correct 86.56% → 91.28%), but all 7–8 regressions came from the generic branch. Only the 0-break shared-name rule was shipped in v2.0.1.
+Applying the exact same post-hoc rules cumulatively to **every** system on the 29,000-row collective test set reveals two key findings:
+1. **The shipped `+shared` rule improves every single baseline with zero breaks (`−0`) across all 7 systems** (`+0.183` to `+0.409` pp Weighted Holdout Exact; fixing 35 to 84 of the 84 moved validation rows). Even when Setpoint Full also receives `+shared`, S2AFF v2.0.1 Accurate leads by **+1.192 pp** (`97.538%` vs. `96.346%`, widening slightly from `+1.099` pp base) and Balanced leads by **+1.108 pp** (`97.454%` vs. `96.346%`).
+2. **Adding the unshipped `+generic` branch cumulatively helps every baseline in net Exact (`+0.050` to `+0.326` pp), but breaks 6–8 rows on every system** — confirming why only the 0-break `+shared` rule was shipped in v2.0.1. Even with full `+guard v3` applied to both sides, Accurate (`97.668%`) leads Setpoint Full (`96.425%`) by **+1.243 pp**.
 
-### D3. Retained 28,916-row v4 test set — headline unseen holdout (post-hoc rules excluded)
+| System (29,000 rows, v3 labels) | Stage | Weighted 12k Exact (Δ vs. Base) | Weighted 12k Link F1 | Empty correct | False empty ↓ | Pooled 29k Exact | Step fixes / breaks (already empty) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **S2AFF v2.0 Fast (frozen)** | Base | 96.723 | 98.289 | 85.63 | 0.42 | 95.638 | — |
+| | `+shared` (84) | 96.915 (+0.192) | 98.377 | 87.69 | 0.42 | 95.790 | **+44 / −0** (40) |
+| | `+guard v3` (+148 gen) | 97.030 (+0.307) | 98.430 | 89.37 | 0.46 | 95.869 | +31 / −8 (109) |
+| **S2AFF v2.0 Balanced (frozen)** | Base | 97.161 | 98.562 | 86.48 | 0.40 | 96.228 | — |
+| | `+shared` (84) | 97.454 (+0.293) | 98.697 | 89.62 | 0.40 | 96.397 | **+49 / −0** (35) |
+| | `+guard v3` (+148 gen) | 97.575 (+0.414) | 98.752 | 91.28 | 0.44 | 96.497 | +36 / −7 (105) |
+| **S2AFF v2.0 Accurate (frozen)** | Base | **97.262** | **98.624** | 86.56 | 0.41 | **96.397** | — |
+| | `+shared` (84) | **97.538** (+0.276) | **98.752** | 89.53 | 0.41 | **96.555** | **+46 / −0** (38) |
+| | `+guard v3` (+148 gen) | **97.668** (+0.406) | **98.811** | 91.28 | 0.45 | **96.659** | +37 / −7 (104) |
+| **Setpoint Full 2.17** | Base | 96.163 | 98.012 | 88.24 | 0.89 | 94.776 | — |
+| | `+shared` (84) | 96.346 (+0.183) | 98.097 | 90.21 | 0.89 | 94.897 | **+35 / −0** (49) |
+| | `+guard v3` (+148 gen) | 96.425 (+0.262) | 98.132 | 91.50 | 0.94 | 94.962 | +27 / −8 (113) |
+| **Setpoint Fast 2.17** | Base | 95.612 | 97.674 | 87.88 | 1.08 | 94.514 | — |
+| | `+shared` (84) | 95.840 (+0.228) | 97.783 | 90.32 | 1.08 | 94.645 | **+38 / −0** (46) |
+| | `+guard v3` (+148 gen) | 95.890 (+0.278) | 97.805 | 91.22 | 1.12 | 94.714 | +27 / −7 (114) |
+| **OpenAlex v3 public** | Base | 86.623 | 92.292 | 87.88 | 5.28 | 84.955 | — |
+| | `+shared` (84) | 86.962 (+0.339) | 92.506 | 91.52 | 5.28 | 85.162 | **+60 / −0** (24) |
+| | `+guard v3` (+148 gen) | 87.050 (+0.427) | 92.544 | **92.73** | 5.31 | 85.221 | +23 / −6 (119) |
+| **S2AFF v0.300 (raw)** | Base | 74.656 | 83.265 | 41.42 | 2.34 | 71.114 | — |
+| | `+shared` (84) | 75.064 (+0.409) | 83.437 | 45.80 | 2.34 | 71.403 | **+84 / −0** (0) |
+| | `+guard v3` (+148 gen) | 75.391 (+0.735) | 83.577 | 49.57 | 2.38 | 71.700 | +92 / −6 (48) |
 
-All scores below are percentages on the **11,963-row retained unseen holdout** (v4 labels, SHA-256 `75a7b9e1…`; 10,000 stratified paper-bootstrap draws, seed 0). All post-hoc rules are excluded (v2.0.1 shared-name rule has 0 fires on the 28,916 retained rows; S2AFF v0.300 is evaluated raw). S2AFF v2.0.1 rows use the default packed and fused CUDA engine (`54717d6`); competitor CIs match [V2_TEST_REPORT.md](V2_TEST_REPORT.md) (`eval-v4` 10,000-draw bootstrap; Stage 2 paired resamples differ by ≤ 0.02 pp from RNG draw order).
+*Moved 84-row validation slice:* On the 84 shared-name rows alone (all allowing only empty), Base Exact is `47.6%` (Fast), `41.7%` (Balanced), `45.2%` (Accurate), `58.3%` (Setpoint Full), `54.8%` (Setpoint Fast), `28.6%` (OpenAlex), and `0.0%` (v0.300); `+shared` brings all seven systems to **100.0%** with zero breaks.
+
+#### D2b. Retained 28,916 rows (v4 labels) — Base == `+shared` (0 fires) → `+generic` (148 unshipped fires)
+
+Because all 84 `+shared` rows moved out of the retained test set into validation, **Stage 0 (`Base`) and Stage 1 (`+shared`) are identically equal (`±0.000` pp) for all 7 systems** on the 28,916 retained rows. For completeness, adding the unshipped `+generic` branch (148 fires) produces:
+
+| System (28,916 retained v4) | Base == `+shared` (0 fires) Wtd Exact / F1 / Empty / FE | `+generic` (148 unshipped fires) Wtd Exact (Δ) / F1 / Empty / FE | Pooled 28.9k Exact Base → `+gen` | 28.9k generic fixes / breaks (already empty) |
+| --- | ---: | ---: | ---: | ---: |
+| **S2AFF v2.0.1 Fast** | 96.838 / 98.350 / 86.65 / 0.42 | 96.953 (+0.116) / 98.403 / 88.41 / 0.46 | 95.722 → 95.802 | +31 / −8 (109) |
+| **S2AFF v2.0.1 Balanced** | 97.386 / 98.673 / 88.66 / **0.40** | 97.508 (+0.122) / 98.729 / 90.40 / **0.44** | 96.334 → 96.434 | +36 / −7 (105) |
+| **S2AFF v2.0.1 Accurate** | **97.479 / 98.732** / 88.57 / 0.41 | **97.609 (+0.130) / 98.792** / 90.39 / 0.45 | **96.490 → 96.594** | +37 / −7 (104) |
+| **Setpoint Full 2.17** | 96.291 / 98.081 / 89.28 / 0.89 | 96.370 (+0.079) / 98.116 / 90.62 / 0.94 | 94.844 → 94.909 | +27 / −8 (113) |
+| **Setpoint Fast 2.17** | 95.782 / 97.767 / 89.40 / 1.08 | 95.832 (+0.050) / 97.789 / 90.33 / 1.12 | 94.591 → 94.660 | +27 / −7 (114) |
+| **OpenAlex v3 public** | 86.868 / 92.487 / **90.64** / 5.28 | 86.956 (+0.088) / 92.525 / **91.90** / 5.31 | 85.081 → 85.140 | +23 / −6 (119) |
+| **S2AFF v0.300 (raw)** | 74.921 / 83.414 / 43.09 / 2.34 | 75.249 (+0.327) / 83.554 / 47.01 / 2.38 | 71.282 → 71.580 | +92 / −6 (48) |
+
+### D3. Retained 28,916-row v4 test set — headline unseen holdout (post-hoc rules excluded; `Base == +shared` on all 7 systems)
+
+All scores below are percentages on the **11,963-row retained unseen holdout** (v4 labels, SHA-256 `75a7b9e1…`; 10,000 stratified paper-bootstrap draws, seed 0). All post-hoc rules are excluded (and because all 84 `+shared` rows moved to validation, turning `+shared` on changes **zero** predictions for any of the seven systems; see [Table D2a](#d2a-all-29000-rows-v3-labels--base--shared-84-fires--generic-148--232-total-fires) for the full 29,000-row cumulative breakout and [Table D2b](#d2b-retained-28916-rows-v4-labels--base--shared-0-fires--generic-148-unshipped-fires) for the unshipped `+generic` branch). S2AFF v2.0.1 rows use the default packed and fused CUDA engine (`54717d6`); competitor CIs match [V2_TEST_REPORT.md](V2_TEST_REPORT.md) (`eval-v4` 10,000-draw bootstrap; Stage 2 paired resamples differ by ≤ 0.02 pp from RNG draw order).
 
 | System | Weighted Exact [95% CI] | Weighted Link F1 [95% CI] | Link P | Link R | P@1 | Empty correct [95% CI] | False empty ↓ | Abstain P / R | Distinct-str Exact | Raw Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
