@@ -440,7 +440,9 @@ class PackedIndex:
         for part in vectors.split(SCAN_ROWS):
             n = len(part)
             padded = F.pad(part, (0, 0, 0, SCAN_ROWS - n)) if n < SCAN_ROWS else part
-            _, found = (padded.to(torch.bfloat16) @ self.half.T).topk(pre, dim=1)
+            scan_q = padded.to(torch.bfloat16)
+            scores = scan_q @ self.half.T if self.half.is_cuda else scan_q.float() @ self.half.float().T
+            _, found = scores.topk(pre, dim=1)
             # Rescore fixed groups of rows, so every row's reduction has the same shape.
             for at in range(0, n, RESCORE_ROWS):
                 rows = found[at : at + RESCORE_ROWS]
