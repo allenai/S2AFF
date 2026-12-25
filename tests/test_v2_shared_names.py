@@ -39,7 +39,8 @@ def test_related_component_is_induced_on_active_exact_matches_only():
     ]
     keys = shared_names.collisions(records, {})
     assert keys == {"the lab", "shared", "south"}
-    assert not shared_names.abstains("The Lab", keys)
+    assert shared_names.abstains("The Lab", keys)
+    assert not shared_names.abstains("Lab", keys)
     assert not shared_names.abstains("University of Education", keys)
 
 
@@ -63,10 +64,18 @@ def test_company_main_override_and_parent_exemptions():
 
 
 def test_bare_segment_token_and_lookup_boundaries():
-    keys = frozenset({"strasse", "a b", "abc 1234", "a b c d e f g h i", "king s a b c d e f g h"})
-    for text in (" .The Straße. ", "A—B", "The A B", "A B C D E F G H I", "King’s A B C D E F G H"):
+    keys = frozenset({"strasse", "a b", "the c d", "abc 1234", "a b c d e f g h i", "king s a b c d e f g h"})
+    for text in (
+        " .The Straße. ",
+        "A—B",
+        "The A B",
+        "The C D",
+        " .the C—D. ",
+        "A B C D E F G H I",
+        "King’s A B C D E F G H",
+    ):
         assert shared_names.abstains(text, keys)
-    for text in (" ", "...", "The A B C D E F G H I", "King A B C D E F G H", "abc 1234", "a b town"):
+    for text in (" ", "...", "C D", "The A B C D E F G H I", "King A B C D E F G H", "abc 1234", "a b town"):
         assert not shared_names.abstains(text, keys)
     for separator in ",;\n\r|；，、()[]{}/\\@:":
         assert not shared_names.abstains(f"a{separator}b", keys)

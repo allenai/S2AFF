@@ -29,9 +29,10 @@ def abstains(text: str, names: frozenset[str]) -> bool:
     bare = text.strip().strip(".").strip()
     if not bare or _BREAK.search(bare) or _LONG_NUMBER.search(bare):
         return False
-    # Possessives affect only the length test. A leading article affects only lookup.
+    # Possessives affect only the length test. A leading "the" is optional on lookup
+    # so shared ROR names that begin with "The" (e.g. "The Jane Goodall Institute") remain reachable.
     tokens = _key(_POSSESSIVE.sub("", bare)).split()
-    return 1 <= len(tokens) <= 9 and _key(_THE.sub("", bare)) in names
+    return 1 <= len(tokens) <= 9 and (_key(_THE.sub("", bare)) in names or _key(bare) in names)
 
 
 def _company(text: str) -> str:
