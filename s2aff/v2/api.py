@@ -126,7 +126,7 @@ class S2AFFV2:
 
     def _abstains(self, text: str) -> bool:
         names = self._bundle.shared_names
-        return names is not None and shared_names.abstains(text, names)
+        return names is not None and shared_names.abstains(text, names, amp=self._bundle.shared_names_amp)
 
     def _result(self, prediction: Prediction, abstain: bool) -> AffiliationResult:
         if abstain:

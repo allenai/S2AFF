@@ -212,9 +212,18 @@ def _publish_latest():
 
 
 def rebuild_v2(
-    dump: Path, base: Path, checkpoint: Path, out: Path, *, wikidata: Path | None = None, device: str = "cpu"
+    dump: Path,
+    base: Path,
+    checkpoint: Path,
+    out: Path,
+    *,
+    wikidata: Path | None = None,
+    company_main: Path | None = None,
+    amp: bool = False,
+    device: str = "cpu",
 ) -> dict[str, Any]:
     """Build a new local release atomically without uploading or retraining."""
+    from s2aff.v2 import shared_names
     from s2aff.v2.io import digest
     from s2aff.v2.retriever import Index, Retriever
     from s2aff.v2.ror_rich import build_release
@@ -225,14 +234,17 @@ def rebuild_v2(
     with tempfile.TemporaryDirectory(dir=out.parent) as work:
         release = Path(work) / "release"
         counts = build_release(dump, release, wikidata)
+        dump_sha = digest(dump)
+        guard_meta = shared_names.build_from_dump(release, dump, dump_sha, company_main, amp=amp)
         model, tok = Retriever.load(base, checkpoint)
         index = Index.build(model.to(device), tok, release / "passages.jsonl")
         index.save(release / "index.pt", checkpoint, release / "ror_rich.jsonl")
         manifest = {
             "ror_version": dump.name.removesuffix(JSON_SUFFIX),
-            "dump_sha256": digest(dump),
+            "dump_sha256": dump_sha,
             "wikidata_sha256": digest(wikidata) if wikidata else None,
             "checkpoint_sha256": digest(checkpoint),
+            "shared_name_guard": guard_meta,
             "files": {p.name: digest(p) for p in sorted(release.iterdir())},
             **counts,
         }
@@ -251,11 +263,20 @@ def main(argv: list[str] | None = None) -> None:
     local.add_argument("--checkpoint", type=Path, required=True)
     local.add_argument("--out", type=Path, required=True, help="New output directory")
     local.add_argument("--wikidata", type=Path, help="Optional Wikidata alias JSONL")
+    local.add_argument("--company-main", type=Path, help="Optional company_main.tsv overrides for shared_names.json")
+    local.add_argument("--amp", action="store_true", help="Enable additive &/+ -> and normalization in shared_names")
     local.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     args = parser.parse_args(argv)
     if args.command == "v2":
         manifest = rebuild_v2(
-            args.dump, args.base, args.checkpoint, args.out, wikidata=args.wikidata, device=args.device
+            args.dump,
+            args.base,
+            args.checkpoint,
+            args.out,
+            wikidata=args.wikidata,
+            company_main=args.company_main,
+            amp=args.amp,
+            device=args.device,
         )
         print(json.dumps(manifest, indent=2))
     else:

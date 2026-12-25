@@ -79,6 +79,7 @@ class Bundle:
     indexed: int
     temperatures: dict[str, float]
     shared_names: frozenset[str] | None = None
+    shared_names_amp: bool = False
 
 
 def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
@@ -151,4 +152,5 @@ def verify(
     if type(indexed) is not int or indexed < (QWEN_K if count else FAST_K):
         raise ValueError("Invalid registry size for preset")
     names = shared_names.load(root, manifest["shared_name_guard"], release) if has_guard else None
-    return Bundle(version, indexed, temperatures, None if shared_name_guard is False else names)
+    amp = has_guard and manifest["shared_name_guard"].get("rule") == shared_names.RULE_AMP
+    return Bundle(version, indexed, temperatures, None if shared_name_guard is False else names, amp)

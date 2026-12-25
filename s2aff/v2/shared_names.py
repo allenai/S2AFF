@@ -12,19 +12,25 @@ from .io import Row, digest
 
 FILE = "shared_names.json"
 RULE = "guard-v3/shared"
+RULE_AMP = "guard-v3/shared-amp"
+RULES = (RULE, RULE_AMP)
 _BREAK = re.compile(r"[,;\n\r|；，、()\[\]{}/\\@:]")
 _LONG_NUMBER = re.compile(r"\d{4,}")
 _POSSESSIVE = re.compile(r"(?<=\w)['’]s\b", re.IGNORECASE)
 _THE = re.compile(r"^\s*the\s+", re.IGNORECASE)
+_AMP = re.compile(r"\s*[&+＆]\s*")
 _NON_WORD = re.compile(r"[^\w]+")
 _COUNTRY = re.compile(r"^(.*?)\s*\(([^()]+)\)$")
 
 
-def _key(text: str) -> str:
-    return " ".join(_NON_WORD.sub(" ", text.casefold()).split())
+def _key(text: str, *, amp: bool = False) -> str:
+    folded = text.casefold()
+    if amp:
+        folded = _AMP.sub(" and ", folded)
+    return " ".join(_NON_WORD.sub(" ", folded).split())
 
 
-def abstains(text: str, names: frozenset[str]) -> bool:
+def abstains(text: str, names: frozenset[str], *, amp: bool = False) -> bool:
     """Match only a bare affiliation against the precomputed registry collisions."""
     bare = text.strip().strip(".").strip()
     if not bare or _BREAK.search(bare) or _LONG_NUMBER.search(bare):
@@ -32,7 +38,12 @@ def abstains(text: str, names: frozenset[str]) -> bool:
     # Possessives affect only the length test. A leading "the" is optional on lookup
     # so shared ROR names that begin with "The" (e.g. "The Jane Goodall Institute") remain reachable.
     tokens = _key(_POSSESSIVE.sub("", bare)).split()
-    return 1 <= len(tokens) <= 9 and (_key(_THE.sub("", bare)) in names or _key(bare) in names)
+    if not 1 <= len(tokens) <= 9:
+        return False
+    forms = (_THE.sub("", bare), bare)
+    if any(_key(f) in names for f in forms):
+        return True
+    return amp and any(_key(f, amp=True) in names for f in forms)
 
 
 def _company(text: str) -> str:
@@ -78,7 +89,7 @@ def _unrelated(hits: set[str], edges: dict[str, set[str]]) -> bool:
     return bool(remaining)
 
 
-def collisions(records: Iterable[Row], overrides: dict[str, str]) -> frozenset[str]:
+def collisions(records: Iterable[Row], overrides: dict[str, str], *, amp: bool = False) -> frozenset[str]:
     """Build normalized shared keys from active native ROR names, including acronyms."""
     hits: dict[str, set[str]] = defaultdict(set)
     edges: dict[str, set[str]] = defaultdict(set)
@@ -96,8 +107,12 @@ def collisions(records: Iterable[Row], overrides: dict[str, str]) -> frozenset[s
             display = next(n["value"] for n in record["names"] if "ror_display" in n["types"])
             families[_company(display)].append(rid)
         for name in record["names"]:
-            if key := _key(name["value"]):
-                hits[key].add(rid)
+            keys = {_key(name["value"])}
+            if amp:
+                keys.add(_key(name["value"], amp=True))
+            for key in keys:
+                if key:
+                    hits[key].add(rid)
         for rel in record.get("relationships", []):
             kind = rel["type"].lower()
             if kind in ("parent", "child", "related"):
@@ -115,42 +130,59 @@ def collisions(records: Iterable[Row], overrides: dict[str, str]) -> frozenset[s
     )
 
 
-def build(root: Path, bench: Path, release: Row) -> Row:
-    """Add a deterministic lookup to a staged bundle and return its manifest entry."""
-    import ijson
-
-    dump = bench / "sources/ror" / f"{release['ror_version']}-ror-data.json"
-    if digest(dump) != release["dump_sha256"]:
-        raise ValueError("ROR dump differs from the index release")
-    companies = bench / "analysis/convention/company_main.tsv"
+def _read_overrides(path: Path) -> dict[str, str]:
     overrides = {}
-    for raw in companies.read_text(encoding="utf8").splitlines():
+    for raw in path.read_text(encoding="utf8").splitlines():
         line = raw.strip()
         if line and not line.startswith("#"):
             family, main, *_ = line.split("\t")
             overrides[family.strip()] = main.strip()
+    return overrides
+
+
+def build_from_dump(
+    root: Path,
+    dump: Path,
+    dump_sha256: str,
+    companies: Path | None = None,
+    *,
+    amp: bool = False,
+) -> Row:
+    """Build ``shared_names.json`` directly from a ROR dump and optional company overrides."""
+    import ijson
+
+    if digest(dump) != dump_sha256:
+        raise ValueError("ROR dump differs from the index release")
+    overrides = _read_overrides(companies) if companies is not None else {}
     with dump.open("rb") as stream:
-        names = collisions(ijson.items(stream, "item"), overrides)
+        names = collisions(ijson.items(stream, "item"), overrides, amp=amp)
     (root / FILE).write_text(json.dumps(sorted(names), ensure_ascii=False) + "\n", encoding="utf8", newline="\n")
     return {
-        "rule": RULE,
+        "rule": RULE_AMP if amp else RULE,
         "default": True,
-        "dump_sha256": release["dump_sha256"],
-        "company_main_sha256": digest(companies),
+        "dump_sha256": dump_sha256,
+        "company_main_sha256": digest(companies) if companies is not None else None,
         "keys": len(names),
     }
 
 
+def build(root: Path, bench: Path, release: Row, *, amp: bool = False) -> Row:
+    """Add a deterministic lookup to a staged bundle and return its manifest entry."""
+    dump = bench / "sources/ror" / f"{release['ror_version']}-ror-data.json"
+    companies = bench / "analysis/convention/company_main.tsv"
+    return build_from_dump(root, dump, release["dump_sha256"], companies, amp=amp)
+
+
 def load(root: Path, metadata: Row, release: Row) -> frozenset[str]:
     """Check the policy against the nested release after file verification."""
+    cm_sha = metadata.get("company_main_sha256") if isinstance(metadata, dict) else None
     if (
         not isinstance(metadata, dict)
-        or metadata.get("rule") != RULE
+        or metadata.get("rule") not in RULES
         or metadata.get("default") is not True
         or not isinstance(metadata.get("dump_sha256"), str)
         or metadata["dump_sha256"] != release.get("dump_sha256")
-        or not isinstance(metadata.get("company_main_sha256"), str)
-        or not re.fullmatch("[0-9a-f]{64}", metadata["company_main_sha256"])
+        or (cm_sha is not None and (not isinstance(cm_sha, str) or not re.fullmatch("[0-9a-f]{64}", cm_sha)))
         or type(metadata.get("keys")) is not int
     ):
         raise ValueError("Invalid shared-name guard metadata")

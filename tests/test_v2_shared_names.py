@@ -44,6 +44,23 @@ def test_related_component_is_induced_on_active_exact_matches_only():
     assert not shared_names.abstains("University of Education", keys)
 
 
+def test_amp_normalization_is_additive_and_versioned():
+    records = [
+        record("a", "Lahey Hospital & Medical Center"),
+        record("b", "Lahey Hospital and Medical Center"),
+        record("c", "GNP+"),
+        record("d", "GNP"),
+    ]
+    base = shared_names.collisions(records, {})
+    assert base == {"gnp"}
+    assert not shared_names.abstains("Lahey Hospital & Medical Center", base)
+    amp_keys = shared_names.collisions(records, {}, amp=True)
+    assert amp_keys == {"gnp", "lahey hospital and medical center"}
+    assert shared_names.abstains("Lahey Hospital & Medical Center", amp_keys, amp=True)
+    assert shared_names.abstains("Lahey Hospital and Medical Center", amp_keys, amp=True)
+    assert shared_names.abstains("GNP+", amp_keys, amp=True)
+
+
 def test_company_main_override_and_parent_exemptions():
     records = [
         record("a", "A & B (US)", "AB", company=True, relations=(("hq", "parent"),)),

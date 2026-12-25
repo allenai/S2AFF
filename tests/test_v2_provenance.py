@@ -98,6 +98,9 @@ def test_hash_only_and_all_paper_occurrences(tmp_path):
     with pytest.raises(ValueError, match="duplicate holdout"):
         Holdouts(occ).add("prod_dev", [gold(), gold()], 1)
     guard.add_sealed(path, expected=1)
+    followup = tmp_path / "followup_inputs.jsonl"
+    write_rows(followup, [{"id": "prod1021:99:0:1", "string": "Followup Only Inst"}])
+    guard.add_followup(followup, expected=1)
     data = [
         gold(),
         dict(gold(), id="s2orc1212:7:0", string="Different"),
@@ -105,13 +108,17 @@ def test_hash_only_and_all_paper_occurrences(tmp_path):
         dict(gold(), id="r2", string="Holdout 456 City"),
         dict(gold(), id="r3", string="dev ONLY."),
         dict(gold(), id="r4", string="DevOnly"),
+        dict(gold(), id="r5", string="Followup Only Inst"),
+        dict(gold(), id="prod1021:99:2:0", string="Same Followup Paper"),
         dict(gold(), id="ok", string="Independent"),
     ]
     kept, report = guard.filter(data)
     assert [r["id"] for r in kept] == ["ok"]
-    assert report["paper_rows"] == 2
+    assert report["paper_rows"] == 3
     assert report["reasons"]["s2_test_sealed.raw"] == 1
     assert report["reasons"]["s2_test_sealed.loose_key"] == 2
+    assert report["reasons"]["s2_followup_sealed.raw"] == 1
+    assert report["reasons"]["s2_followup_sealed.paper_id"] == 1
     assert report["reasons"]["prod_dev.key"] == 1
     assert report["reasons"]["prod_dev.fold_v2"] == 2
     assert all(len(value) == 32 for _, value in guard.index)

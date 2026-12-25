@@ -15,6 +15,7 @@ from .io import Row, rows
 SUITES = ("old_test", "t2_dev", "prod_dev", "s2_gap_dev")
 COUNTS = {"old_test": 54616, "t2_dev": 3278, "prod_dev": 3000, "s2_gap_dev": 1817, "validation": 2271}
 SEALED = "s2_test_sealed"
+FOLLOWUP = "s2_followup_sealed"
 CONTACT = re.compile(r"(?:https?://|www\.)\S+|\S+@\S+", re.IGNORECASE)
 S2_ID = re.compile(r"^(?:prod|s2orc)\d{4}:(\d+):")
 T_ID = re.compile(r"T\d{6}")
@@ -75,7 +76,7 @@ class Holdouts:
             yield "paper_id", hashed(str(row["paper_id"]))
 
     def add(self, name: str, data: Iterable[Row], expected: int) -> None:
-        if name in self.counts or name == SEALED:
+        if name in self.counts or name in (SEALED, FOLLOWUP):
             raise ValueError("Duplicate or invalid holdout")
         ids = set()
         for r in data:
@@ -88,10 +89,10 @@ class Holdouts:
             raise ValueError(f"{name} count or uniqueness mismatch")
         self.counts[name] = len(ids)
 
-    def add_sealed(self, path: Path, expected: int = 29000) -> None:
-        """The only blind-input gate. Emit no text, labels, row identifiers or per-row hashes."""
-        if SEALED in self.counts:
-            raise ValueError("Duplicate sealed audit")
+    def _add_blind(self, name: str, path: Path, expected: int) -> None:
+        """Hash-only blind-input gate. Emit no text, labels, row identifiers or per-row hashes."""
+        if name in self.counts:
+            raise ValueError(f"Duplicate {name} audit")
         count = 0
         with path.open(encoding="utf8") as stream:
             for line in stream:
@@ -100,12 +101,20 @@ class Holdouts:
                 if not match or set(row) != {"id", "string"} or not row["string"]:
                     raise ValueError("Invalid blind input schema or missing paper ID")
                 for item in text_keys(row["string"]):
-                    self.index[item].add(SEALED)
-                self.index["paper_id", hashed(match[1])].add(SEALED)
+                    self.index[item].add(name)
+                self.index["paper_id", hashed(match[1])].add(name)
                 count += 1
         if count != expected:
-            raise ValueError("Incomplete sealed overlap audit")
-        self.counts[SEALED] = count
+            raise ValueError(f"Incomplete {name} overlap audit")
+        self.counts[name] = count
+
+    def add_sealed(self, path: Path, expected: int = 29000) -> None:
+        """The sealed 29k S2 test gate."""
+        self._add_blind(SEALED, path, expected)
+
+    def add_followup(self, path: Path, expected: int = 200000) -> None:
+        """The sealed 200k S2 follow-up gate."""
+        self._add_blind(FOLLOWUP, path, expected)
 
     def filter(self, data: Iterable[Row]) -> tuple[list[Row], Row]:
         """Exclude a row once, recording all reasons, with no identifying details."""
@@ -133,11 +142,13 @@ class Holdouts:
         }
 
     @classmethod
-    def from_bench(cls, root: Path) -> Holdouts:
+    def from_bench(cls, root: Path, *, include_followup: bool = False) -> Holdouts:
         """Check all required suites with paper metadata from every production occurrence."""
         guard = cls(rows(root / "prod/train_pool/train_pool_v1.jsonl"))
         for name, count in COUNTS.items():
             path = root / ("prod/s2_gap/gold/dev_gold.jsonl" if name == "s2_gap_dev" else f"v2/data/{name}.jsonl")
             guard.add(name, rows(path), count)
         guard.add_sealed(root / "prod/s2_gap/test/all_inputs.jsonl")
+        if include_followup:
+            guard.add_followup(root / "prod/followup_s2/inputs.jsonl")
         return guard
