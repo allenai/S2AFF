@@ -125,7 +125,7 @@ class Holdouts:
         for row in data:
             hits = {(suite, kind) for kind, val in self.keys(row) for suite in self.index.get((kind, val), ())}
             if hits:
-                sources[row["_source"]] += 1
+                sources[row.get("_source") or row.get("source") or "unknown"] += 1
                 reasons.update(f"{suite}.{kind}" for suite, kind in hits)
                 papers += any(kind == "paper_id" for _, kind in hits)
             else:

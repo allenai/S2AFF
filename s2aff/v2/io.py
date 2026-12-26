@@ -25,9 +25,10 @@ def digest(path: Path) -> str:
 def check_input(path: Path) -> None:
     """Keep restricted data out of all ordinary training and prediction paths."""
     for item in (path, path.resolve()):
-        if item.name.lower() == "all_inputs.jsonl" or tuple(s.lower() for s in item.parts[-3:-1]) == (
-            "s2_gap",
-            "test",
+        if (
+            item.name.lower() == "all_inputs.jsonl"
+            or tuple(s.lower() for s in item.parts[-3:-1]) == ("s2_gap", "test")
+            or tuple(s.lower() for s in item.parts[-2:]) == ("followup_s2", "inputs.jsonl")
         ):
             raise ValueError("Blind inputs are restricted to the overlap guard")
         if item.stem.lower() in {"t3_silver", "t4_silver", "set_point", "t2_rest", "t4_rest"}:

@@ -204,3 +204,15 @@ def test_wrong_reader_in_staging_is_not_published(options):
     with pytest.raises(ValueError, match="Incompatible reader checkpoint"):
         export.run(options)
     assert not list(options.out.parent.iterdir())
+
+
+def test_export_amp_guard_and_version(options):
+    options.qwen = options.qwen[:1]
+    options.amp = True
+    options.version = "2.1.0"
+    export.run(options)
+    manifest = json.loads((options.out / "manifest.json").read_bytes())
+    assert manifest["version"] == "2.1.0"
+    assert manifest["shared_name_guard"]["rule"] == "guard-v3/shared-amp"
+    with S2AFFV2.from_pretrained(options.out, preset="balanced", device="cpu") as model:
+        assert model._bundle.shared_names_amp is True

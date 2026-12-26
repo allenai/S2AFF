@@ -147,7 +147,7 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     release = _bundle.read_json(registry / "manifest.json")
     if release["checkpoint_sha256"] != args.retriever_sha256:
         raise ValueError("Registry does not match the certified retriever SHA-256")
-    guard = shared_names.build(root, args.bench, release)
+    guard = shared_names.build(root, args.bench, release, amp=bool(getattr(args, "amp", False)))
     for filename in ("index.pt", "ror_rich.jsonl"):
         if release["files"][filename] != digest(registry / filename):
             raise ValueError(f"Registry checksum mismatch: {filename}")
@@ -177,7 +177,7 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
         "torch": str(torch.__version__),
         "readers": checks,
     }
-    manifest = {
+    manifest: Row = {
         **_bundle.LOCKED,
         "ror_version": release["ror_version"],
         "shared_name_guard": guard,
@@ -185,6 +185,9 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
         "verification": verification,
         "files": {p.relative_to(root).as_posix(): digest(p) for p in sorted(root.rglob("*")) if p.is_file()},
     }
+    version = getattr(args, "version", None)
+    if version:
+        manifest["version"] = version
     path = root / "manifest.json"
     path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf8")
     preset = "accurate" if len(args.qwen) == 2 else "balanced"
@@ -223,6 +226,10 @@ def main() -> None:
         "--bench", type=Path, required=True, help="Benchmark root with t2_dev, the source ROR dump and company_main.tsv"
     )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda", help="Device for the mandatory fp16 check")
+    parser.add_argument(
+        "--amp", action="store_true", help="Build shared_names.json with guard-v3/shared-amp (&/+ normalization)"
+    )
+    parser.add_argument("--version", default=None, help="Optional bundle release version string (e.g. 2.1.0)")
     parser.add_argument("--out", type=Path, required=True, help="New local bundle directory")
     print(json.dumps(run(parser.parse_args()), indent=2, allow_nan=False))
 
