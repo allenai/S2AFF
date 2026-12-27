@@ -84,10 +84,10 @@ def _sample(root: Path, bench: Path, table: qcards.Table, device: str, indexed: 
     ]
 
 
-def _merge(base: Path, checkpoint: Path, table: qcards.Table, dest: Path) -> None:
+def _merge(base: Path, checkpoint: Path, table: qcards.Table, dest: Path, *, card_tokens: int) -> None:
     """Merge fp32 LoRA weights, then store a plain fp16 encoder and the fp32 head."""
     config = _checkpoint(checkpoint, base, adapter=True)
-    reader, _ = Reader.load(QWEN, base, table, checkpoint, merge=True)
+    reader, _ = Reader.load(QWEN, base, table, checkpoint, merge=True, card_tokens=card_tokens)
     if any(isinstance(layer, adapters.LoRALinear) for layer in reader.modules()) or any(
         p.dtype != torch.float32 for p in reader.parameters()
     ):
@@ -96,6 +96,8 @@ def _merge(base: Path, checkpoint: Path, table: qcards.Table, dest: Path) -> Non
     if not all(torch.isfinite(p).all().item() for p in reader.parameters()):
         raise ValueError("Nonfinite merged reader weights")
     plain = {key: config[key] for key in ("model", "readout", "cards", "card_tokens")}
+    if config.get("bidir"):
+        plain["bidir"] = True
     with dest.open("xb") as stream:
         torch.save({"config": plain, "model": reader.state_dict()}, stream)
 
@@ -107,20 +109,39 @@ def _require_parity(name: str, before: list[Prediction], after: list[Prediction]
     return result
 
 
-def _readers(args: argparse.Namespace, root: Path, table: qcards.Table, data: list[Row]) -> Row:
+def _qwen_base_paths(args: argparse.Namespace) -> list[str]:
+    raw = getattr(args, "qwen_base", None) or []
+    if not raw:
+        return [_bundle.QWEN_BASE for _ in args.qwen]
+    if len(raw) == 1:
+        raw = [raw[0]] * len(args.qwen)
+    if len(raw) != len(args.qwen):
+        raise ValueError("Supply one --qwen-base or one per --qwen adapter")
+    return [b if b.startswith("models/") else f"models/{Path(b).name}" for b in raw]
+
+
+def _readers(
+    args: argparse.Namespace, root: Path, table: qcards.Table, data: list[Row], qwen_bases: list[str], card_tokens: int
+) -> Row:
     """Load one encoder at a time and compare the actual serialized outputs to the adapters."""
-    source = args.models / Path(_bundle.QWEN_BASE).name
     hashes = [digest(p) for p in args.qwen]
     if len(set(hashes)) != len(hashes):
         raise ValueError("Expected distinct Qwen adapters")
     checks: Row = {}
     originals: list[list[Prediction]] = []
     merged: list[list[Prediction]] = []
-    for name, adapter, sha in zip(_bundle.QWEN_WEIGHTS[: len(hashes)], args.qwen, hashes, strict=True):
+    for name, adapter, sha, qbase in zip(
+        _bundle.QWEN_WEIGHTS[: len(hashes)], args.qwen, hashes, qwen_bases, strict=True
+    ):
+        source = args.models / Path(qbase).name
         path = root / name
-        _merge(source, adapter, table, path)
-        before = list(predict(fp16_qwen(source, table, adapter, args.device, merge=False), data))
-        after = list(predict(fp16_qwen(root / _bundle.QWEN_BASE, table, path, args.device, merge=False), data))
+        _merge(source, adapter, table, path, card_tokens=card_tokens)
+        before = list(
+            predict(fp16_qwen(source, table, adapter, args.device, merge=False, card_tokens=card_tokens), data)
+        )
+        after = list(
+            predict(fp16_qwen(root / qbase, table, path, args.device, merge=False, card_tokens=card_tokens), data)
+        )
         if digest(adapter) != sha:
             raise ValueError("Qwen adapter changed during export")
         checks[name] = _require_parity(name, before, after) | {"adapter_sha256": sha}
@@ -136,6 +157,9 @@ def _readers(args: argparse.Namespace, root: Path, table: qcards.Table, data: li
 
 
 def _stage(args: argparse.Namespace, root: Path) -> Row:
+    cards_spec = getattr(args, "cards", None) or _bundle.LOCKED["cards"]
+    qwen_bases = _qwen_base_paths(args)
+    blend_w = float(getattr(args, "routed_blend_weight", 0.0) or 0.0)
     tiers = {"mmbert", "qwen"}
     if len(args.qwen) == 2:
         tiers.add("qwen_pair")
@@ -155,16 +179,17 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     _copy(args.retriever, retriever)
     if digest(retriever) != args.retriever_sha256:
         raise ValueError("Certified retriever SHA-256 mismatch")
-    for name in (_bundle.RETRIEVER_BASE, _bundle.MM_BASE, _bundle.QWEN_BASE):
+    snap_names = list(dict.fromkeys([_bundle.RETRIEVER_BASE, _bundle.MM_BASE, *qwen_bases]))
+    for name in snap_names:
         _snapshot(args.models, root, name)
     _checkpoint(retriever, root / _bundle.RETRIEVER_BASE)
     mm = root / "mmbert.pt"
     _copy(args.mm, mm)
     _checkpoint(mm, root / _bundle.MM_BASE)
-    table = qcards.Table(registry / "ror_rich.jsonl")
-    Reader.load(MMBERT, root / _bundle.MM_BASE, table, mm)
+    table, card_tokens = qcards.load_table(registry / "ror_rich.jsonl", cards_spec)
+    Reader.load(MMBERT, root / _bundle.MM_BASE, table, mm, card_tokens=card_tokens)
     data = _sample(root, args.bench, table, args.device, release["indexed"])
-    checks = _readers(args, root, table, data)
+    checks = _readers(args, root, table, data, qwen_bases, card_tokens)
     verification = {
         "suite": "t2_dev",
         "seed": 0,
@@ -179,12 +204,17 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     }
     manifest: Row = {
         **_bundle.LOCKED,
+        "cards": cards_spec,
         "ror_version": release["ror_version"],
         "shared_name_guard": guard,
         "temperatures": temperatures,
         "verification": verification,
         "files": {p.relative_to(root).as_posix(): digest(p) for p in sorted(root.rglob("*")) if p.is_file()},
     }
+    if any(b != _bundle.QWEN_BASE for b in qwen_bases):
+        manifest["qwen_bases"] = qwen_bases
+    if blend_w > 0.0:
+        manifest["routed_blend_weight"] = blend_w
     version = getattr(args, "version", None)
     if version:
         manifest["version"] = version
@@ -228,6 +258,16 @@ def main() -> None:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda", help="Device for the mandatory fp16 check")
     parser.add_argument(
         "--amp", action="store_true", help="Build shared_names.json with guard-v3/shared-amp (&/+ normalization)"
+    )
+    parser.add_argument("--cards", default=None, help="Card specification (e.g. qcards@64 or qcards-v2.1@96)")
+    parser.add_argument(
+        "--qwen-base",
+        action="append",
+        default=None,
+        help="Qwen base dir name under --models, repeat for heterogeneous pair",
+    )
+    parser.add_argument(
+        "--routed-blend-weight", type=float, default=0.0, help="Stage-1 mmBERT logit blend weight on routed rows"
     )
     parser.add_argument("--version", default=None, help="Optional bundle release version string (e.g. 2.1.0)")
     parser.add_argument("--out", type=Path, required=True, help="New local bundle directory")

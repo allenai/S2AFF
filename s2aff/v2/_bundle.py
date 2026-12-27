@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import CARD_TOKENS, TAU, shared_names
+from . import CARD_TOKENS, TAU, qcards, shared_names
 from .cascade import FAST_K, QWEN_COUNTS, QWEN_K
 from .io import Row, check_input, digest
 
@@ -17,6 +17,7 @@ MM_BASE = "models/mmBERT-base"
 QWEN_BASE = "models/Qwen3-1.7B-Base"
 QWEN_WEIGHTS = ("qwen.pt", "qwen2.pt")
 LOCKED = {"tau": TAU, "cards": f"qcards@{CARD_TOKENS}", "retriever_precision": "fp32+bf16"}
+SUPPORTED_CARDS = ("qcards@64", "qcards-v2.1@96", "qcards-v21@96")
 
 
 def _object(pairs: list[tuple[str, object]]) -> Row:
@@ -80,6 +81,10 @@ class Bundle:
     temperatures: dict[str, float]
     shared_names: frozenset[str] | None = None
     shared_names_amp: bool = False
+    cards: str = f"qcards@{CARD_TOKENS}"
+    card_tokens: int = CARD_TOKENS
+    qwen_bases: tuple[str, ...] = (QWEN_BASE, QWEN_BASE)
+    routed_blend_weight: float = 0.0
 
 
 def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
@@ -111,21 +116,51 @@ def verify(
     if not isinstance(version, str) or not version.strip() or (ror_version is not None and version != ror_version):
         raise ValueError("Missing or unexpected ror_version")
     for key, value in LOCKED.items():
-        if manifest.get(key) != value:
+        if key == "cards":
+            cards_spec = manifest.get("cards")
+            if not isinstance(cards_spec, str) or cards_spec not in SUPPORTED_CARDS:
+                raise ValueError(f"Unsupported cards={cards_spec!r}")
+        elif manifest.get(key) != value:
             raise ValueError(f"Expected {key}={value}")
+    cards_spec = manifest["cards"]
+    _, card_tokens = qcards.parse_spec(cards_spec)
 
     count = QWEN_COUNTS[preset]
     required = {"registry/manifest.json", "registry/index.pt", "registry/ror_rich.jsonl", "retriever.pt"}
     required.add("mmbert.pt")
     bases = [RETRIEVER_BASE, MM_BASE]
     stages = {"mmbert"}
+    raw_qwen_bases = manifest.get("qwen_bases")
+    if raw_qwen_bases is None:
+        qwen_bases = tuple(QWEN_BASE for _ in range(max(count, 2)))
+    else:
+        if (
+            not isinstance(raw_qwen_bases, list)
+            or not (1 <= len(raw_qwen_bases) <= 2)
+            or any(
+                not isinstance(b, str)
+                or not b.startswith("models/")
+                or "/" in b[len("models/") :]
+                or not b[len("models/") :]
+                for b in raw_qwen_bases
+            )
+        ):
+            raise ValueError("Invalid qwen_bases metadata")
+        qwen_bases = tuple(raw_qwen_bases)
     if count:
+        if len(qwen_bases) < count:
+            raise ValueError("Missing qwen_bases entry for preset")
         required.update(QWEN_WEIGHTS[:count])
-        bases.append(QWEN_BASE)
+        for qb in qwen_bases[:count]:
+            if qb not in bases:
+                bases.append(qb)
         stages.add("qwen_pair" if count == 2 else "qwen")
     for base in bases:
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
     temperatures = validate_temperatures(manifest.get("temperatures"), stages)
+    blend_w = manifest.get("routed_blend_weight", 0.0)
+    if type(blend_w) not in (int, float) or not math.isfinite(blend_w) or not (0.0 <= blend_w <= 0.5):
+        raise ValueError("Invalid routed_blend_weight")
 
     files = manifest.get("files", {})
     has_guard = "shared_name_guard" in manifest
@@ -153,4 +188,14 @@ def verify(
         raise ValueError("Invalid registry size for preset")
     names = shared_names.load(root, manifest["shared_name_guard"], release) if has_guard else None
     amp = has_guard and manifest["shared_name_guard"].get("rule") == shared_names.RULE_AMP
-    return Bundle(version, indexed, temperatures, None if shared_name_guard is False else names, amp)
+    return Bundle(
+        version,
+        indexed,
+        temperatures,
+        None if shared_name_guard is False else names,
+        amp,
+        cards=cards_spec,
+        card_tokens=card_tokens,
+        qwen_bases=qwen_bases,
+        routed_blend_weight=float(blend_w),
+    )

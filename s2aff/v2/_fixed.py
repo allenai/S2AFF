@@ -76,7 +76,11 @@ class _Qwen:
 
         b, t = ids.shape
         positions = torch.arange(t, device=ids.device).unsqueeze(0)
-        mask = torch.ones((t, t), device=ids.device, dtype=torch.bool).tril_() & mask[:, None, None, :]
+        is_causal = bool(self.model.layers[0].self_attn.is_causal)
+        if is_causal:
+            mask = torch.ones((t, t), device=ids.device, dtype=torch.bool).tril_() & mask[:, None, None, :]
+        else:
+            mask = mask[:, None, None, :].expand(b, 1, t, t)
         hidden = self.model.embed_tokens(ids)
         cos, sin = self.model.rotary_emb(hidden, positions)
         combine = self.retrieval and b * t >= 1536
@@ -168,7 +172,11 @@ class FusedQwen(_Qwen):
 
         b, t = ids.shape
         positions = torch.arange(t, device=ids.device).unsqueeze(0)
-        mask = torch.ones((t, t), device=ids.device, dtype=torch.bool).tril_() & mask[:, None, None, :]
+        is_causal = bool(self.model.layers[0].self_attn.is_causal)
+        if is_causal:
+            mask = torch.ones((t, t), device=ids.device, dtype=torch.bool).tril_() & mask[:, None, None, :]
+        else:
+            mask = mask[:, None, None, :].expand(b, 1, t, t)
         hidden = self.model.embed_tokens(ids)
         cos, sin = self.model.rotary_emb(hidden, positions)
         for layer, (qkv_weight, gate_weight, out, down) in zip(self.model.layers, self.weights, strict=True):

@@ -97,15 +97,17 @@ class S2AFFV2:
             raise ValueError("Expected a CPU or CUDA device")
         release = root / "registry"
         index = Index.load(root / _bundle.RETRIEVER_BASE, root / "retriever.pt", release, device)
-        table = qcards.Table(release / "ror_rich.jsonl")
+        table, card_tokens = qcards.load_table(release / "ror_rich.jsonl", bundle.cards)
         if len(index.ids) != bundle.indexed or index.known != table.meta.keys():
             raise ValueError("Registry coverage differs from index or release manifest")
-        mm = load_scorer(MMBERT, root / _bundle.MM_BASE, table, root / "mmbert.pt", device, live=True)
+        mm = load_scorer(
+            MMBERT, root / _bundle.MM_BASE, table, root / "mmbert.pt", device, live=True, card_tokens=card_tokens
+        )
         qwen = [
-            load_scorer(QWEN, root / _bundle.QWEN_BASE, table, root / name, device, live=True)
-            for name in _bundle.QWEN_WEIGHTS[: QWEN_COUNTS[preset]]
+            load_scorer(QWEN, root / qb, table, root / name, device, live=True, card_tokens=card_tokens)
+            for name, qb in zip(_bundle.QWEN_WEIGHTS[: QWEN_COUNTS[preset]], bundle.qwen_bases, strict=False)
         ]
-        pipeline = Cascade(index, mm, qwen, preset=preset, rr=True)
+        pipeline = Cascade(index, mm, qwen, preset=preset, rr=True, routed_blend_weight=bundle.routed_blend_weight)
         if kind == "cuda":
             _packed.enable(index, mm, qwen)
         with ExitStack() as stack:

@@ -477,8 +477,8 @@ def _invalidate(index: weakref.ref[Index]) -> Callable[..., None]:
 @torch.inference_mode()
 def _warm_up(
     packed_index: PackedIndex, packed_reader: PackedReader, qwen: Sequence[Scorer], device: torch.device
-) -> list[_fixed.FusedQwen]:
-    """Fuse the Qwen readers and compile every Triton kernel, so failures fall back before serving.
+) -> list[_fixed.FusedQwen | None]:
+    """Fuse supported Qwen readers and compile every Triton kernel, so failures fall back before serving.
 
     On failure, the locals of this frame, including any fused reader, die with it.
     """
@@ -488,13 +488,33 @@ def _warm_up(
     with torch.cuda.device(device):
         packed_index.encode(["warm-up"])
         packed_reader.forward(*upload(payload, sizes, packed_reader.device), READER_LENGTH)
-        fused = [_fixed.FusedQwen.of(reader.reader.encoder, serving._QWEN) for reader in qwen]
+        fused: list[_fixed.FusedQwen | None] = [
+            _fixed.FusedQwen.of(reader.reader.encoder, serving._QWEN)
+            if _fixed.fusable(reader.reader.encoder) is None
+            else None
+            for reader in qwen
+        ]
         height, width = min(serving._QWEN, key=lambda shape: shape[0] * shape[1])
         for forward, reader in zip(fused, qwen, strict=True):
+            if forward is None:
+                continue
             ids = torch.zeros((height, width), dtype=torch.long, device=reader.device)
             forward(ids, torch.ones_like(ids, dtype=torch.bool))
         torch.cuda.synchronize(device)
     return fused
+
+
+def _is_qwen3_4b(encoder: Any) -> bool:
+    if not isinstance(encoder, transformers.Qwen3Model):
+        return False
+    cfg: Any = encoder.config
+    return (
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    ) == (2560, 9728, 32, 8, 128)
 
 
 def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
@@ -523,13 +543,16 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
         return False
     packed_index: PackedIndex | None = None
     packed_reader: PackedReader | None = None
-    fused: list[_fixed.FusedQwen] = []
+    fused: list[_fixed.FusedQwen | None] = []
     failure: str | None = None
     try:
         for reader in qwen:
             problem = _fixed.fusable(reader.reader.encoder)
             if problem is not None:
-                raise Unsupported(problem)
+                if _is_qwen3_4b(reader.reader.encoder):
+                    _LOG.info("Using reference CUDA Qwen3-4B path alongside packed retriever/mmBERT")
+                else:
+                    raise Unsupported(problem)
         packed_index = PackedIndex(index)
         packed_reader = PackedReader(fast.reader)
         fused = _warm_up(packed_index, packed_reader, qwen, device)

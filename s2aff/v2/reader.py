@@ -70,11 +70,21 @@ class ListInput:
 class Builder:
     """Pre-tokenize position markers and relationship tags once per reader."""
 
-    def __init__(self, model: str, tokenizer: PreTrainedTokenizerBase, table: qcards.Table) -> None:
+    def __init__(
+        self,
+        model: str,
+        tokenizer: PreTrainedTokenizerBase,
+        table: qcards.Table,
+        *,
+        card_tokens: int = CARD_TOKENS,
+        bidir: bool = False,
+    ) -> None:
         if model not in (MMBERT, QWEN):
             raise ValueError("Unknown reader")
         self.model = model
         self.table = table
+        self.card_tokens = card_tokens
+        self.bidir = bidir
         self.pad = tokenizer.pad_token_id
         self.cls = tokenizer.cls_token_id
         if self.cls is None:
@@ -111,7 +121,7 @@ class Builder:
         if missing:
             if len(cache) + len(missing) > BODY_CACHE:
                 cache.clear()
-            new = {t: array("i", seq[:CARD_TOKENS]) for t, seq in zip(missing, self.encode(missing), strict=True)}
+            new = {t: array("i", seq[: self.card_tokens]) for t, seq in zip(missing, self.encode(missing), strict=True)}
             if len(new) <= BODY_CACHE:
                 cache.update(new)
             found = [new[t] if got is None else got for t, got in zip(texts, found, strict=True)]
@@ -122,6 +132,8 @@ class Builder:
         return self is other or (
             self.model == other.model
             and self.table is other.table
+            and self.card_tokens == other.card_tokens
+            and self.bidir == other.bidir
             and (self.pad, self.cls, self.sep) == (other.pad, other.cls, other.sep)
             and self.tok.encode_special_tokens == other.tok.encode_special_tokens
             and self.marks == other.marks
@@ -166,15 +178,16 @@ class Inputs:
         b = self.builder
         tokens = self.prefixes[i].copy()
         ends = []
+        card_end = b.model == MMBERT or b.bidir
         for j, (rid, tags) in enumerate(zip(ids, b.table.tags(ids), strict=True)):
             tokens.extend(b.marks[j])
             tokens.extend(self.body_tokens[self.bodies[i][rid]])
             for tag in tags:
                 tokens.extend(b.tags[tag])
             tokens.append(b.sep)
-            if b.model == MMBERT:
+            if card_end:
                 ends.append(len(tokens) - 1)
-        if b.model == QWEN:
+        if not card_end:
             for label in b.marks[: len(ids)]:
                 tokens.extend(label)
                 tokens.append(b.sep)
@@ -228,6 +241,7 @@ class Reader(nn.Module):
         self.head = nn.Linear(hidden_size, 1)
         self.pad = pad
         self.amp_dtype = torch.bfloat16
+        self.bidir = False
 
     def forward(self, batch: list[ListInput]) -> Tensor:
         """Return a flat vector of logits in row order then candidate order."""
@@ -274,16 +288,29 @@ class Reader(nn.Module):
                 _LOG.warning("Fused Qwen kernels failed, using the reference encoder (%s)", error)
         if hidden is None:
             with torch.autocast("cuda", dtype=self.amp_dtype, enabled=self.training and device.type == "cuda"):
-                hidden = self.encoder(input_ids=tokens, attention_mask=attention).last_hidden_state
+                if self.bidir:
+                    bsz, seqlen = attention.shape
+                    mask_4d = attention[:, None, None, :].expand(bsz, 1, seqlen, seqlen)
+                    hidden = self.encoder(
+                        input_ids=tokens, attention_mask={"full_attention": mask_4d}
+                    ).last_hidden_state
+                else:
+                    hidden = self.encoder(input_ids=tokens, attention_mask=attention).last_hidden_state
         return self.head(hidden.flatten(0, 1).index_select(0, positions).float()).flatten()
 
     @classmethod
     def load(
-        cls, model: str, base: Path, table: qcards.Table, checkpoint: Path | None = None, *, merge: bool = True
+        cls,
+        model: str,
+        base: Path,
+        table: qcards.Table,
+        checkpoint: Path | None = None,
+        *,
+        merge: bool = True,
+        card_tokens: int = CARD_TOKENS,
     ) -> tuple[Reader, Builder]:
         """Load a local base for training, a plain checkpoint or a verified Qwen adapter."""
         tok = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
-        builder = Builder(model, tok, table)
         cfg = AutoConfig.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
         if cfg.model_type != {MMBERT: "modernbert", QWEN: "qwen3"}[model]:
             raise ValueError("Reader architecture mismatch")
@@ -294,17 +321,24 @@ class Reader(nn.Module):
             if checkpoint is None
             else torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=os.name != "nt")
         )
+        bidir = False
         if state is not None:
             config = state["config"]
-            expected = {
-                "model": model,
-                "readout": "slots" if model == QWEN else "card",
-                "cards": "qcards",
-                "card_tokens": CARD_TOKENS,
-            }
-            if any(config.get(k) != v for k, v in expected.items()):
+            bidir = bool(config.get("bidir", False))
+            if bidir and model != QWEN:
                 del state
                 raise ValueError("Incompatible reader checkpoint")
+            expected_cards = getattr(table, "card_format", "qcards")
+            got_cards = "qcards-v21" if config.get("cards") == "qcards-v2.1" else config.get("cards")
+            expected = {
+                "model": model,
+                "readout": "card" if (model == MMBERT or bidir) else "slots",
+                "card_tokens": card_tokens,
+            }
+            if got_cards != expected_cards or any(config.get(k) != v for k, v in expected.items()):
+                del state
+                raise ValueError("Incompatible reader checkpoint")
+        builder = Builder(model, tok, table, card_tokens=card_tokens, bidir=bidir)
         if state is None or "adapter" in state:
             encoder = AutoModel.from_pretrained(
                 str(base),
@@ -318,18 +352,29 @@ class Reader(nn.Module):
             encoder = AutoModel.from_config(cfg, attn_implementation="sdpa", dtype=torch.float32)
         reader = cls(encoder, cfg.hidden_size, builder.pad)
         reader.amp_dtype = torch.float16 if model == MMBERT else torch.bfloat16
+        if bidir:
+            reader.bidir = True
+            for layer in reader.encoder.layers:
+                layer.self_attn.is_causal = False
         if state is None:
             return reader, builder
         if "adapter" in state:
             config = state["config"]
-            if model != QWEN or (
-                config["adapter"],
-                config["adapter_rank"],
-                config["adapter_alpha"],
-                config["adapter_dropout"],
-            ) != ("lora", adapters.RANK, adapters.ALPHA, adapters.DROPOUT):
+            rank = config.get("adapter_rank")
+            alpha = config.get("adapter_alpha")
+            dropout = config.get("adapter_dropout")
+            if (
+                model != QWEN
+                or config.get("adapter") != "lora"
+                or type(rank) is not int
+                or rank <= 0
+                or type(alpha) not in (int, float)
+                or alpha <= 0
+                or type(dropout) not in (int, float)
+                or not (0 <= dropout < 1)
+            ):
                 raise ValueError("Unexpected Qwen LoRA recipe")
-            adapters.apply(reader)
+            adapters.apply(reader, rank=rank, alpha=alpha, dropout=dropout)
             adapters.load_trainable(reader, state["adapter"])
             if merge:
                 adapters.merge(reader)

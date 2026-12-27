@@ -16,21 +16,23 @@ DROPOUT = 0.05
 
 
 class LoRALinear(nn.Module):
-    """Frozen linear layer and the rank-32 update used in Qwen3 training."""
+    """Frozen linear layer and its LoRA update used in Qwen3 training."""
 
-    def __init__(self, base: nn.Linear) -> None:
+    def __init__(self, base: nn.Linear, *, rank: int = RANK, alpha: float = ALPHA, dropout: float = DROPOUT) -> None:
         super().__init__()
         if base.weight.dtype != torch.float32:
             raise ValueError("Apply LoRA to the fp32 base before serving conversion")
         self.base = base.requires_grad_(False)
-        self.dropout = nn.Dropout(DROPOUT)
-        self.lora_A = nn.Parameter(base.weight.new_empty(RANK, base.in_features))
-        self.lora_B = nn.Parameter(base.weight.new_zeros(base.out_features, RANK))
+        self.rank = rank
+        self.alpha = alpha
+        self.dropout = nn.Dropout(dropout)
+        self.lora_A = nn.Parameter(base.weight.new_empty(rank, base.in_features))
+        self.lora_B = nn.Parameter(base.weight.new_zeros(base.out_features, rank))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
     def forward(self, x: Tensor) -> Tensor:
         """Preserve the base bias exactly once."""
-        return self.base(x) + F.linear(F.linear(self.dropout(x), self.lora_A), self.lora_B) * (ALPHA / RANK)
+        return self.base(x) + F.linear(F.linear(self.dropout(x), self.lora_A), self.lora_B) * (self.alpha / self.rank)
 
     @torch.no_grad()
     def merge(self) -> nn.Linear:
@@ -38,11 +40,11 @@ class LoRALinear(nn.Module):
         if any(p.dtype != torch.float32 for p in self.parameters()):
             raise ValueError("Merging requires fp32 base and adapter weights")
         with torch.autocast("cuda" if self.base.weight.is_cuda else "cpu", enabled=False):
-            self.base.weight.add_((self.lora_B @ self.lora_A) * (ALPHA / RANK))
+            self.base.weight.add_((self.lora_B @ self.lora_A) * (self.alpha / self.rank))
         return self.base
 
 
-def apply(reader: nn.Module) -> int:
+def apply(reader: nn.Module, *, rank: int = RANK, alpha: float = ALPHA, dropout: float = DROPOUT) -> int:
     """Wrap all seven projections of every decoder layer and train head and final norm."""
     encoder = reader.get_submodule("encoder")
     norm = encoder.get_submodule("norm")
@@ -62,7 +64,7 @@ def apply(reader: nn.Module) -> int:
         raise ValueError("LoRA requires a non-empty fp32 decoder")
     reader.requires_grad_(False)
     for module, name, projection in targets:
-        setattr(module, name, LoRALinear(projection))
+        setattr(module, name, LoRALinear(projection, rank=rank, alpha=alpha, dropout=dropout))
     head.requires_grad_(True)
     norm.requires_grad_(True)
     return len(targets)

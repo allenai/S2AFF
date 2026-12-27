@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-from . import qcards
+from . import CARD_TOKENS, qcards
 from .cascade import FAST_K, QWEN_K, Prediction, Scores
 from .eval import inputs
 from .io import Row, attach_lists, digest, write_rows
@@ -19,9 +19,17 @@ from .provenance import SUITES
 from .reader import MMBERT, QWEN, Reader, Scorer
 
 
-def fp16_qwen(base: Path, table: qcards.Table, checkpoint: Path, device: str, *, merge: bool) -> Scorer:
+def fp16_qwen(
+    base: Path,
+    table: qcards.Table,
+    checkpoint: Path,
+    device: str,
+    *,
+    merge: bool,
+    card_tokens: int = CARD_TOKENS,
+) -> Scorer:
     """Use the serving encoder precision, fp32 head and Qwen token budget for merge checks."""
-    reader, builder = Reader.load(QWEN, base, table, checkpoint, merge=merge)
+    reader, builder = Reader.load(QWEN, base, table, checkpoint, merge=merge, card_tokens=card_tokens)
     return Scorer(reader, builder, device, fp16=True, budget=1024, size=8)
 
 
@@ -34,12 +42,13 @@ def load_scorer(
     *,
     merge: bool = True,
     live: bool = False,
+    card_tokens: int = CARD_TOKENS,
 ) -> Scorer:
     """Use identical CUDA shapes for the offline reference and the live service."""
     cuda = torch.device(device).type == "cuda"
     if cuda and model == QWEN:
-        return fp16_qwen(base, table, checkpoint, device, merge=merge)
-    reader, builder = Reader.load(model, base, table, checkpoint, merge=merge)
+        return fp16_qwen(base, table, checkpoint, device, merge=merge, card_tokens=card_tokens)
+    reader, builder = Reader.load(model, base, table, checkpoint, merge=merge, card_tokens=card_tokens)
     if cuda:
         budget, size = 4096, 16
     else:

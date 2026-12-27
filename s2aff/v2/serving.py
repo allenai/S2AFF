@@ -51,8 +51,11 @@ def _fixed_hidden(encoder: ModernBertModel | Qwen3Model, ids: Tensor, mask: Tens
     """Avoid data-dependent mask selection and the CPU window copy during capture."""
     width = ids.shape[1]
     if isinstance(encoder, transformers.Qwen3Model):
-        causal = torch.ones((width, width), device=ids.device, dtype=torch.bool).tril_()
-        return encoder(input_ids=ids, attention_mask=causal & mask[:, None, None, :]).last_hidden_state
+        if bool(encoder.layers[0].self_attn.is_causal):
+            causal = torch.ones((width, width), device=ids.device, dtype=torch.bool).tril_()
+            return encoder(input_ids=ids, attention_mask=causal & mask[:, None, None, :]).last_hidden_state
+        bidir = mask[:, None, None, :].expand(ids.shape[0], 1, width, width)
+        return encoder(input_ids=ids, attention_mask={"full_attention": bidir}).last_hidden_state
 
     return _modern_hidden(encoder, ids, mask, optimized=False)
 
