@@ -233,7 +233,8 @@ class Retriever(nn.Module):
             self.check_precision()
         hidden = graphs.replay(self.encoder, ids, mask) if graphs is not None else None
         if hidden is None:
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=ids.is_cuda):
+            use_bf16 = ids.is_cuda and torch.cuda.is_bf16_supported()
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
         last = mask.shape[1] - 1 - mask.flip(1).long().argmax(1)
         vectors = hidden[torch.arange(len(ids), device=ids.device), last].float()

@@ -26,6 +26,13 @@ def validate_routed_blend_weight(weight: object) -> float:
     return float(weight)
 
 
+def validate_routing_sharpen(sharpen: object) -> float:
+    """Require a finite routing-only mmBERT logit sharpening factor in ``[0.5, 2.5]``."""
+    if type(sharpen) not in (int, float) or not math.isfinite(sharpen) or not (0.5 <= sharpen <= 2.5):
+        raise ValueError(f"Invalid routing_sharpen: {sharpen!r} (expected finite float in [0.5, 2.5])")
+    return float(sharpen)
+
+
 class Search(Protocol):
     def search(self, texts: Sequence[str], k: int, *, rr: bool) -> list[list[str]]: ...
 
@@ -120,17 +127,26 @@ def blend_routed(qwen: Prediction, fast: Prediction, weight: float) -> Predictio
     return Prediction(qwen.candidates, probs, routed=qwen.routed)
 
 
+def is_uncertain(pred: Prediction, routing_sharpen: float = 1.0) -> bool:
+    """Check whether any candidate falls inside the Stage-1 routing band ``(LOW, HIGH)``."""
+    if routing_sharpen == 1.0:
+        return pred.uncertain
+    return any(LOW < _sigmoid(routing_sharpen * _logit(p)) < HIGH for p in pred.probabilities)
+
+
 def offline(
     preset: str,
     fast: Prediction | None,
     qwen: Sequence[Prediction],
     *,
     routed_blend_weight: float = 0.0,
+    routing_sharpen: float = 1.0,
 ) -> Prediction:
     """Replay a cascade from already-scored vectors for one affiliation."""
     if preset not in PRESETS:
         raise ValueError("Unknown preset")
     w = validate_routed_blend_weight(routed_blend_weight)
+    a = validate_routing_sharpen(routing_sharpen)
     if qwen and (
         any(m.candidates != qwen[0].candidates for m in qwen)
         or (fast and qwen[0].candidates[:FAST_K] != fast.candidates)
@@ -138,7 +154,7 @@ def offline(
         raise ValueError("Reference readers used different retrieval lists")
     if fast is None or len(fast.candidates) != FAST_K:
         raise ValueError("Expected mmBERT at K=8")
-    if preset == "fast" or not fast.uncertain:
+    if preset == "fast" or not is_uncertain(fast, a):
         return fast
     n = QWEN_COUNTS[preset]
     if len(qwen) < n or len(qwen[0].candidates) != QWEN_K:
@@ -158,12 +174,14 @@ class Cascade:
         preset: str = "balanced",
         rr: bool = True,
         routed_blend_weight: float = 0.0,
+        routing_sharpen: float = 1.0,
     ) -> None:
         if preset not in PRESETS:
             raise ValueError("Unknown preset")
         if fast is None:
             raise ValueError("Missing mmBERT reader")
         self.routed_blend_weight = validate_routed_blend_weight(routed_blend_weight)
+        self.routing_sharpen = validate_routing_sharpen(routing_sharpen)
         n = QWEN_COUNTS[preset]
         if len(qwen) < n or (n == 2 and qwen[0] is qwen[1]):
             raise ValueError(f"{preset} requires {n} distinct Qwen readers")
@@ -209,7 +227,7 @@ class Cascade:
             self.fast.score(texts, lists) if cards is None else cast(Prepares, self.fast).score(texts, lists, cards)
         )
         output = [Prediction(c, p) for c, p in zip(lists, values, strict=True)]
-        selected = [i for i, item in enumerate(output) if self.qwen and item.uncertain]
+        selected = [i for i, item in enumerate(output) if self.qwen and is_uncertain(item, self.routing_sharpen)]
         if scored is not None:
             for i in selected:
                 if not scored[i]:

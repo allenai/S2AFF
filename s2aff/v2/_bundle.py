@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import CARD_TOKENS, TAU, qcards, shared_names
-from .cascade import FAST_K, QWEN_COUNTS, QWEN_K, validate_routed_blend_weight
+from .cascade import FAST_K, QWEN_COUNTS, QWEN_K, validate_routed_blend_weight, validate_routing_sharpen
 from .io import Row, check_input, digest
 
 RETRIEVER_BASE = "models/specter3-base"
@@ -96,6 +96,7 @@ class Bundle:
     card_tokens: int = CARD_TOKENS
     qwen_bases: tuple[str, ...] = (QWEN_BASE, QWEN_BASE)
     routed_blend_weight: float = 0.0
+    routing_sharpen: float = 1.0
 
 
 def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
@@ -160,6 +161,7 @@ def verify(
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
     temperatures = validate_temperatures(manifest.get("temperatures"), stages)
     blend_w = validate_routed_blend_weight(manifest.get("routed_blend_weight", 0.0))
+    routing_a = validate_routing_sharpen(manifest.get("routing_sharpen", 1.0))
 
     files = manifest.get("files", {})
     has_guard = "shared_name_guard" in manifest
@@ -197,4 +199,5 @@ def verify(
         card_tokens=card_tokens,
         qwen_bases=qwen_bases,
         routed_blend_weight=float(blend_w),
+        routing_sharpen=float(routing_a),
     )

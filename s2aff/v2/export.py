@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 import torch
 
 from . import _bundle, adapters, qcards, shared_names
-from .cascade import QWEN_K, Prediction, average, validate_routed_blend_weight
+from .cascade import QWEN_K, Prediction, average, validate_routed_blend_weight, validate_routing_sharpen
 from .eval import inputs
 from .io import Row, check_input, digest
 from .lists import load_index
@@ -173,6 +173,8 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     qwen_bases = _qwen_base_paths(args)
     raw_blend = getattr(args, "routed_blend_weight", 0.0)
     blend_w = validate_routed_blend_weight(0.0 if raw_blend is None else raw_blend)
+    raw_sharpen = getattr(args, "routing_sharpen", 1.0)
+    routing_a = validate_routing_sharpen(1.0 if raw_sharpen is None else raw_sharpen)
     tiers = {"mmbert", "qwen"}
     if len(args.qwen) == 2:
         tiers.add("qwen_pair")
@@ -228,6 +230,8 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
         manifest["qwen_bases"] = qwen_bases
     if blend_w > 0.0:
         manifest["routed_blend_weight"] = blend_w
+    if routing_a != 1.0:
+        manifest["routing_sharpen"] = routing_a
     version = getattr(args, "version", None)
     if version:
         manifest["version"] = version
@@ -281,6 +285,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--routed-blend-weight", type=float, default=0.0, help="Stage-1 mmBERT logit blend weight on routed rows"
+    )
+    parser.add_argument(
+        "--routing-sharpen",
+        type=float,
+        default=1.0,
+        help="Optional routing-only Stage-1 mmBERT logit sharpening factor (default 1.0)",
     )
     parser.add_argument("--version", default=None, help="Optional bundle release version string (e.g. 2.1.0)")
     parser.add_argument("--out", type=Path, required=True, help="New local bundle directory")

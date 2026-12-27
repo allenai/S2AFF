@@ -382,6 +382,7 @@ def readers(
     *,
     successors: Mapping[str, str] | None = None,
     routed_blend_weight: float = 0.0,
+    routing_sharpen: float = 1.0,
 ) -> dict[str, Scores]:
     """Score individual readers, aligned two-seed ensembles and the four fixed presets."""
     scores: dict[str, Scores] = {}
@@ -409,7 +410,13 @@ def readers(
             scores[preset] = accuracy(
                 gold,
                 (
-                    offline(preset, f, [q, r], routed_blend_weight=routed_blend_weight).answer
+                    offline(
+                        preset,
+                        f,
+                        [q, r],
+                        routed_blend_weight=routed_blend_weight,
+                        routing_sharpen=routing_sharpen,
+                    ).answer
                     for f, q, r in zip(fast, one, two, strict=True)
                 ),
                 successors,
@@ -464,13 +471,16 @@ def evaluate(args: argparse.Namespace) -> Row:
         "sha256": {},
         "suites": {},
     }
-    from .cascade import validate_routed_blend_weight
+    from .cascade import validate_routed_blend_weight, validate_routing_sharpen
 
     blend_w = validate_routed_blend_weight(getattr(args, "routed_blend_weight", 0.0))
+    routing_a = validate_routing_sharpen(getattr(args, "routing_sharpen", 1.0))
     if args.successors:
         report["successors_sha256"] = digest(args.successors)
     if blend_w > 0.0:
         report["routed_blend_weight"] = blend_w
+    if routing_a != 1.0:
+        report["routing_sharpen"] = routing_a
     if full is not None:
         report["s2_gap_full_sha256"] = digest(full)
     parts = (*SUITES, "s2_gap_full") if full is not None else SUITES
@@ -482,7 +492,13 @@ def evaluate(args: argparse.Namespace) -> Row:
             scores = {name: retrieval(data.gold, aligned(data.gold, path), successors) for name, path in files.items()}
         else:
             scores = readers(
-                data.gold, files, ensembles, args.pareto, successors=successors, routed_blend_weight=blend_w
+                data.gold,
+                files,
+                ensembles,
+                args.pareto,
+                successors=successors,
+                routed_blend_weight=blend_w,
+                routing_sharpen=routing_a,
             )
         cells = summarize(data, scores, pairs, seeds)
         if part == "old_test":
@@ -507,6 +523,12 @@ def main() -> None:
     parser.add_argument("--pareto", nargs=3, metavar=("MM", "Q1", "Q2"))
     parser.add_argument(
         "--routed-blend-weight", type=float, default=0.0, help="Stage-1 mmBERT logit blend weight on routed rows"
+    )
+    parser.add_argument(
+        "--routing-sharpen",
+        type=float,
+        default=1.0,
+        help="Optional routing-only Stage-1 mmBERT logit sharpening factor",
     )
     parser.add_argument("--retrieval", action="store_true")
     parser.add_argument("--successors", type=Path, help="Resolved ROR successor map for all metrics")

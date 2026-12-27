@@ -13,7 +13,15 @@ import numpy as np
 import torch
 
 from . import CARD_TOKENS, qcards, serving
-from .cascade import PRESETS, QWEN_COUNTS, Cascade, Prediction, offline, validate_routed_blend_weight
+from .cascade import (
+    PRESETS,
+    QWEN_COUNTS,
+    Cascade,
+    Prediction,
+    offline,
+    validate_routed_blend_weight,
+    validate_routing_sharpen,
+)
 from .eval import aligned, inputs, prediction
 from .io import Row, digest, write_rows
 from .predict import load_scorer, record
@@ -30,6 +38,7 @@ def replay(
     qwen: Sequence[Path],
     *,
     routed_blend_weight: float = 0.0,
+    routing_sharpen: float = 1.0,
 ) -> list[Prediction]:
     """Compute the reference separately, keeping GPU work outside this path."""
 
@@ -42,7 +51,7 @@ def replay(
     for i in range(len(data)):
         f = fast[i] if fast else None
         q = [s[i] for s in slow]
-        result.append(offline(preset, f, q, routed_blend_weight=routed_blend_weight))
+        result.append(offline(preset, f, q, routed_blend_weight=routed_blend_weight, routing_sharpen=routing_sharpen))
     return result
 
 
@@ -172,6 +181,7 @@ def run(args: argparse.Namespace) -> Row:
         raise RuntimeError("Live performance certification requires CUDA")
     cards_spec = getattr(args, "cards", None) or f"qcards@{CARD_TOKENS}"
     blend_w = validate_routed_blend_weight(getattr(args, "routed_blend_weight", 0.0))
+    routing_a = validate_routing_sharpen(getattr(args, "routing_sharpen", 1.0))
     args.out.mkdir(parents=True, exist_ok=False)
     index = Index.load(args.retriever_base, args.retriever, args.release, "cuda")
     table, card_tokens = qcards.load_table(args.release / "ror_rich.jsonl", cards_spec)
@@ -180,7 +190,15 @@ def run(args: argparse.Namespace) -> Row:
         load_scorer(QWEN, qb, table, p, "cuda", live=True, card_tokens=card_tokens)
         for qb, (p, _) in zip(qwen_bases, args.qwen, strict=True)
     ]
-    pipeline = Cascade(index, mm, qwen, preset=args.preset, rr=not args.plain, routed_blend_weight=blend_w)
+    pipeline = Cascade(
+        index,
+        mm,
+        qwen,
+        preset=args.preset,
+        rr=not args.plain,
+        routed_blend_weight=blend_w,
+        routing_sharpen=routing_a,
+    )
     stages: dict[str, Index | Scorer] = {"retriever": index, "mmbert": mm}
     for i, reader in enumerate(qwen, 1):
         stages[f"qwen_{i}"] = reader
@@ -192,6 +210,7 @@ def run(args: argparse.Namespace) -> Row:
         "preset": args.preset,
         "cards": cards_spec,
         "routed_blend_weight": blend_w,
+        "routing_sharpen": routing_a,
         "rr": not args.plain,
         "smoke": args.smoke,
         "seed": 0,
@@ -203,7 +222,15 @@ def run(args: argparse.Namespace) -> Row:
     }
     for name in SUITES:
         data = inputs(args.bench, name)
-        reference = replay(args.preset, data, name, args.mm[1], [d for _, d in args.qwen], routed_blend_weight=blend_w)
+        reference = replay(
+            args.preset,
+            data,
+            name,
+            args.mm[1],
+            [d for _, d in args.qwen],
+            routed_blend_weight=blend_w,
+            routing_sharpen=routing_a,
+        )
         if args.smoke:
             subset = random.Random(0).sample(range(len(data)), 200)
             data = [data[i] for i in subset]
@@ -231,6 +258,7 @@ def main() -> None:
     parser.add_argument("--qwen-base", type=Path, action="append", default=[])
     parser.add_argument("--cards", default=f"qcards@{CARD_TOKENS}")
     parser.add_argument("--routed-blend-weight", type=float, default=0.0)
+    parser.add_argument("--routing-sharpen", type=float, default=1.0)
     parser.add_argument("--mm", type=Path, nargs=2, metavar=("CHECKPOINT", "PREDICTIONS"))
     parser.add_argument(
         "--qwen", type=Path, nargs=2, action="append", default=[], metavar=("CHECKPOINT", "PREDICTIONS")

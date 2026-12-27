@@ -107,7 +107,15 @@ class S2AFFV2:
             load_scorer(QWEN, root / qb, table, root / name, device, live=True, card_tokens=card_tokens)
             for name, qb in zip(_bundle.QWEN_WEIGHTS[: QWEN_COUNTS[preset]], bundle.qwen_bases, strict=False)
         ]
-        pipeline = Cascade(index, mm, qwen, preset=preset, rr=True, routed_blend_weight=bundle.routed_blend_weight)
+        pipeline = Cascade(
+            index,
+            mm,
+            qwen,
+            preset=preset,
+            rr=True,
+            routed_blend_weight=bundle.routed_blend_weight,
+            routing_sharpen=bundle.routing_sharpen,
+        )
         if kind == "cuda":
             _packed.enable(index, mm, qwen)
         with ExitStack() as stack:

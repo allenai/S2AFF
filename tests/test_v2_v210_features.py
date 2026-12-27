@@ -59,9 +59,12 @@ def test_qcards_v21_cjk_novel_tokens_and_order(tmp_path: Path) -> None:
     parts = b_de.split(" | ")
     assert parts[3] == "Westfälische Wilhelms-Universität Münster"
 
-    # Kyujitai/Traditional query matches Shinjitai/Simplified alias and never falls back to French
+    # Kyujitai/Traditional, Shinjitai, and Simplified all fold canonically with zero identity entries
     b_jp = table.body("https://ror.org/03cjk0001", qcards.Query("大原綜合病院 福島県"))
     assert "大原総合病院" in b_jp
+    assert not any(chr(k) == v for k, v in qcards._CJK_FOLD.items())
+    for variants in ("澤沢泽", "濱浜滨", "澁渋涩", "繩縄绳"):
+        assert len({qcards._fold_cjk(c) for c in variants}) == 1
 
     # Default v2.0.1 spec remains locked to Table@64
     t_old, tok_old = qcards.load_table(rich, "qcards@64")
@@ -175,15 +178,125 @@ def test_qwen3_4b_detection_and_validation_guards() -> None:
     assert _packed._is_qwen3_4b(enc_4b) is True
     assert _packed._is_qwen3_4b(enc_17b) is False
 
-    # Centralized blend validation rejects negative, >0.5, NaN, inf across cascade and export
+    # Centralized blend & routing_sharpen validation rejects invalid values across cascade and export
     for bad in (-0.1, 0.51, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="routed_blend_weight"):
             cascade.validate_routed_blend_weight(bad)
+    for bad_a in (0.0, 0.49, 2.51, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="routing_sharpen"):
+            cascade.validate_routing_sharpen(bad_a)
 
     # Strict model subpath validation rejects traversal, nested dirs, and Windows separators
     for bad_base in ("../evil", "models/..", "models/a/b", "a\\b", "models/foo\\bar", "models/"):
         with pytest.raises(ValueError):
             export._qwen_base_paths(argparse.Namespace(qwen=[Path("q1.pt")], qwen_base=[bad_base]))
+
+
+def test_routing_sharpen_and_blend_parity() -> None:
+    from s2aff.v2 import LOW
+
+    c12 = [f"r{i}" for i in range(12)]
+    c8 = c12[:8]
+    # LOW + 0.03 is inside (LOW, HIGH) at a=1.0, but sharpens below LOW at a=1.4 -> no route!
+    p_border = [LOW + 0.03, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01]
+    # p=0.40 stays uncertain at a=1.4 -> routes AND blends with RAW p_fast (0.92), NOT sharpened!
+    p_mid = [0.40, 0.92, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01]
+    p_q1 = [0.48, 0.45, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.80, 0.01, 0.01]
+    p_q2 = [0.46, 0.43, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.82, 0.01, 0.01]
+
+    assert cascade.is_uncertain(cascade.Prediction(c8, p_border), 1.0) is True
+    assert cascade.is_uncertain(cascade.Prediction(c8, p_border), 1.4) is False
+    assert cascade.is_uncertain(cascade.Prediction(c8, p_mid), 1.4) is True
+
+    class _Retr:
+        def search(self, texts, k, *, rr):
+            return [c12[:k] for _ in texts]
+
+    class _PerRowScorer:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def score(self, texts, lists):
+            return [self._rows[t][: len(lst)] for t, lst in zip(texts, lists, strict=True)]
+
+    pipe = cascade.Cascade(
+        _Retr(),
+        _PerRowScorer({"border": p_border, "mid": p_mid}),
+        [_PerRowScorer({"border": p_q1, "mid": p_q1}), _PerRowScorer({"border": p_q2, "mid": p_q2})],
+        preset="accurate",
+        routed_blend_weight=0.25,
+        routing_sharpen=1.4,
+    )
+    out_border, out_mid = pipe.predict(["border", "mid"])
+    ref_border = cascade.offline(
+        "accurate",
+        cascade.Prediction(c8, p_border),
+        [cascade.Prediction(c12, p_q1), cascade.Prediction(c12, p_q2)],
+        routed_blend_weight=0.25,
+        routing_sharpen=1.4,
+    )
+    ref_mid = cascade.offline(
+        "accurate",
+        cascade.Prediction(c8, p_mid),
+        [cascade.Prediction(c12, p_q1), cascade.Prediction(c12, p_q2)],
+        routed_blend_weight=0.25,
+        routing_sharpen=1.4,
+    )
+    assert out_border == ref_border and out_border.routed is False
+    assert out_mid == ref_mid and out_mid.routed is True
+    # Blend uses raw p_mid (identical to a=1.0 blend on routed row)
+    ref_mid_unsharpened = cascade.offline(
+        "accurate",
+        cascade.Prediction(c8, p_mid),
+        [cascade.Prediction(c12, p_q1), cascade.Prediction(c12, p_q2)],
+        routed_blend_weight=0.25,
+        routing_sharpen=1.0,
+    )
+    assert out_mid == ref_mid_unsharpened
+
+
+def test_long_input_exceeds_1024_tokens_without_truncation(bundle: Path) -> None:
+    rich = bundle / "registry/ror_rich.jsonl"
+    table, card_tokens = qcards.load_table(rich, "qcards-v2.1@96")
+    reader, builder = Reader.load(QWEN, bundle / "models/Qwen3-1.7B-Base", table, card_tokens=card_tokens)
+    reader.bidir = True
+    for layer in reader.encoder.layers:
+        layer.self_attn.is_causal = False
+    scorer = Scorer(reader, builder, "cpu", fp16=False, budget=1024, size=8)
+    ids = list(table.meta.keys())[:12]
+    long_text = " ".join(f"Department_{i} of Research" for i in range(400))
+    # Packed sequence exceeds 1024 tokens; must fall back to singleton wide bucket without crashing
+    scores = scorer.score([long_text], [ids])
+    assert len(scores) == 1 and len(scores[0]) == len(ids)
+    assert all(0.0 <= p <= 1.0 for p in scores[0])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bidirectional graph parity test")
+def test_cuda_bidir_qwen_graph_and_retriever_bf16_guard() -> None:
+    from s2aff.v2 import serving
+
+    torch.manual_seed(0)
+    cfg = Qwen3Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    enc = Qwen3Model(cfg).cuda().half().eval()
+    for layer in enc.layers:
+        layer.self_attn.is_causal = False
+    ids = torch.randint(1, 100, (2, 16), device="cuda")
+    mask = torch.ones((2, 16), dtype=torch.bool, device="cuda")
+    mask[0, 12:] = False
+    with torch.inference_mode():
+        # Reference eager 4D bidirectional attention
+        mask4d = mask[:, None, None, :].expand(2, 1, 16, 16)
+        ref = enc(input_ids=ids, attention_mask=mask4d).last_hidden_state
+        # Fixed-shape serving helper used by CUDA graphs
+        got = serving._fixed_hidden(enc, ids, mask)
+        assert torch.allclose(ref, got, atol=1e-3, rtol=1e-3)
 
 
 def test_live_cascade_predict_matches_offline_blend() -> None:
@@ -250,9 +363,15 @@ def test_export_v210_cards_bidir_heterogeneous_bases_and_blend(
 
     models = tmp_path / "models"
     shutil.copytree(bundle / "models", models)
-    # Create a second distinct Qwen base dir to exercise heterogeneous qwen_bases
+    # Create a second Qwen base dir with DISTINCT architecture dimensions to exercise heterogeneous qwen_bases
     qbase2 = models / "Qwen3-4B-Base"
     shutil.copytree(models / "Qwen3-1.7B-Base", qbase2)
+    cfg1 = json.loads((models / "Qwen3-1.7B-Base/config.json").read_text(encoding="utf-8"))
+    cfg2 = dict(cfg1, hidden_size=cfg1["hidden_size"] * 2, intermediate_size=cfg1["intermediate_size"] * 2)
+    (qbase2 / "config.json").write_text(json.dumps(cfg2), encoding="utf-8")
+    torch.manual_seed(1)
+    distinct_enc = Qwen3Model(Qwen3Config(**cfg2))
+    distinct_enc.save_pretrained(qbase2)
 
     rich = bundle / "registry/ror_rich.jsonl"
     table, card_tokens = qcards.load_table(rich, "qcards-v2.1@96")
@@ -364,6 +483,7 @@ def test_export_v210_cards_bidir_heterogeneous_bases_and_blend(
         cards="qcards-v2.1@96",
         qwen_base=["Qwen3-1.7B-Base", "Qwen3-4B-Base"],
         routed_blend_weight=0.20,
+        routing_sharpen=1.4,
         version="2.1.0",
         out=out_dir,
     )
@@ -375,18 +495,25 @@ def test_export_v210_cards_bidir_heterogeneous_bases_and_blend(
     assert manifest["cards"] == "qcards-v2.1@96"
     assert manifest["qwen_bases"] == ["models/Qwen3-1.7B-Base", "models/Qwen3-4B-Base"]
     assert manifest["routed_blend_weight"] == 0.20
+    assert manifest["routing_sharpen"] == 1.4
 
     # Round-trip load via S2AFFV2.from_pretrained(preset="accurate")!
     b = _bundle.verify(out_dir, "accurate", manifest_sha256=None, ror_version=None)
     assert b.cards == "qcards-v2.1@96"
     assert b.card_tokens == 96
     assert b.routed_blend_weight == 0.20
+    assert b.routing_sharpen == 1.4
 
     with S2AFFV2.from_pretrained(out_dir, preset="accurate", cuda_graphs=False, device="cpu") as model:
         assert model._pipeline is not None
         assert model._pipeline.routed_blend_weight == 0.20
+        assert model._pipeline.routing_sharpen == 1.4
         assert model._pipeline.qwen[0].reader.bidir is False
         assert model._pipeline.qwen[1].reader.bidir is True
+        assert (
+            model._pipeline.qwen[0].reader.encoder.config.hidden_size
+            != model._pipeline.qwen[1].reader.encoder.config.hidden_size
+        )
         assert model._pipeline.qwen[0].builder.card_tokens == 96
         assert model._pipeline.qwen[1].builder.card_tokens == 96
         assert not model._pipeline.qwen[0].same_inputs(model._pipeline.qwen[1])
