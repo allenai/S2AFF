@@ -14,6 +14,16 @@ QWEN_COUNTS = {"fast": 0, "balanced": 1, "accurate": 2}
 PRESETS = tuple(QWEN_COUNTS)
 FAST_K = 8
 QWEN_K = 12
+MAX_ROUTED_BLEND_WEIGHT = 0.5
+
+
+def validate_routed_blend_weight(weight: object) -> float:
+    """Require a finite routed mmBERT logit blend weight in ``[0.0, MAX_ROUTED_BLEND_WEIGHT]``."""
+    if type(weight) not in (int, float) or not math.isfinite(weight) or not (0.0 <= weight <= MAX_ROUTED_BLEND_WEIGHT):
+        raise ValueError(
+            f"Invalid routed_blend_weight: {weight!r} (expected finite float in [0.0, {MAX_ROUTED_BLEND_WEIGHT}])"
+        )
+    return float(weight)
 
 
 class Search(Protocol):
@@ -98,16 +108,13 @@ def _sigmoid(z: float) -> float:
 
 def blend_routed(qwen: Prediction, fast: Prediction, weight: float) -> Prediction:
     """Combine routed Qwen probabilities with Stage-1 mmBERT logits on the top-``FAST_K`` prefix."""
-    if weight <= 0.0:
+    w = validate_routed_blend_weight(weight)
+    if w == 0.0:
         return qwen
-    if not (0.0 <= weight <= 1.0) or not math.isfinite(weight):
-        raise ValueError("Invalid routed_blend_weight")
     if qwen.candidates[: len(fast.candidates)] != fast.candidates:
         raise ValueError("Routed blend requires matching fast candidate prefix")
     probs = [
-        _sigmoid((1.0 - weight) * _logit(pq) + weight * _logit(fast.probabilities[j]))
-        if j < len(fast.probabilities)
-        else pq
+        _sigmoid((1.0 - w) * _logit(pq) + w * _logit(fast.probabilities[j])) if j < len(fast.probabilities) else pq
         for j, pq in enumerate(qwen.probabilities)
     ]
     return Prediction(qwen.candidates, probs, routed=qwen.routed)
@@ -123,6 +130,7 @@ def offline(
     """Replay a cascade from already-scored vectors for one affiliation."""
     if preset not in PRESETS:
         raise ValueError("Unknown preset")
+    w = validate_routed_blend_weight(routed_blend_weight)
     if qwen and (
         any(m.candidates != qwen[0].candidates for m in qwen)
         or (fast and qwen[0].candidates[:FAST_K] != fast.candidates)
@@ -135,7 +143,7 @@ def offline(
     n = QWEN_COUNTS[preset]
     if len(qwen) < n or len(qwen[0].candidates) != QWEN_K:
         raise ValueError("Missing Qwen predictions at K=12")
-    return blend_routed(average(qwen[:n], routed=True), fast, routed_blend_weight)
+    return blend_routed(average(qwen[:n], routed=True), fast, w)
 
 
 class Cascade:
@@ -155,8 +163,7 @@ class Cascade:
             raise ValueError("Unknown preset")
         if fast is None:
             raise ValueError("Missing mmBERT reader")
-        if not math.isfinite(routed_blend_weight) or not (0.0 <= routed_blend_weight <= 1.0):
-            raise ValueError("Invalid routed_blend_weight")
+        self.routed_blend_weight = validate_routed_blend_weight(routed_blend_weight)
         n = QWEN_COUNTS[preset]
         if len(qwen) < n or (n == 2 and qwen[0] is qwen[1]):
             raise ValueError(f"{preset} requires {n} distinct Qwen readers")
@@ -165,7 +172,6 @@ class Cascade:
         self.qwen = qwen[:n]
         self.preset = preset
         self.rr = rr
-        self.routed_blend_weight = float(routed_blend_weight)
         # Card bodies depend only on the string, the record and the table. Readers that
         # share one table reuse the bodies built for mmBERT's first eight candidates.
         table = _table(fast)

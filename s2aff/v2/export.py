@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 import torch
 
 from . import _bundle, adapters, qcards, shared_names
-from .cascade import QWEN_K, Prediction, average
+from .cascade import QWEN_K, Prediction, average, validate_routed_blend_weight
 from .eval import inputs
 from .io import Row, check_input, digest
 from .lists import load_index
@@ -43,8 +43,14 @@ def _copy(source: Path, target: Path) -> None:
 
 
 def _snapshot(models: Path, root: Path, name: str) -> None:
-    source = models / Path(name).name
-    dest = root / name
+    _bundle.validate_model_subpath(name)
+    dirname = name[len("models/") :]
+    source = (models / dirname).resolve()
+    if not source.is_relative_to(models.resolve()):
+        raise ValueError(f"Model source escapes models root: {name}")
+    dest = (root / name).resolve()
+    if not dest.is_relative_to(root.resolve()):
+        raise ValueError(f"Model destination escapes staging root: {name}")
     dest.mkdir(parents=True)
     for filename in _SNAPSHOT_FILES:
         if filename in ("config.json", "tokenizer.json") or (source / filename).is_file():
@@ -117,7 +123,13 @@ def _qwen_base_paths(args: argparse.Namespace) -> list[str]:
         raw = [raw[0]] * len(args.qwen)
     if len(raw) != len(args.qwen):
         raise ValueError("Supply one --qwen-base or one per --qwen adapter")
-    return [b if b.startswith("models/") else f"models/{Path(b).name}" for b in raw]
+    normalized: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or "\\" in item:
+            raise ValueError(f"Invalid --qwen-base value: {item!r}")
+        candidate = item if item.startswith("models/") else f"models/{item}"
+        normalized.append(_bundle.validate_model_subpath(candidate))
+    return normalized
 
 
 def _readers(
@@ -159,7 +171,8 @@ def _readers(
 def _stage(args: argparse.Namespace, root: Path) -> Row:
     cards_spec = getattr(args, "cards", None) or _bundle.LOCKED["cards"]
     qwen_bases = _qwen_base_paths(args)
-    blend_w = float(getattr(args, "routed_blend_weight", 0.0) or 0.0)
+    raw_blend = getattr(args, "routed_blend_weight", 0.0)
+    blend_w = validate_routed_blend_weight(0.0 if raw_blend is None else raw_blend)
     tiers = {"mmbert", "qwen"}
     if len(args.qwen) == 2:
         tiers.add("qwen_pair")

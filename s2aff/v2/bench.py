@@ -12,8 +12,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import qcards, serving
-from .cascade import PRESETS, QWEN_COUNTS, Cascade, Prediction, offline
+from . import CARD_TOKENS, qcards, serving
+from .cascade import PRESETS, QWEN_COUNTS, Cascade, Prediction, offline, validate_routed_blend_weight
 from .eval import aligned, inputs, prediction
 from .io import Row, digest, write_rows
 from .predict import load_scorer, record
@@ -22,7 +22,15 @@ from .reader import MMBERT, QWEN, Scorer
 from .retriever import Index
 
 
-def replay(preset: str, data: list[Row], name: str, mm: Path | None, qwen: Sequence[Path]) -> list[Prediction]:
+def replay(
+    preset: str,
+    data: list[Row],
+    name: str,
+    mm: Path | None,
+    qwen: Sequence[Path],
+    *,
+    routed_blend_weight: float = 0.0,
+) -> list[Prediction]:
     """Compute the reference separately, keeping GPU work outside this path."""
 
     def read(folder: Path) -> list[Prediction]:
@@ -34,7 +42,7 @@ def replay(preset: str, data: list[Row], name: str, mm: Path | None, qwen: Seque
     for i in range(len(data)):
         f = fast[i] if fast else None
         q = [s[i] for s in slow]
-        result.append(offline(preset, f, q))
+        result.append(offline(preset, f, q, routed_blend_weight=routed_blend_weight))
     return result
 
 
@@ -144,18 +152,35 @@ def run(args: argparse.Namespace) -> Row:
     n = QWEN_COUNTS[args.preset]
     if len(args.qwen) != n or not args.mm:
         raise ValueError("Provide exactly the preset's deployed checkpoints and offline prediction folders")
-    if (n and not args.qwen_base) or not args.mm_base:
+    raw_qwen_bases = (
+        args.qwen_base if isinstance(args.qwen_base, list) else ([args.qwen_base] if args.qwen_base else [])
+    )
+    if (n and not raw_qwen_bases) or not args.mm_base:
         raise ValueError("Missing local reader backbone")
+    if n:
+        if len(raw_qwen_bases) == 1:
+            qwen_bases = [raw_qwen_bases[0]] * n
+        elif len(raw_qwen_bases) == n:
+            qwen_bases = list(raw_qwen_bases)
+        else:
+            raise ValueError("Supply one --qwen-base or one per --qwen reader")
+    else:
+        qwen_bases = []
     if len({digest(p) for p, _ in args.qwen}) != n or len({d.resolve() for _, d in args.qwen}) != n:
         raise ValueError("Accurate preset requires two independent Qwen runs")
     if not torch.cuda.is_available():
         raise RuntimeError("Live performance certification requires CUDA")
+    cards_spec = getattr(args, "cards", None) or f"qcards@{CARD_TOKENS}"
+    blend_w = validate_routed_blend_weight(getattr(args, "routed_blend_weight", 0.0))
     args.out.mkdir(parents=True, exist_ok=False)
     index = Index.load(args.retriever_base, args.retriever, args.release, "cuda")
-    table = qcards.Table(args.release / "ror_rich.jsonl")
-    mm = load_scorer(MMBERT, args.mm_base, table, args.mm[0], "cuda", live=True)
-    qwen = [load_scorer(QWEN, args.qwen_base, table, p, "cuda", live=True) for p, _ in args.qwen]
-    pipeline = Cascade(index, mm, qwen, preset=args.preset, rr=not args.plain)
+    table, card_tokens = qcards.load_table(args.release / "ror_rich.jsonl", cards_spec)
+    mm = load_scorer(MMBERT, args.mm_base, table, args.mm[0], "cuda", live=True, card_tokens=card_tokens)
+    qwen = [
+        load_scorer(QWEN, qb, table, p, "cuda", live=True, card_tokens=card_tokens)
+        for qb, (p, _) in zip(qwen_bases, args.qwen, strict=True)
+    ]
+    pipeline = Cascade(index, mm, qwen, preset=args.preset, rr=not args.plain, routed_blend_weight=blend_w)
     stages: dict[str, Index | Scorer] = {"retriever": index, "mmbert": mm}
     for i, reader in enumerate(qwen, 1):
         stages[f"qwen_{i}"] = reader
@@ -165,6 +190,8 @@ def run(args: argparse.Namespace) -> Row:
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
         "preset": args.preset,
+        "cards": cards_spec,
+        "routed_blend_weight": blend_w,
         "rr": not args.plain,
         "smoke": args.smoke,
         "seed": 0,
@@ -176,7 +203,7 @@ def run(args: argparse.Namespace) -> Row:
     }
     for name in SUITES:
         data = inputs(args.bench, name)
-        reference = replay(args.preset, data, name, args.mm[1], [d for _, d in args.qwen])
+        reference = replay(args.preset, data, name, args.mm[1], [d for _, d in args.qwen], routed_blend_weight=blend_w)
         if args.smoke:
             subset = random.Random(0).sample(range(len(data)), 200)
             data = [data[i] for i in subset]
@@ -201,7 +228,9 @@ def main() -> None:
     for flag in ("bench", "retriever-base", "retriever", "release", "out"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     parser.add_argument("--mm-base", type=Path)
-    parser.add_argument("--qwen-base", type=Path)
+    parser.add_argument("--qwen-base", type=Path, action="append", default=[])
+    parser.add_argument("--cards", default=f"qcards@{CARD_TOKENS}")
+    parser.add_argument("--routed-blend-weight", type=float, default=0.0)
     parser.add_argument("--mm", type=Path, nargs=2, metavar=("CHECKPOINT", "PREDICTIONS"))
     parser.add_argument(
         "--qwen", type=Path, nargs=2, action="append", default=[], metavar=("CHECKPOINT", "PREDICTIONS")

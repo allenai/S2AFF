@@ -800,7 +800,7 @@ class TableV21(Table):
         best = runner_up = None
         best_script = ""
         fallback_latin = fallback_same = None
-        best_same_score = -1.0
+        best_same_score = 0.0
         best_same_val = None
 
         for name, n_script, n_cjk, f_cjk, n_bg, n_stems in entries:
@@ -818,26 +818,27 @@ class TableV21(Table):
                 exact_dist = name.distinctive & q.tokens
                 stem_dist = (n_stems & q_stems) if n_stems and q_stems else frozenset()
                 if exact_dist or stem_dist:
-                    novel_hit = 0.0
-                    denom = 0.0
+                    # Exact integer weight units (100=1.0, 20=0.2, 85=0.85, 17=0.85*0.2) for hash-seed determinism.
+                    novel_hit = 0
+                    denom = 0
                     for t in name.distinctive:
-                        tw = 0.2 if t in head_toks else 1.0
+                        tw = 20 if t in head_toks else 100
                         denom += tw
                         if t in exact_dist:
                             novel_hit += tw
                         elif len(t) >= 6 and t[:6] in stem_dist:
-                            novel_hit += 0.85 * tw
+                            novel_hit += 17 if t in head_toks else 85
                     for t in name.generic:
-                        denom += 0.2
+                        denom += 20
                         if t in q.tokens:
-                            novel_hit += 0.2
-                    if novel_hit > 0.0 and denom > 0.0:
+                            novel_hit += 20
+                    if novel_hit > 0 and denom > 0:
                         has_novel = any(
                             (t not in head_toks) and (t in exact_dist or (len(t) >= 6 and t[:6] in stem_dist))
                             for t in name.distinctive
                         )
                         val = (2.2 if has_novel else 2.0) + novel_hit / denom
-                elif second < 2.0:
+                elif second < 2.0 or (is_nl_q and n_script == q_script):
                     if n_cjk and q_cjk and n_bg:
                         hit = len(n_bg & q_bg)
                         nlen = len(f_cjk.replace(" ", ""))
@@ -897,5 +898,6 @@ def parse_spec(spec: str) -> tuple[str, int]:
 def load_table(path: Path, spec: str = "qcards@64", only: Iterable[str] | None = None) -> tuple[Table, int]:
     """Construct the matching card table and token cap for a manifest card specification."""
     fmt, tokens = parse_spec(spec)
-    table = TableV21(path, only=only) if fmt == "qcards-v21" else Table(path, only=only)
+    cls = TableV21 if fmt == "qcards-v21" else Table
+    table = cls(path) if only is None else cls(path, only=only)
     return table, tokens

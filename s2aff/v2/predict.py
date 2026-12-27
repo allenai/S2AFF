@@ -77,21 +77,33 @@ def record(uid: str, pred: Prediction) -> Row:
     }
 
 
-def verify_merge(base: Path, checkpoint: Path, table: qcards.Table, data: list[Row]) -> Row:
+def verify_merge(
+    base: Path,
+    checkpoint: Path,
+    table: qcards.Table,
+    data: list[Row],
+    *,
+    card_tokens: int = CARD_TOKENS,
+) -> Row:
     """Compare two independently loaded fp16 readers on the same 200 t2_dev examples."""
     if len(data) != 200 or not torch.cuda.is_available():
         raise ValueError("Merge verification requires CUDA and exactly 200 rows")
     state = torch.load(checkpoint, weights_only=True, mmap=os.name != "nt", map_location="cpu")
-    if "adapter" not in state or sum(t.numel() for t in state["adapter"].values()) != 34_869_249:
-        raise ValueError("Expected a full rank-32 Qwen3-1.7B adapter")
+    if not isinstance(state, dict) or "adapter" not in state or not isinstance(state["adapter"], dict):
+        raise ValueError("Expected a LoRA adapter checkpoint")
+    adapter_params = sum(t.numel() for t in state["adapter"].values())
 
     def run(merge: bool) -> list[Prediction]:
-        scorer = load_scorer(QWEN, base, table, checkpoint, "cuda", merge=merge)
+        scorer = load_scorer(QWEN, base, table, checkpoint, "cuda", merge=merge, card_tokens=card_tokens)
         return list(predict(scorer, data))
 
     before = run(False)
     after = run(True)
-    return merge_parity(before, after) | {"seed": 0, "gpu": torch.cuda.get_device_name()}
+    return merge_parity(before, after) | {
+        "seed": 0,
+        "gpu": torch.cuda.get_device_name(),
+        "adapter_params": adapter_params,
+    }
 
 
 def merge_parity(before: list[Prediction], after: list[Prediction]) -> Row:
@@ -121,9 +133,12 @@ def run(args: argparse.Namespace) -> Row:
     """Write predictions for all four suites or a merge check, without tuning a threshold."""
     args.out.mkdir(parents=True, exist_ok=False)
     k = FAST_K if args.model == MMBERT else QWEN_K
+    cards_spec = getattr(args, "cards", None) or f"qcards@{CARD_TOKENS}"
+    _, card_tokens = qcards.parse_spec(cards_spec)
     report: Row = {
         "checkpoint": digest(args.checkpoint),
         "model": args.model,
+        "cards": cards_spec,
         "k": k,
         "device": args.device,
         "rich_sha256": digest(args.rich),
@@ -134,12 +149,12 @@ def run(args: argparse.Namespace) -> Row:
             raise ValueError("Use a Qwen adapter and CUDA for merge verification")
         path = args.lists / "t2_dev.jsonl"
         data = random.Random(0).sample(attach_lists(inputs(args.bench, "t2_dev"), path, k), 200)
-        table = qcards.Table(args.rich, only={c for r in data for c in r["candidates"]})
+        table, card_tokens = qcards.load_table(args.rich, cards_spec, only={c for r in data for c in r["candidates"]})
         report["lists_sha256"]["t2_dev"] = digest(path)
-        report.update(verify_merge(args.base, args.checkpoint, table, data))
+        report.update(verify_merge(args.base, args.checkpoint, table, data, card_tokens=card_tokens))
     else:
-        table = qcards.Table(args.rich)
-        scorer = load_scorer(args.model, args.base, table, args.checkpoint, args.device)
+        table, card_tokens = qcards.load_table(args.rich, cards_spec)
+        scorer = load_scorer(args.model, args.base, table, args.checkpoint, args.device, card_tokens=card_tokens)
         report["suites"] = {}
         for name in SUITES:
             path = args.lists / f"{name}.jsonl"
@@ -158,6 +173,7 @@ def main() -> None:
     for name in ("bench", "base", "checkpoint", "rich", "lists", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--model", choices=(MMBERT, QWEN), required=True)
+    parser.add_argument("--cards", default=f"qcards@{CARD_TOKENS}", help="Card spec (e.g. qcards@64 or qcards-v2.1@96)")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--verify-merge", action="store_true")
     report = run(parser.parse_args())

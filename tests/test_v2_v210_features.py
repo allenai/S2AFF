@@ -70,26 +70,31 @@ def test_qcards_v21_cjk_novel_tokens_and_order(tmp_path: Path) -> None:
 
 
 def test_bidir_qwen_attention_and_lora_rank64_merge() -> None:
+    torch.manual_seed(0)
     cfg = Qwen3Config(
         vocab_size=128,
-        hidden_size=64,
-        intermediate_size=128,
+        hidden_size=128,
+        intermediate_size=256,
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
     )
     enc = Qwen3Model(cfg)
-    reader = Reader(enc, 64, pad=0)
+    reader = Reader(enc, 128, pad=0)
     reader.bidir = True
     for layer in reader.encoder.layers:
         layer.self_attn.is_causal = False
 
-    # Rank-64 / alpha-128 LoRA applies and merges cleanly without mutating module globals
+    # Actual rank-64 / alpha-128 LoRA applies and merges cleanly without mutating module globals
     assert adapters.RANK == 32
-    adapters.apply(reader, rank=16, alpha=32, dropout=0.0)
-    for mod in reader.modules():
-        if isinstance(mod, adapters.LoRALinear):
-            torch.nn.init.normal_(mod.lora_B, std=0.02)
+    assert adapters.ALPHA == 64
+    adapters.apply(reader, rank=64, alpha=128, dropout=0.0)
+    assert adapters.RANK == 32
+    assert adapters.ALPHA == 64
+    lora_mods = [m for m in reader.modules() if isinstance(m, adapters.LoRALinear)]
+    assert lora_mods and all(m.lora_A.shape[0] == 64 and m.rank == 64 and m.alpha == 128 for m in lora_mods)
+    for mod in lora_mods:
+        torch.nn.init.normal_(mod.lora_B, std=0.01)
     reader.eval()
 
     ids1 = torch.tensor([[10, 20, 30, 40, 0, 0]])
@@ -111,6 +116,110 @@ def test_bidir_qwen_attention_and_lora_rank64_merge() -> None:
         adapters.merge(reader)
         out1_after = reader._run(_Tensors(ids1, mask, pos, True))
         assert torch.allclose(out1_before, out1_after, atol=1e-5)
+
+
+def test_qcards_v21_same_script_zero_score_fallback_limit(tmp_path: Path) -> None:
+    rich = tmp_path / "ror_rich.jsonl"
+    long_ru = "Федеральное государственное бюджетное учреждение длинное название организации без совпадения"
+    short_ru = "Короткое имя"
+    rows = [
+        {
+            "id": "https://ror.org/01ru00001",
+            "display": "Example Medical Center",
+            "names": [long_ru, short_ru, "Example Clinical Institute"],
+            "acronyms": [],
+            "city": "Moscow",
+            "admin1": "",
+            "cc": "RU",
+            "types": ["facility"],
+            "status": "active",
+            "parents": [],
+            "children": [],
+            "related": [],
+        }
+    ]
+    rich.write_text(json.dumps(rows[0], ensure_ascii=False) + "\n", encoding="utf-8")
+    table, _ = qcards.load_table(rich, "qcards-v2.1@96")
+    # Non-Latin query with zero overlap against Cyrillic aliases should pick short fallback (<=40 chars), not long_ru
+    b = table.body("https://ror.org/01ru00001", qcards.Query("Example Clinical Institute, АБВГД"))
+    assert short_ru in b
+    assert long_ru not in b
+
+
+def test_qwen3_4b_detection_and_validation_guards() -> None:
+    from s2aff.v2 import _packed
+
+    with torch.device("meta"):
+        enc_4b = Qwen3Model(
+            Qwen3Config(
+                vocab_size=128,
+                hidden_size=2560,
+                intermediate_size=9728,
+                num_hidden_layers=1,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+            )
+        )
+        enc_17b = Qwen3Model(
+            Qwen3Config(
+                vocab_size=128,
+                hidden_size=2048,
+                intermediate_size=6144,
+                num_hidden_layers=1,
+                num_attention_heads=16,
+                num_key_value_heads=8,
+                head_dim=128,
+            )
+        )
+    assert _packed._is_qwen3_4b(enc_4b) is True
+    assert _packed._is_qwen3_4b(enc_17b) is False
+
+    # Centralized blend validation rejects negative, >0.5, NaN, inf across cascade and export
+    for bad in (-0.1, 0.51, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="routed_blend_weight"):
+            cascade.validate_routed_blend_weight(bad)
+
+    # Strict model subpath validation rejects traversal, nested dirs, and Windows separators
+    for bad_base in ("../evil", "models/..", "models/a/b", "a\\b", "models/foo\\bar", "models/"):
+        with pytest.raises(ValueError):
+            export._qwen_base_paths(argparse.Namespace(qwen=[Path("q1.pt")], qwen_base=[bad_base]))
+
+
+def test_live_cascade_predict_matches_offline_blend() -> None:
+    c12 = [f"r{i}" for i in range(12)]
+    c8 = c12[:8]
+    p_fast = [0.40, 0.92, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01]  # uncertain (0.40 in (0.15, 0.85)) -> routes
+    p_q1 = [0.48, 0.45, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.80, 0.01, 0.01]
+    p_q2 = [0.46, 0.43, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.82, 0.01, 0.01]
+
+    class _Retr:
+        def search(self, texts, k, *, rr):
+            return [c12[:k] for _ in texts]
+
+    class _FixedScorer:
+        def __init__(self, probs):
+            self._probs = probs
+
+        def score(self, texts, lists):
+            return [self._probs[: len(lst)] for lst in lists]
+
+    pipe = cascade.Cascade(
+        _Retr(),
+        _FixedScorer(p_fast),
+        [_FixedScorer(p_q1), _FixedScorer(p_q2)],
+        preset="accurate",
+        routed_blend_weight=0.25,
+    )
+    (live,) = pipe.predict(["Some University"])
+    ref = cascade.offline(
+        "accurate",
+        cascade.Prediction(c8, p_fast),
+        [cascade.Prediction(c12, p_q1), cascade.Prediction(c12, p_q2)],
+        routed_blend_weight=0.25,
+    )
+    assert live == ref
+    assert live.answer == ["r1", "r9"]
 
 
 def test_routed_blend_offline_and_cascade() -> None:

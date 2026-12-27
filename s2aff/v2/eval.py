@@ -381,6 +381,7 @@ def readers(
     pareto: Sequence[str] | None,
     *,
     successors: Mapping[str, str] | None = None,
+    routed_blend_weight: float = 0.0,
 ) -> dict[str, Scores]:
     """Score individual readers, aligned two-seed ensembles and the four fixed presets."""
     scores: dict[str, Scores] = {}
@@ -406,7 +407,12 @@ def readers(
         fast, one, two = (vectors[k] for k in pareto)
         for preset in PRESETS:
             scores[preset] = accuracy(
-                gold, (offline(preset, f, [q, r]).answer for f, q, r in zip(fast, one, two, strict=True)), successors
+                gold,
+                (
+                    offline(preset, f, [q, r], routed_blend_weight=routed_blend_weight).answer
+                    for f, q, r in zip(fast, one, two, strict=True)
+                ),
+                successors,
             )
     return scores
 
@@ -458,8 +464,13 @@ def evaluate(args: argparse.Namespace) -> Row:
         "sha256": {},
         "suites": {},
     }
+    from .cascade import validate_routed_blend_weight
+
+    blend_w = validate_routed_blend_weight(getattr(args, "routed_blend_weight", 0.0))
     if args.successors:
         report["successors_sha256"] = digest(args.successors)
+    if blend_w > 0.0:
+        report["routed_blend_weight"] = blend_w
     if full is not None:
         report["s2_gap_full_sha256"] = digest(full)
     parts = (*SUITES, "s2_gap_full") if full is not None else SUITES
@@ -470,7 +481,9 @@ def evaluate(args: argparse.Namespace) -> Row:
         if args.retrieval:
             scores = {name: retrieval(data.gold, aligned(data.gold, path), successors) for name, path in files.items()}
         else:
-            scores = readers(data.gold, files, ensembles, args.pareto, successors=successors)
+            scores = readers(
+                data.gold, files, ensembles, args.pareto, successors=successors, routed_blend_weight=blend_w
+            )
         cells = summarize(data, scores, pairs, seeds)
         if part == "old_test":
             cells["micro"] = cells["all"]
@@ -492,6 +505,9 @@ def main() -> None:
     parser.add_argument("--ensemble", action="append", default=[], metavar="NAME=Q1,Q2")
     parser.add_argument("--seeds", action="append", default=[], metavar="NAME=S1,S2,S3")
     parser.add_argument("--pareto", nargs=3, metavar=("MM", "Q1", "Q2"))
+    parser.add_argument(
+        "--routed-blend-weight", type=float, default=0.0, help="Stage-1 mmBERT logit blend weight on routed rows"
+    )
     parser.add_argument("--retrieval", action="store_true")
     parser.add_argument("--successors", type=Path, help="Resolved ROR successor map for all metrics")
     parser.add_argument(

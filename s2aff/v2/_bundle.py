@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import CARD_TOKENS, TAU, qcards, shared_names
-from .cascade import FAST_K, QWEN_COUNTS, QWEN_K
+from .cascade import FAST_K, QWEN_COUNTS, QWEN_K, validate_routed_blend_weight
 from .io import Row, check_input, digest
 
 RETRIEVER_BASE = "models/specter3-base"
@@ -18,6 +18,17 @@ QWEN_BASE = "models/Qwen3-1.7B-Base"
 QWEN_WEIGHTS = ("qwen.pt", "qwen2.pt")
 LOCKED = {"tau": TAU, "cards": f"qcards@{CARD_TOKENS}", "retriever_precision": "fp32+bf16"}
 SUPPORTED_CARDS = ("qcards@64", "qcards-v2.1@96", "qcards-v21@96")
+SAFE_MODEL_DIR = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_model_subpath(raw: object) -> str:
+    """Validate a bundle model directory path of the form ``models/<safe_name>``."""
+    if not isinstance(raw, str) or not raw.startswith("models/"):
+        raise ValueError(f"Invalid model subpath: {raw!r}")
+    name = raw[len("models/") :]
+    if name in (".", "..") or not SAFE_MODEL_DIR.fullmatch(name):
+        raise ValueError(f"Invalid model directory name: {raw!r}")
+    return raw
 
 
 def _object(pairs: list[tuple[str, object]]) -> Row:
@@ -134,19 +145,9 @@ def verify(
     if raw_qwen_bases is None:
         qwen_bases = tuple(QWEN_BASE for _ in range(max(count, 2)))
     else:
-        if (
-            not isinstance(raw_qwen_bases, list)
-            or not (1 <= len(raw_qwen_bases) <= 2)
-            or any(
-                not isinstance(b, str)
-                or not b.startswith("models/")
-                or "/" in b[len("models/") :]
-                or not b[len("models/") :]
-                for b in raw_qwen_bases
-            )
-        ):
+        if not isinstance(raw_qwen_bases, list) or not (1 <= len(raw_qwen_bases) <= 2):
             raise ValueError("Invalid qwen_bases metadata")
-        qwen_bases = tuple(raw_qwen_bases)
+        qwen_bases = tuple(validate_model_subpath(b) for b in raw_qwen_bases)
     if count:
         if len(qwen_bases) < count:
             raise ValueError("Missing qwen_bases entry for preset")
@@ -158,9 +159,7 @@ def verify(
     for base in bases:
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
     temperatures = validate_temperatures(manifest.get("temperatures"), stages)
-    blend_w = manifest.get("routed_blend_weight", 0.0)
-    if type(blend_w) not in (int, float) or not math.isfinite(blend_w) or not (0.0 <= blend_w <= 0.5):
-        raise ValueError("Invalid routed_blend_weight")
+    blend_w = validate_routed_blend_weight(manifest.get("routed_blend_weight", 0.0))
 
     files = manifest.get("files", {})
     has_guard = "shared_name_guard" in manifest
