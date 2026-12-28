@@ -16,11 +16,19 @@ DROPOUT = 0.05
 
 
 class LoRALinear(nn.Module):
-    """Frozen linear layer and its LoRA update used in Qwen3 training."""
+    """Frozen linear layer and its LoRA update used in Qwen3 training and shared-base serving."""
 
-    def __init__(self, base: nn.Linear, *, rank: int = RANK, alpha: float = ALPHA, dropout: float = DROPOUT) -> None:
+    def __init__(
+        self,
+        base: nn.Linear,
+        *,
+        rank: int = RANK,
+        alpha: float = ALPHA,
+        dropout: float = DROPOUT,
+        allow_fp16: bool = False,
+    ) -> None:
         super().__init__()
-        if base.weight.dtype != torch.float32:
+        if base.weight.dtype != torch.float32 and not (allow_fp16 and base.weight.dtype == torch.float16):
             raise ValueError("Apply LoRA to the fp32 base before serving conversion")
         self.base = base.requires_grad_(False)
         self.rank = rank
@@ -28,15 +36,28 @@ class LoRALinear(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.lora_A = nn.Parameter(base.weight.new_empty(rank, base.in_features))
         self.lora_B = nn.Parameter(base.weight.new_zeros(base.out_features, rank))
+        self._folded_scale = False
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def fold_scale(self) -> None:
+        """Fold ``alpha / rank`` into ``lora_B`` for eval-only serving to avoid a per-layer mul kernel."""
+        if not self._folded_scale:
+            with torch.no_grad():
+                self.lora_B.mul_(self.alpha / self.rank)
+            self._folded_scale = True
 
     def forward(self, x: Tensor) -> Tensor:
         """Preserve the base bias exactly once."""
+        if not self.training:
+            update = F.linear(F.linear(x, self.lora_A), self.lora_B)
+            return self.base(x) + (update if self._folded_scale else update * (self.alpha / self.rank))
         return self.base(x) + F.linear(F.linear(self.dropout(x), self.lora_A), self.lora_B) * (self.alpha / self.rank)
 
     @torch.no_grad()
     def merge(self) -> nn.Linear:
         """Fold the update before decreasing serving precision, even under autocast."""
+        if self._folded_scale:
+            raise ValueError("Cannot merge LoRA weights after fold_scale()")
         if any(p.dtype != torch.float32 for p in self.parameters()):
             raise ValueError("Merging requires fp32 base and adapter weights")
         with torch.autocast("cuda" if self.base.weight.is_cuda else "cpu", enabled=False):

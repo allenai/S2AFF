@@ -382,6 +382,158 @@ class Reader(nn.Module):
             reader.load_state_dict(state["model"])
         return reader.eval(), builder
 
+    @classmethod
+    def load_shared(
+        cls,
+        base: Path,
+        base_weights: Path,
+        table: qcards.Table,
+        checkpoints: Sequence[Path],
+        device: str,
+        *,
+        fp16: bool = True,
+        card_tokens: int = CARD_TOKENS,
+    ) -> list[tuple[Reader, Builder]]:
+        """Load one shared frozen Qwen base encoder and wrap distinct unmerged LoRA readers around it."""
+        if not checkpoints:
+            return []
+        from .io import digest
+
+        tok = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
+        cfg = AutoConfig.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
+        if cfg.model_type != "qwen3":
+            raise ValueError("Shared reader base requires Qwen3 architecture")
+        cfg.use_cache = False
+        base_cfg_sha = digest(base / "config.json")
+
+        base_state = torch.load(base_weights, weights_only=True, map_location="cpu", mmap=os.name != "nt")
+        if (
+            not isinstance(base_state, dict)
+            or base_state.keys() & {"config", "encoder"} != {"config", "encoder"}
+            or not isinstance(base_state["config"], dict)
+            or not isinstance(base_state["encoder"], dict)
+        ):
+            del base_state
+            raise ValueError(f"Expected shared Qwen base checkpoint: {base_weights}")
+        if base_state["config"].get("base_config_sha256") != base_cfg_sha:
+            del base_state
+            raise ValueError(f"Shared base configuration mismatch: {base_weights}")
+
+        target_dtype = torch.float16 if fp16 else torch.float32
+        with torch.device("meta"):
+            base_encoder = AutoModel.from_config(cfg, attn_implementation="sdpa")
+        base_encoder.load_state_dict(base_state["encoder"], strict=True, assign=True)
+        del base_state
+        # Re-materialize non-persistent rotary_emb buffers (inv_freq) off meta device cleanly
+        base_encoder.rotary_emb = type(base_encoder.rotary_emb)(config=cfg, device=device)
+        base_encoder = base_encoder.to(device=device, dtype=target_dtype).eval().requires_grad_(False)
+
+        expected_cards = getattr(table, "card_format", "qcards")
+        loaded: list[tuple[Reader, Builder]] = []
+        for ckpt in checkpoints:
+            state = torch.load(ckpt, weights_only=True, map_location="cpu", mmap=os.name != "nt")
+            if not isinstance(state, dict) or "adapter" not in state or not isinstance(state.get("config"), dict):
+                del state
+                raise ValueError(f"Expected Qwen LoRA adapter checkpoint: {ckpt}")
+            config = state["config"]
+            bidir = bool(config.get("bidir", False))
+            got_cards = "qcards-v21" if config.get("cards") == "qcards-v2.1" else config.get("cards")
+            expected = {
+                "model": QWEN,
+                "readout": "card" if bidir else "slots",
+                "card_tokens": card_tokens,
+            }
+            if got_cards != expected_cards or any(config.get(k) != v for k, v in expected.items()):
+                del state
+                raise ValueError(f"Incompatible shared Qwen adapter checkpoint: {ckpt}")
+            if "base_config_sha256" in config and config["base_config_sha256"] != base_cfg_sha:
+                del state
+                raise ValueError(f"Adapter backbone configuration mismatch: {ckpt}")
+            rank = config.get("adapter_rank")
+            alpha = config.get("adapter_alpha")
+            dropout = config.get("adapter_dropout")
+            if (
+                config.get("adapter") != "lora"
+                or type(rank) is not int
+                or rank <= 0
+                or type(alpha) not in (int, float)
+                or alpha <= 0
+                or type(dropout) not in (int, float)
+                or not (0 <= dropout < 1)
+            ):
+                del state
+                raise ValueError(f"Unexpected Qwen LoRA recipe: {ckpt}")
+
+            builder = Builder(QWEN, tok, table, card_tokens=card_tokens, bidir=bidir)
+            with torch.device("meta"):
+                shell = AutoModel.from_config(cfg, attn_implementation="sdpa")
+            shell.embed_tokens = base_encoder.embed_tokens
+            shell.rotary_emb = base_encoder.rotary_emb
+            for s_layer, b_layer in zip(shell.layers, base_encoder.layers, strict=True):
+                s_layer.input_layernorm = b_layer.input_layernorm
+                s_layer.post_attention_layernorm = b_layer.post_attention_layernorm
+                s_layer.self_attn.q_norm = b_layer.self_attn.q_norm
+                s_layer.self_attn.k_norm = b_layer.self_attn.k_norm
+                s_layer.self_attn.is_causal = not bidir
+                for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    setattr(
+                        s_layer.self_attn,
+                        name,
+                        adapters.LoRALinear(
+                            getattr(b_layer.self_attn, name),
+                            rank=rank,
+                            alpha=alpha,
+                            dropout=0.0,
+                            allow_fp16=fp16,
+                        ),
+                    )
+                for name in ("gate_proj", "up_proj", "down_proj"):
+                    setattr(
+                        s_layer.mlp,
+                        name,
+                        adapters.LoRALinear(
+                            getattr(b_layer.mlp, name),
+                            rank=rank,
+                            alpha=alpha,
+                            dropout=0.0,
+                            allow_fp16=fp16,
+                        ),
+                    )
+            shell.norm.weight = nn.Parameter(
+                torch.empty_like(base_encoder.norm.weight, device=device, dtype=target_dtype), requires_grad=True
+            )
+
+            reader = cls(shell, cfg.hidden_size, builder.pad)
+            reader.head.to(device=device, dtype=torch.float32)
+            reader.amp_dtype = torch.bfloat16
+            reader.bidir = bidir
+
+            raw_adapter = state["adapter"]
+            expected_trainable = adapters.trainable_state(reader)
+            if expected_trainable.keys() != raw_adapter.keys() or not any(
+                key.endswith(".lora_A") for key in expected_trainable
+            ):
+                del state
+                raise ValueError(f"Adapter keys differ from shared reader: {ckpt}")
+            cast_adapter: dict[str, Tensor] = {}
+            for key, tensor in raw_adapter.items():
+                if tensor.shape != expected_trainable[key].shape or tensor.dtype not in (torch.float32, torch.float16):
+                    del state
+                    raise ValueError(f"Incompatible shared adapter tensor {key}: {ckpt}")
+                dst_dtype = torch.float32 if key.startswith("head.") else target_dtype
+                cast_adapter[key] = tensor.to(device=device, dtype=dst_dtype)
+            reader.load_state_dict(cast_adapter, strict=False)
+            del state, cast_adapter
+
+            for mod in reader.modules():
+                if isinstance(mod, adapters.LoRALinear):
+                    mod.fold_scale()
+            reader.requires_grad_(False).eval()
+            if any(p.is_meta for p in reader.parameters()) or any(b.is_meta for b in reader.buffers()):
+                raise RuntimeError(f"Uninitialized meta tensor in shared reader: {ckpt}")
+            loaded.append((reader, builder))
+        return loaded
+
 
 class Scorer:
     """Batch a reader by padded token count and restore the original row order."""

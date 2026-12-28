@@ -380,6 +380,32 @@ class PackedIndex:
         if not 1 < len(self.prefix) < 64:
             raise Unsupported("Unexpected instruction prefix")
         self.half = index.matrix.to(torch.bfloat16)
+        self._offloaded: list[tuple[nn.Linear, Tensor]] = []
+
+    def offload_projections(self) -> int:
+        """Move unused fp32 projection masters off GPU after bf16 packing (saves ~1.64 GiB)."""
+        if self._offloaded:
+            return len(self._offloaded)
+        encoder: Any = self.encoder
+        moved: list[tuple[nn.Linear, Tensor]] = []
+        for layer in encoder.layers:
+            attn, mlp = layer.self_attn, layer.mlp
+            for mod in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj):
+                lin = _linear(mod)
+                if lin.weight.is_cuda:
+                    lin.weight.data = lin.weight.data.to("cpu")
+                    moved.append((lin, lin.weight.data))
+        self._offloaded = moved
+        return len(moved)
+
+    def restore_projections(self) -> None:
+        """Restore offloaded fp32 projection masters back to GPU before retiring the packed path."""
+        if not self._offloaded:
+            return
+        for lin, _ in self._offloaded:
+            if lin.weight.device != self.device:
+                lin.weight.data = lin.weight.data.to(self.device)
+        self._offloaded = []
 
     def forward(self, ids: Tensor, pos: Tensor, cu_q: Tensor, cu_k: Tensor, index: Tensor, ends: Tensor) -> Tensor:
         """Normalized fp32 vectors of the last token of each suffix row."""
@@ -469,6 +495,7 @@ def _invalidate(index: weakref.ref[Index]) -> Callable[..., None]:
             _LOG.warning("Retriever weights changed, using the exact v2.0.1 path")
             if owner._packed.graph is not None:
                 owner._packed.graph.close()
+            owner._packed.restore_projections()
             owner._packed = None
 
     return hook
@@ -546,11 +573,14 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
     fused: list[_fixed.FusedQwen | None] = []
     failure: str | None = None
     try:
+        from .adapters import LoRALinear
+
         for reader in qwen:
             problem = _fixed.fusable(reader.reader.encoder)
             if problem is not None:
-                if _is_qwen3_4b(reader.reader.encoder):
-                    _LOG.info("Using reference CUDA Qwen3-4B path alongside packed retriever/mmBERT")
+                has_lora = any(isinstance(m, LoRALinear) for m in reader.reader.encoder.modules())
+                if _is_qwen3_4b(reader.reader.encoder) or has_lora:
+                    _LOG.info("Using reference CUDA Qwen path alongside packed retriever/mmBERT")
                 else:
                     raise Unsupported(problem)
         packed_index = PackedIndex(index)
@@ -574,6 +604,8 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
         _LOG.warning("Using the exact v2.0.1 path: %s", failure)
         return False
     assert packed_index is not None and packed_reader is not None
+    # Release unused fp32 retriever projections (~1.64 GiB) now that bf16 packed warm-up succeeded.
+    packed_index.offload_projections()
     # Fusion frees each Qwen layer's original projection storage. Return those cached
     # blocks to the driver, or they fragment the allocator and raise peak reserved
     # memory by about 1 GiB with Balanced.

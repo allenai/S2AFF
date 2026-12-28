@@ -103,10 +103,28 @@ class S2AFFV2:
         mm = load_scorer(
             MMBERT, root / _bundle.MM_BASE, table, root / "mmbert.pt", device, live=True, card_tokens=card_tokens
         )
-        qwen = [
-            load_scorer(QWEN, root / qb, table, root / name, device, live=True, card_tokens=card_tokens)
-            for name, qb in zip(_bundle.QWEN_WEIGHTS[: QWEN_COUNTS[preset]], bundle.qwen_bases, strict=False)
-        ]
+        n_qwen = QWEN_COUNTS[preset]
+        if n_qwen and bundle.shared_qwen_base is not None:
+            from .reader import Reader, Scorer
+
+            cuda = kind == "cuda"
+            qbase = root / bundle.qwen_bases[0]
+            pairs = Reader.load_shared(
+                qbase,
+                root / bundle.shared_qwen_base,
+                table,
+                [root / name for name in _bundle.QWEN_WEIGHTS[:n_qwen]],
+                device,
+                fp16=cuda,
+                card_tokens=card_tokens,
+            )
+            budget, size = (1024, 8) if cuda else (16384, 64)
+            qwen = [Scorer(r, b, device, fp16=cuda, budget=budget, size=size) for r, b in pairs]
+        else:
+            qwen = [
+                load_scorer(QWEN, root / qb, table, root / name, device, live=True, card_tokens=card_tokens)
+                for name, qb in zip(_bundle.QWEN_WEIGHTS[:n_qwen], bundle.qwen_bases, strict=False)
+            ]
         pipeline = Cascade(
             index,
             mm,

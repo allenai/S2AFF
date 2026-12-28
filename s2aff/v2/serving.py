@@ -341,7 +341,9 @@ def _for_stage(stage: Index | Scorer, arenas: _Arenas | None = None) -> _Encoder
     if isinstance(encoder, transformers.Qwen3Model):
         if encoder.config.use_cache or encoder.has_sliding_layers or encoder.config.rope_scaling:
             return None
-        if any(isinstance(layer, LoRALinear) for layer in encoder.modules()):
+        if any(
+            isinstance(layer, LoRALinear) and (layer.training or layer.dropout.p != 0.0) for layer in encoder.modules()
+        ):
             return None
         shapes = _QUERIES if retrieval else _QWEN
     elif isinstance(encoder, transformers.ModernBertModel) and not retrieval:

@@ -283,6 +283,7 @@ def test_cuda_bidir_qwen_graph_and_retriever_bf16_guard() -> None:
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
+        use_cache=False,
     )
     enc = Qwen3Model(cfg).cuda().half().eval()
     for layer in enc.layers:
@@ -519,3 +520,208 @@ def test_export_v210_cards_bidir_heterogeneous_bases_and_blend(
         assert not model._pipeline.qwen[0].same_inputs(model._pipeline.qwen[1])
         res = model.predict(TEXTS[0])
         assert res.preset == "accurate"
+
+
+def test_shared_qwen_base_export_serving_and_pointer_sharing(
+    bundle: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    models = tmp_path / "models"
+    shutil.copytree(bundle / "models", models)
+    rich = bundle / "registry/ror_rich.jsonl"
+    table, card_tokens = qcards.load_table(rich, "qcards-v2.1@96")
+
+    mm_reader, _ = Reader.load("base", models / "mmBERT-base", table, card_tokens=card_tokens)
+    mm_ckpt = tmp_path / "mm_v21.pt"
+    torch.save(
+        {
+            "config": {
+                "model": "base",
+                "readout": "card",
+                "cards": "qcards-v21",
+                "card_tokens": 96,
+                "clean_provenance": True,
+            },
+            "model": mm_reader.state_dict(),
+        },
+        mm_ckpt,
+    )
+
+    torch.manual_seed(7)
+    # Qwen #1: Bidirectional rank-8 on shared base
+    q1_reader, _ = Reader.load(QWEN, models / "Qwen3-1.7B-Base", table, card_tokens=card_tokens)
+    q1_reader.bidir = True
+    for layer in q1_reader.encoder.layers:
+        layer.self_attn.is_causal = False
+    adapters.apply(q1_reader, rank=8, alpha=16, dropout=0.0)
+    for mod in q1_reader.modules():
+        if isinstance(mod, adapters.LoRALinear):
+            torch.nn.init.normal_(mod.lora_B, std=0.01)
+    q1_ckpt = tmp_path / "q1_bi.pt"
+    torch.save(
+        {
+            "config": {
+                "model": QWEN,
+                "readout": "card",
+                "bidir": True,
+                "cards": "qcards-v21",
+                "card_tokens": 96,
+                "adapter": "lora",
+                "adapter_rank": 8,
+                "adapter_alpha": 16,
+                "adapter_dropout": 0.0,
+                "clean_provenance": True,
+            },
+            "adapter": adapters.trainable_state(q1_reader),
+        },
+        q1_ckpt,
+    )
+
+    # Qwen #2: Causal rank-4 on the EXACT same base
+    q2_reader, _ = Reader.load(QWEN, models / "Qwen3-1.7B-Base", table, card_tokens=card_tokens)
+    adapters.apply(q2_reader, rank=4, alpha=8, dropout=0.0)
+    for mod in q2_reader.modules():
+        if isinstance(mod, adapters.LoRALinear):
+            torch.nn.init.normal_(mod.lora_B, std=0.01)
+    q2_ckpt = tmp_path / "q2_ca.pt"
+    torch.save(
+        {
+            "config": {
+                "model": QWEN,
+                "readout": "slots",
+                "cards": "qcards-v21",
+                "card_tokens": 96,
+                "adapter": "lora",
+                "adapter_rank": 4,
+                "adapter_alpha": 8,
+                "adapter_dropout": 0.0,
+                "clean_provenance": True,
+            },
+            "adapter": adapters.trainable_state(q2_reader),
+        },
+        q2_ckpt,
+    )
+
+    monkeypatch.setattr(
+        export,
+        "fp16_qwen",
+        lambda base, tbl, ckpt, dev, *, merge, card_tokens=64: Scorer(
+            *Reader.load(QWEN, base, tbl, ckpt, merge=merge, card_tokens=card_tokens),
+            dev,
+            fp16=False,
+            budget=1024,
+            size=8,
+        ),
+    )
+
+    bench = tmp_path / "bench"
+    (bench / "v2/data").mkdir(parents=True)
+    write_rows(bench / "v2/data/t2_dev.jsonl", ({"id": f"t{i}", "string": f"{TEXTS[i % 3]} {i}"} for i in range(3278)))
+    (bench / "sources/ror").mkdir(parents=True)
+    shutil.copyfile(bundle.parent / f"{VERSION}-ror-data.json", bench / f"sources/ror/{VERSION}-ror-data.json")
+    (bench / "analysis/convention").mkdir(parents=True)
+    (bench / "analysis/convention/company_main.tsv").write_text("# no company overrides\n", encoding="utf-8")
+
+    temps = tmp_path / "temps.json"
+    temps.write_text(json.dumps({"mmbert": 1.0, "qwen": 1.0, "qwen_pair": 1.0}), encoding="utf-8")
+    out_dir = tmp_path / "bundle_shared"
+
+    args = argparse.Namespace(
+        models=models,
+        retriever=bundle / "retriever.pt",
+        retriever_sha256=digest(bundle / "retriever.pt"),
+        release=bundle / "registry",
+        mm=mm_ckpt,
+        qwen=[q1_ckpt, q2_ckpt],
+        temperatures=temps,
+        bench=bench,
+        device="cpu",
+        amp=True,
+        cards="qcards-v2.1@96",
+        qwen_base=["Qwen3-1.7B-Base"],
+        shared_qwen_base=True,
+        routed_blend_weight=0.0,
+        routing_sharpen=1.4,
+        version="2.1.0",
+        out=out_dir,
+    )
+    export.run(args)
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["shared_qwen_base"] == "qwen_base.pt"
+    assert (out_dir / "qwen_base.pt").is_file()
+
+    with S2AFFV2.from_pretrained(out_dir, preset="accurate", cuda_graphs=False, device="cpu") as model:
+        assert model._pipeline is not None
+        r0, r1 = model._pipeline.qwen[0].reader, model._pipeline.qwen[1].reader
+        # Frozen base tensors share exact memory pointers!
+        assert r0.encoder.embed_tokens.weight.data_ptr() == r1.encoder.embed_tokens.weight.data_ptr()
+        assert (
+            r0.encoder.layers[0].self_attn.q_proj.base.weight.data_ptr()
+            == r1.encoder.layers[0].self_attn.q_proj.base.weight.data_ptr()
+        )
+        # Distinct adapters, attention causal flags, final norms, and heads!
+        assert r0.bidir is True and r1.bidir is False
+        assert r0.encoder.layers[0].self_attn.is_causal is False
+        assert r1.encoder.layers[0].self_attn.is_causal is True
+        assert r0.encoder.layers[0].self_attn.q_proj.rank == 8
+        assert r1.encoder.layers[0].self_attn.q_proj.rank == 4
+        assert r0.encoder.layers[0].self_attn.q_proj._folded_scale is True
+        assert r0.encoder.norm.weight.data_ptr() != r1.encoder.norm.weight.data_ptr()
+        assert r0.head.weight.data_ptr() != r1.head.weight.data_ptr()
+        res = model.predict(TEXTS[0])
+        assert res.preset == "accurate"
+
+    # Balanced preset loads only 1 adapter cleanly on the same shared bundle
+    with S2AFFV2.from_pretrained(out_dir, preset="balanced", cuda_graphs=False, device="cpu") as bal:
+        assert bal.predict(TEXTS[0]).preset == "balanced"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for shared LoRA graph & offload test")
+def test_cuda_shared_lora_graphs_and_offload_restore() -> None:
+    from s2aff.v2 import _packed, serving
+
+    torch.manual_seed(0)
+    cfg = Qwen3Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        use_cache=False,
+    )
+    enc = Qwen3Model(cfg)
+    reader = Reader(enc, 64, pad=0)
+    reader.bidir = True
+    for layer in reader.encoder.layers:
+        layer.self_attn.is_causal = False
+    adapters.apply(reader, rank=8, alpha=16, dropout=0.0)
+    for mod in reader.modules():
+        if isinstance(mod, adapters.LoRALinear):
+            torch.nn.init.normal_(mod.lora_B, std=0.01)
+            mod.fold_scale()
+    reader.eval()
+
+    class _DummyBuilder:
+        model = QWEN
+        pad = 0
+
+    scorer = Scorer(reader, _DummyBuilder(), "cuda", fp16=True, budget=1024, size=8)  # type: ignore[arg-type]
+    # Eval-mode LoRALinear with dropout=0.0 must be accepted for CUDA graph capture!
+    graphs = serving._for_stage(scorer)
+    assert graphs is not None
+    graphs.close()
+
+    # Verify PackedIndex offload_projections & restore_projections move fp32 masters off/on GPU cleanly
+    enc_fp32 = Qwen3Model(cfg).cuda().eval()
+    dummy = object.__new__(_packed.PackedIndex)
+    dummy.encoder = enc_fp32
+    dummy.device = torch.device("cuda", torch.cuda.current_device())
+    dummy._offloaded = []
+    moved = dummy.offload_projections()
+    assert moved == 14  # 2 layers * 7 projections
+    assert enc_fp32.layers[0].self_attn.q_proj.weight.device.type == "cpu"
+    assert enc_fp32.embed_tokens.weight.is_cuda
+    dummy.restore_projections()
+    assert enc_fp32.layers[0].self_attn.q_proj.weight.is_cuda

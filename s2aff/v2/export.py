@@ -19,7 +19,7 @@ from .eval import inputs
 from .io import Row, check_input, digest
 from .lists import load_index
 from .predict import fp16_qwen, merge_parity, predict
-from .reader import MMBERT, QWEN, Reader
+from .reader import MMBERT, QWEN, Reader, Scorer
 
 # All serving weights are in the three or four top-level checkpoints. In particular,
 # the original Qwen backbone is needed only on the machine performing the merge.
@@ -132,6 +132,117 @@ def _qwen_base_paths(args: argparse.Namespace) -> list[str]:
     return normalized
 
 
+def _export_shared_base(source: Path, dest: Path) -> None:
+    """Save a single frozen fp16 Qwen encoder for shared-backbone LoRA serving."""
+    from transformers import AutoConfig, AutoModel
+
+    cfg = AutoConfig.from_pretrained(str(source), local_files_only=True, trust_remote_code=False)
+    if cfg.model_type != "qwen3":
+        raise ValueError(f"Expected a Qwen3 base for shared export: {source}")
+    cfg.use_cache = False
+    encoder = AutoModel.from_pretrained(
+        str(source),
+        config=cfg,
+        local_files_only=True,
+        trust_remote_code=False,
+        dtype=torch.float16,
+        attn_implementation="sdpa",
+    )
+    if not all(torch.isfinite(p).all().item() for p in encoder.parameters()):
+        raise ValueError(f"Nonfinite shared base weights: {source}")
+    plain = {
+        "model": QWEN,
+        "base_config_sha256": digest(source / "config.json"),
+    }
+    with dest.open("xb") as stream:
+        torch.save({"config": plain, "encoder": encoder.state_dict()}, stream)
+
+
+def _export_shared_adapter(base: Path, checkpoint: Path, dest: Path) -> None:
+    """Save a compact fp16 LoRA adapter (+ fp32 classification head) referencing ``qwen_base.pt``."""
+    config = _checkpoint(checkpoint, base, adapter=True)
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=os.name != "nt")
+    adapter = state["adapter"]
+    compact: dict[str, torch.Tensor] = {}
+    for key, tensor in adapter.items():
+        cast_t = tensor.float() if key.startswith("head.") else tensor.half()
+        if not torch.isfinite(cast_t).all().item():
+            raise ValueError(f"Nonfinite adapter tensor {key}: {checkpoint}")
+        compact[key] = cast_t
+    plain = {
+        key: config[key]
+        for key in (
+            "model",
+            "readout",
+            "cards",
+            "card_tokens",
+            "adapter",
+            "adapter_rank",
+            "adapter_alpha",
+            "adapter_dropout",
+        )
+    }
+    plain["base_config_sha256"] = digest(base / "config.json")
+    if config.get("bidir"):
+        plain["bidir"] = True
+    with dest.open("xb") as stream:
+        torch.save({"config": plain, "adapter": compact}, stream)
+
+
+def _readers_shared(
+    args: argparse.Namespace, root: Path, table: qcards.Table, data: list[Row], qwen_bases: list[str], card_tokens: int
+) -> Row:
+    """Export one shared fp16 Qwen base + compact adapters, verifying 0/200 parity vs fp32-merged fp16."""
+    if len(set(qwen_bases)) != 1:
+        raise ValueError("--shared-qwen-base requires identical --qwen-base across all Qwen adapters")
+    hashes = [digest(p) for p in args.qwen]
+    if len(set(hashes)) != len(hashes):
+        raise ValueError("Expected distinct Qwen adapters")
+    qbase = qwen_bases[0]
+    source = args.models / Path(qbase).name
+    base_dest = root / _bundle.SHARED_QWEN_BASE_WEIGHTS
+    _export_shared_base(source, base_dest)
+
+    adapter_dests: list[Path] = []
+    originals: list[list[Prediction]] = []
+    for name, adapter, sha in zip(_bundle.QWEN_WEIGHTS[: len(hashes)], args.qwen, hashes, strict=True):
+        dest = root / name
+        _export_shared_adapter(source, adapter, dest)
+        adapter_dests.append(dest)
+        originals.append(
+            list(predict(fp16_qwen(source, table, adapter, args.device, merge=True, card_tokens=card_tokens), data))
+        )
+        if digest(adapter) != sha:
+            raise ValueError("Qwen adapter changed during export")
+
+    cuda = args.device == "cuda"
+    pairs = Reader.load_shared(
+        root / qbase,
+        base_dest,
+        table,
+        adapter_dests,
+        args.device,
+        fp16=cuda,
+        card_tokens=card_tokens,
+    )
+    checks: Row = {}
+    shared_preds: list[list[Prediction]] = []
+    for name, sha, before, (reader, builder) in zip(
+        _bundle.QWEN_WEIGHTS[: len(hashes)], hashes, originals, pairs, strict=True
+    ):
+        scorer = Scorer(reader, builder, args.device, fp16=cuda, budget=1024, size=8)
+        after = list(predict(scorer, data))
+        checks[name] = _require_parity(name, before, after) | {"adapter_sha256": sha, "shared_base": True}
+        shared_preds.append(after)
+    if len(hashes) == 2:
+        checks["qwen_pair"] = _require_parity(
+            "qwen_pair",
+            [average(rows) for rows in zip(*originals, strict=True)],
+            [average(rows) for rows in zip(*shared_preds, strict=True)],
+        )
+    return checks
+
+
 def _readers(
     args: argparse.Namespace, root: Path, table: qcards.Table, data: list[Row], qwen_bases: list[str], card_tokens: int
 ) -> Row:
@@ -204,7 +315,11 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     table, card_tokens = qcards.load_table(registry / "ror_rich.jsonl", cards_spec)
     Reader.load(MMBERT, root / _bundle.MM_BASE, table, mm, card_tokens=card_tokens)
     data = _sample(root, args.bench, table, args.device, release["indexed"])
-    checks = _readers(args, root, table, data, qwen_bases, card_tokens)
+    shared_base = bool(getattr(args, "shared_qwen_base", False))
+    if shared_base:
+        checks = _readers_shared(args, root, table, data, qwen_bases, card_tokens)
+    else:
+        checks = _readers(args, root, table, data, qwen_bases, card_tokens)
     verification = {
         "suite": "t2_dev",
         "seed": 0,
@@ -228,6 +343,8 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     }
     if any(b != _bundle.QWEN_BASE for b in qwen_bases):
         manifest["qwen_bases"] = qwen_bases
+    if shared_base:
+        manifest["shared_qwen_base"] = _bundle.SHARED_QWEN_BASE_WEIGHTS
     if blend_w > 0.0:
         manifest["routed_blend_weight"] = blend_w
     if routing_a != 1.0:
@@ -282,6 +399,11 @@ def main() -> None:
         action="append",
         default=None,
         help="Qwen base dir name under --models, repeat for heterogeneous pair",
+    )
+    parser.add_argument(
+        "--shared-qwen-base",
+        action="store_true",
+        help="Export one shared fp16 qwen_base.pt + compact unmerged LoRA adapters (saves ~7.1 GiB VRAM & disk)",
     )
     parser.add_argument(
         "--routed-blend-weight", type=float, default=0.0, help="Stage-1 mmBERT logit blend weight on routed rows"

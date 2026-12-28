@@ -16,6 +16,7 @@ RETRIEVER_BASE = "models/specter3-base"
 MM_BASE = "models/mmBERT-base"
 QWEN_BASE = "models/Qwen3-1.7B-Base"
 QWEN_WEIGHTS = ("qwen.pt", "qwen2.pt")
+SHARED_QWEN_BASE_WEIGHTS = "qwen_base.pt"
 LOCKED = {"tau": TAU, "cards": f"qcards@{CARD_TOKENS}", "retriever_precision": "fp32+bf16"}
 SUPPORTED_CARDS = ("qcards@64", "qcards-v2.1@96", "qcards-v21@96")
 SAFE_MODEL_DIR = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -95,6 +96,7 @@ class Bundle:
     cards: str = f"qcards@{CARD_TOKENS}"
     card_tokens: int = CARD_TOKENS
     qwen_bases: tuple[str, ...] = (QWEN_BASE, QWEN_BASE)
+    shared_qwen_base: str | None = None
     routed_blend_weight: float = 0.0
     routing_sharpen: float = 1.0
 
@@ -149,10 +151,18 @@ def verify(
         if not isinstance(raw_qwen_bases, list) or not (1 <= len(raw_qwen_bases) <= 2):
             raise ValueError("Invalid qwen_bases metadata")
         qwen_bases = tuple(validate_model_subpath(b) for b in raw_qwen_bases)
+    shared_qwen_base = manifest.get("shared_qwen_base")
+    if shared_qwen_base is not None:
+        if shared_qwen_base != SHARED_QWEN_BASE_WEIGHTS:
+            raise ValueError(f"Invalid shared_qwen_base: {shared_qwen_base!r}")
+        if count and len(set(qwen_bases[:count])) != 1:
+            raise ValueError("shared_qwen_base requires identical qwen_bases for all loaded Qwen readers")
     if count:
         if len(qwen_bases) < count:
             raise ValueError("Missing qwen_bases entry for preset")
         required.update(QWEN_WEIGHTS[:count])
+        if shared_qwen_base is not None:
+            required.add(shared_qwen_base)
         for qb in qwen_bases[:count]:
             if qb not in bases:
                 bases.append(qb)
@@ -198,6 +208,7 @@ def verify(
         cards=cards_spec,
         card_tokens=card_tokens,
         qwen_bases=qwen_bases,
+        shared_qwen_base=shared_qwen_base,
         routed_blend_weight=float(blend_w),
         routing_sharpen=float(routing_a),
     )
