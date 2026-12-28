@@ -133,6 +133,7 @@ class S2AFFV2:
             rr=True,
             routed_blend_weight=bundle.routed_blend_weight,
             routing_sharpen=bundle.routing_sharpen,
+            second_reader_band=bundle.second_reader_band,
         )
         if kind == "cuda":
             _packed.enable(index, mm, qwen)

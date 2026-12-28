@@ -25,31 +25,44 @@ else:
 
 
 @triton.jit
-def _norm(X, INV, WEIGHT, OUT, D: tl.constexpr, RETRIEVAL: tl.constexpr):
+def _norm(X, INV, WEIGHT, OUT, D: tl.constexpr, BLOCK: tl.constexpr, RETRIEVAL: tl.constexpr):
     row = tl.program_id(0)
-    i = tl.arange(0, D)
-    x = tl.load(X + row * D + i).to(tl.float32)
+    i = tl.arange(0, BLOCK)
+    keep = i < D
+    x = tl.load(X + row * D + i, mask=keep, other=0.0).to(tl.float32)
     r = tl.load(INV + row)
-    w = tl.load(WEIGHT + i)
+    w = tl.load(WEIGHT + i, mask=keep, other=0.0)
     if RETRIEVAL:
         result = (x * r) * w
     else:
         result = (x * r).to(tl.float16) * w
-    tl.store(OUT + row * D + i, result)
+    tl.store(OUT + row * D + i, result, mask=keep)
 
 
 @triton.jit
-def _qk(QKV, INV, C, S, WQ, WK, LENGTH, RETRIEVAL: tl.constexpr):
+def _qk(
+    QKV,
+    INV,
+    C,
+    S,
+    WQ,
+    WK,
+    LENGTH,
+    TOTAL_DIM: tl.constexpr,
+    QK_HEADS: tl.constexpr,
+    Q_GROUPS: tl.constexpr,
+    RETRIEVAL: tl.constexpr,
+):
     # LENGTH is a runtime width, so every fixed bucket width shares one compiled kernel.
-    # One group of eight heads. Q occupies groups 0 and 1, K group 2. Leave V intact.
+    # One group of eight heads. Q occupies groups 0..Q_GROUPS-1, K group Q_GROUPS. Leave V intact.
     row = tl.program_id(0)
     slot = tl.program_id(1) * 8 + tl.arange(0, 8)
     i = tl.arange(0, 64)
-    off = row * 4096 + slot[:, None] * 128 + i[None, :]
+    off = row * TOTAL_DIM + slot[:, None] * 128 + i[None, :]
     x = tl.load(QKV + off).to(tl.float32)
     y = tl.load(QKV + off + 64).to(tl.float32)
-    scale = tl.load(INV + row * 24 + slot)
-    if tl.program_id(1) == 2:
+    scale = tl.load(INV + row * QK_HEADS + slot)
+    if tl.program_id(1) == Q_GROUPS:
         w0 = tl.load(WK + i)
         w1 = tl.load(WK + i + 64)
     else:
@@ -88,12 +101,31 @@ def _modern(QKV, C, S, N: tl.constexpr, LENGTH: tl.constexpr, BLOCK: tl.constexp
 
 def norm(x: Tensor, inv: Tensor, weight: Tensor, out: Tensor, retrieval: bool) -> None:
     width = x.shape[-1]
-    _norm[(x.numel() // width,)](x, inv, weight, out, width, retrieval, num_warps=4, enable_fp_fusion=False)
+    block = triton.next_power_of_2(width)
+    warps = 8 if block >= 4096 else 4
+    _norm[(x.numel() // width,)](x, inv, weight, out, width, block, retrieval, num_warps=warps, enable_fp_fusion=False)
 
 
 def rotate(qkv: Tensor, inv: Tensor, cos: Tensor, sin: Tensor, q: Tensor, k: Tensor, retrieval: bool) -> None:
-    batch, width = qkv.shape[:2]
-    _qk[(batch * width, 3)](qkv, inv, cos, sin, q, k, width, retrieval, num_warps=8, enable_fp_fusion=False)
+    batch, width, total_heads, head_dim = qkv.shape
+    qk_heads = inv.shape[2]
+    q_heads = 2 * qk_heads - total_heads
+    q_groups = q_heads // 8
+    _qk[(batch * width, q_groups + 1)](
+        qkv,
+        inv,
+        cos,
+        sin,
+        q,
+        k,
+        width,
+        total_heads * head_dim,
+        qk_heads,
+        q_groups,
+        retrieval,
+        num_warps=8,
+        enable_fp_fusion=False,
+    )
 
 
 def modern(qkv: Tensor, cos: Tensor, sin: Tensor) -> None:

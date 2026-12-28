@@ -383,6 +383,7 @@ def readers(
     successors: Mapping[str, str] | None = None,
     routed_blend_weight: float = 0.0,
     routing_sharpen: float = 1.0,
+    second_reader_band: tuple[float, float] | None = None,
 ) -> dict[str, Scores]:
     """Score individual readers, aligned two-seed ensembles and the four fixed presets."""
     scores: dict[str, Scores] = {}
@@ -416,6 +417,7 @@ def readers(
                         [q, r],
                         routed_blend_weight=routed_blend_weight,
                         routing_sharpen=routing_sharpen,
+                        second_reader_band=second_reader_band,
                     ).answer
                     for f, q, r in zip(fast, one, two, strict=True)
                 ),
@@ -471,16 +473,19 @@ def evaluate(args: argparse.Namespace) -> Row:
         "sha256": {},
         "suites": {},
     }
-    from .cascade import validate_routed_blend_weight, validate_routing_sharpen
+    from .cascade import validate_routed_blend_weight, validate_routing_sharpen, validate_second_reader_band
 
     blend_w = validate_routed_blend_weight(getattr(args, "routed_blend_weight", 0.0))
     routing_a = validate_routing_sharpen(getattr(args, "routing_sharpen", 1.0))
+    band2 = validate_second_reader_band(getattr(args, "second_reader_band", None))
     if args.successors:
         report["successors_sha256"] = digest(args.successors)
     if blend_w > 0.0:
         report["routed_blend_weight"] = blend_w
     if routing_a != 1.0:
         report["routing_sharpen"] = routing_a
+    if band2 is not None:
+        report["second_reader_band"] = list(band2)
     if full is not None:
         report["s2_gap_full_sha256"] = digest(full)
     parts = (*SUITES, "s2_gap_full") if full is not None else SUITES
@@ -499,6 +504,7 @@ def evaluate(args: argparse.Namespace) -> Row:
                 successors=successors,
                 routed_blend_weight=blend_w,
                 routing_sharpen=routing_a,
+                second_reader_band=band2,
             )
         cells = summarize(data, scores, pairs, seeds)
         if part == "old_test":
@@ -530,6 +536,7 @@ def main() -> None:
         default=1.0,
         help="Optional routing-only Stage-1 mmBERT logit sharpening factor",
     )
+    parser.add_argument("--second-reader-band", type=float, nargs=2, default=None, metavar=("LOW", "HIGH"))
     parser.add_argument("--retrieval", action="store_true")
     parser.add_argument("--successors", type=Path, help="Resolved ROR successor map for all metrics")
     parser.add_argument(

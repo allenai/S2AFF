@@ -33,6 +33,23 @@ def validate_routing_sharpen(sharpen: object) -> float:
     return float(sharpen)
 
 
+def validate_second_reader_band(band: object) -> tuple[float, float] | None:
+    """Validate optional ``(low, high)`` uncertainty band gating the second Qwen reader."""
+    if band is None:
+        return None
+    if not isinstance(band, (list, tuple)) or len(band) != 2:
+        raise ValueError(f"Invalid second_reader_band: {band!r}")
+    lo, hi = band
+    if (
+        type(lo) not in (int, float)
+        or type(hi) not in (int, float)
+        or not (math.isfinite(lo) and math.isfinite(hi))
+        or not (0.0 < lo < hi < 1.0)
+    ):
+        raise ValueError(f"Invalid second_reader_band bounds: {band!r}")
+    return (float(lo), float(hi))
+
+
 class Search(Protocol):
     def search(self, texts: Sequence[str], k: int, *, rr: bool) -> list[list[str]]: ...
 
@@ -141,12 +158,14 @@ def offline(
     *,
     routed_blend_weight: float = 0.0,
     routing_sharpen: float = 1.0,
+    second_reader_band: tuple[float, float] | None = None,
 ) -> Prediction:
     """Replay a cascade from already-scored vectors for one affiliation."""
     if preset not in PRESETS:
         raise ValueError("Unknown preset")
     w = validate_routed_blend_weight(routed_blend_weight)
     a = validate_routing_sharpen(routing_sharpen)
+    band2 = validate_second_reader_band(second_reader_band)
     if qwen and (
         any(m.candidates != qwen[0].candidates for m in qwen)
         or (fast and qwen[0].candidates[:FAST_K] != fast.candidates)
@@ -159,6 +178,10 @@ def offline(
     n = QWEN_COUNTS[preset]
     if len(qwen) < n or len(qwen[0].candidates) != QWEN_K:
         raise ValueError("Missing Qwen predictions at K=12")
+    if n == 2 and band2 is not None:
+        lo, hi = band2
+        if not any(lo < p < hi for p in qwen[0].probabilities):
+            return blend_routed(Prediction(qwen[0].candidates, qwen[0].probabilities, routed=True), fast, w)
     return blend_routed(average(qwen[:n], routed=True), fast, w)
 
 
@@ -175,6 +198,7 @@ class Cascade:
         rr: bool = True,
         routed_blend_weight: float = 0.0,
         routing_sharpen: float = 1.0,
+        second_reader_band: tuple[float, float] | None = None,
     ) -> None:
         if preset not in PRESETS:
             raise ValueError("Unknown preset")
@@ -182,6 +206,7 @@ class Cascade:
             raise ValueError("Missing mmBERT reader")
         self.routed_blend_weight = validate_routed_blend_weight(routed_blend_weight)
         self.routing_sharpen = validate_routing_sharpen(routing_sharpen)
+        self.second_reader_band = validate_second_reader_band(second_reader_band)
         n = QWEN_COUNTS[preset]
         if len(qwen) < n or (n == 2 and qwen[0] is qwen[1]):
             raise ValueError(f"{preset} requires {n} distinct Qwen readers")
@@ -237,17 +262,42 @@ class Cascade:
             queries = [texts[i] for i in selected]
             lists = [ranked[i] for i in selected]
             readers = [cast(Prepares, reader) for reader in self.qwen]
-            if self._shared:
-                prepared = readers[0].prepare(queries, lists, cards)
-                if self._concurrent is not None:
-                    scores = self._concurrent(prepared)
-                else:
-                    scores = [reader.run(prepared) for reader in readers]
-            elif cards is not None:
-                scores = [reader.score(queries, lists, cards) for reader in readers]
+            if len(self.qwen) == 2 and self.second_reader_band is not None:
+                lo, hi = self.second_reader_band
+                scores0 = (
+                    readers[0].score(queries, lists, cards) if cards is not None else self.qwen[0].score(queries, lists)
+                )
+                need2 = [k for k, p0 in enumerate(scores0) if any(lo < p < hi for p in p0)]
+                scores1_map: dict[int, list[float]] = {}
+                if need2:
+                    q2_queries = [queries[k] for k in need2]
+                    q2_lists = [lists[k] for k in need2]
+                    s2 = (
+                        readers[1].score(q2_queries, q2_lists, cards)
+                        if cards is not None
+                        else self.qwen[1].score(q2_queries, q2_lists)
+                    )
+                    scores1_map = dict(zip(need2, s2, strict=True))
+                for k, (idx, p0) in enumerate(zip(selected, scores0, strict=True)):
+                    if k in scores1_map:
+                        combined = average(
+                            [Prediction(ranked[idx], p0), Prediction(ranked[idx], scores1_map[k])], routed=True
+                        )
+                    else:
+                        combined = Prediction(ranked[idx], p0, routed=True)
+                    output[idx] = blend_routed(combined, output[idx], self.routed_blend_weight)
             else:
-                scores = [reader.score(queries, lists) for reader in self.qwen]
-            for idx, vectors in zip(selected, zip(*scores, strict=True), strict=True):
-                members = [Prediction(ranked[idx], p) for p in vectors]
-                output[idx] = blend_routed(average(members, routed=True), output[idx], self.routed_blend_weight)
+                if self._shared:
+                    prepared = readers[0].prepare(queries, lists, cards)
+                    if self._concurrent is not None:
+                        scores = self._concurrent(prepared)
+                    else:
+                        scores = [reader.run(prepared) for reader in readers]
+                elif cards is not None:
+                    scores = [reader.score(queries, lists, cards) for reader in readers]
+                else:
+                    scores = [reader.score(queries, lists) for reader in self.qwen]
+                for idx, vectors in zip(selected, zip(*scores, strict=True), strict=True):
+                    members = [Prediction(ranked[idx], p) for p in vectors]
+                    output[idx] = blend_routed(average(members, routed=True), output[idx], self.routed_blend_weight)
         return output

@@ -14,7 +14,14 @@ from tempfile import TemporaryDirectory
 import torch
 
 from . import _bundle, adapters, qcards, shared_names
-from .cascade import QWEN_K, Prediction, average, validate_routed_blend_weight, validate_routing_sharpen
+from .cascade import (
+    QWEN_K,
+    Prediction,
+    average,
+    validate_routed_blend_weight,
+    validate_routing_sharpen,
+    validate_second_reader_band,
+)
 from .eval import inputs
 from .io import Row, check_input, digest
 from .lists import load_index
@@ -286,6 +293,15 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     blend_w = validate_routed_blend_weight(0.0 if raw_blend is None else raw_blend)
     raw_sharpen = getattr(args, "routing_sharpen", 1.0)
     routing_a = validate_routing_sharpen(1.0 if raw_sharpen is None else raw_sharpen)
+    bal_a = getattr(args, "routing_sharpen_balanced", None)
+    acc_a = getattr(args, "routing_sharpen_accurate", None)
+    per_preset_sharpen: dict[str, float] | None = None
+    if bal_a is not None or acc_a is not None:
+        per_preset_sharpen = {
+            "balanced": validate_routing_sharpen(routing_a if bal_a is None else bal_a),
+            "accurate": validate_routing_sharpen(routing_a if acc_a is None else acc_a),
+        }
+    band2 = validate_second_reader_band(getattr(args, "second_reader_band", None))
     tiers = {"mmbert", "qwen"}
     if len(args.qwen) == 2:
         tiers.add("qwen_pair")
@@ -347,8 +363,12 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
         manifest["shared_qwen_base"] = _bundle.SHARED_QWEN_BASE_WEIGHTS
     if blend_w > 0.0:
         manifest["routed_blend_weight"] = blend_w
-    if routing_a != 1.0:
+    if per_preset_sharpen is not None:
+        manifest["routing_sharpen"] = per_preset_sharpen
+    elif routing_a != 1.0:
         manifest["routing_sharpen"] = routing_a
+    if band2 is not None:
+        manifest["second_reader_band"] = list(band2)
     version = getattr(args, "version", None)
     if version:
         manifest["version"] = version
@@ -413,6 +433,16 @@ def main() -> None:
         type=float,
         default=1.0,
         help="Optional routing-only Stage-1 mmBERT logit sharpening factor (default 1.0)",
+    )
+    parser.add_argument("--routing-sharpen-balanced", type=float, default=None)
+    parser.add_argument("--routing-sharpen-accurate", type=float, default=None)
+    parser.add_argument(
+        "--second-reader-band",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("LOW", "HIGH"),
+        help="Optional first-Qwen uncertainty band gating the second Qwen reader in Accurate",
     )
     parser.add_argument("--version", default=None, help="Optional bundle release version string (e.g. 2.1.0)")
     parser.add_argument("--out", type=Path, required=True, help="New local bundle directory")

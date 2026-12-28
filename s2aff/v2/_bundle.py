@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import CARD_TOKENS, TAU, qcards, shared_names
-from .cascade import FAST_K, QWEN_COUNTS, QWEN_K, validate_routed_blend_weight, validate_routing_sharpen
+from .cascade import (
+    FAST_K,
+    QWEN_COUNTS,
+    QWEN_K,
+    validate_routed_blend_weight,
+    validate_routing_sharpen,
+    validate_second_reader_band,
+)
 from .io import Row, check_input, digest
 
 RETRIEVER_BASE = "models/specter3-base"
@@ -99,6 +106,7 @@ class Bundle:
     shared_qwen_base: str | None = None
     routed_blend_weight: float = 0.0
     routing_sharpen: float = 1.0
+    second_reader_band: tuple[float, float] | None = None
 
 
 def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
@@ -171,7 +179,16 @@ def verify(
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
     temperatures = validate_temperatures(manifest.get("temperatures"), stages)
     blend_w = validate_routed_blend_weight(manifest.get("routed_blend_weight", 0.0))
-    routing_a = validate_routing_sharpen(manifest.get("routing_sharpen", 1.0))
+    raw_sharpen = manifest.get("routing_sharpen", 1.0)
+    if isinstance(raw_sharpen, dict):
+        if not raw_sharpen or any(k not in ("balanced", "accurate") for k in raw_sharpen):
+            raise ValueError(f"Invalid per-preset routing_sharpen: {raw_sharpen!r}")
+        for v in raw_sharpen.values():
+            validate_routing_sharpen(v)
+        routing_a = validate_routing_sharpen(raw_sharpen.get(preset, 1.0))
+    else:
+        routing_a = validate_routing_sharpen(raw_sharpen)
+    band2 = validate_second_reader_band(manifest.get("second_reader_band"))
 
     files = manifest.get("files", {})
     has_guard = "shared_name_guard" in manifest
@@ -211,4 +228,5 @@ def verify(
         shared_qwen_base=shared_qwen_base,
         routed_blend_weight=float(blend_w),
         routing_sharpen=float(routing_a),
+        second_reader_band=band2,
     )

@@ -725,3 +725,64 @@ def test_cuda_shared_lora_graphs_and_offload_restore() -> None:
     assert enc_fp32.embed_tokens.weight.is_cuda
     dummy.restore_projections()
     assert enc_fp32.layers[0].self_attn.q_proj.weight.is_cuda
+
+
+def test_per_preset_routing_sharpen_and_second_reader_band() -> None:
+    c12 = [f"r{i}" for i in range(12)]
+    c8 = c12[:8]
+    # Both rows route from Stage-1 mmBERT (0.40 in (0.02, 0.98))
+    p_fast = [0.40, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01]
+    # Row "conf": q1 is confident (0.99, rest 0.001) -> skips q2 under (0.05, 0.95)!
+    # Row "unc":  q1 is uncertain (0.45) -> calls q2 and averages!
+    q1_rows = {
+        "conf": [0.99, 0.001] + [0.001] * 10,
+        "unc": [0.45, 0.001] + [0.001] * 10,
+    }
+    q2_rows = {
+        "conf": [0.01, 0.001] + [0.001] * 10,  # would change conf if erroneously called!
+        "unc": [0.95, 0.001] + [0.001] * 10,
+    }
+
+    class _Retr:
+        def search(self, texts, k, *, rr):
+            return [c12[:k] for _ in texts]
+
+    class _CountingScorer:
+        def __init__(self, rows):
+            self._rows = rows
+            self.seen: list[str] = []
+
+        def score(self, texts, lists):
+            self.seen.extend(texts)
+            return [self._rows[t][: len(lst)] for t, lst in zip(texts, lists, strict=True)]
+
+    q1 = _CountingScorer(q1_rows)
+    q2 = _CountingScorer(q2_rows)
+    pipe = cascade.Cascade(
+        _Retr(),
+        _CountingScorer({"conf": p_fast, "unc": p_fast}),
+        [q1, q2],
+        preset="accurate",
+        second_reader_band=(0.05, 0.95),
+    )
+    out_conf, out_unc = pipe.predict(["conf", "unc"])
+    assert q1.seen == ["conf", "unc"]
+    assert q2.seen == ["unc"]  # confident first-reader row skipped second reader completely!
+    assert out_conf.answer == ["r0"]
+    assert out_unc.answer == ["r0"]
+    assert out_unc.probabilities[0] == pytest.approx(0.70)
+
+    # Exact parity with cascade.offline
+    for text, live in (("conf", out_conf), ("unc", out_unc)):
+        ref = cascade.offline(
+            "accurate",
+            cascade.Prediction(c8, p_fast),
+            [cascade.Prediction(c12, q1_rows[text]), cascade.Prediction(c12, q2_rows[text])],
+            second_reader_band=(0.05, 0.95),
+        )
+        assert live == ref
+
+    # Invalid second_reader_band bounds rejected cleanly
+    for bad_band in ([0.5, 0.5], [0.9, 0.1], [0.0, 0.95], [0.05, 1.0], [0.1]):
+        with pytest.raises(ValueError, match="second_reader_band"):
+            cascade.validate_second_reader_band(bad_band)

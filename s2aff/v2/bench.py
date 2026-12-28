@@ -21,6 +21,7 @@ from .cascade import (
     offline,
     validate_routed_blend_weight,
     validate_routing_sharpen,
+    validate_second_reader_band,
 )
 from .eval import aligned, inputs, prediction
 from .io import Row, digest, write_rows
@@ -39,6 +40,7 @@ def replay(
     *,
     routed_blend_weight: float = 0.0,
     routing_sharpen: float = 1.0,
+    second_reader_band: tuple[float, float] | None = None,
 ) -> list[Prediction]:
     """Compute the reference separately, keeping GPU work outside this path."""
 
@@ -51,7 +53,16 @@ def replay(
     for i in range(len(data)):
         f = fast[i] if fast else None
         q = [s[i] for s in slow]
-        result.append(offline(preset, f, q, routed_blend_weight=routed_blend_weight, routing_sharpen=routing_sharpen))
+        result.append(
+            offline(
+                preset,
+                f,
+                q,
+                routed_blend_weight=routed_blend_weight,
+                routing_sharpen=routing_sharpen,
+                second_reader_band=second_reader_band,
+            )
+        )
     return result
 
 
@@ -182,6 +193,7 @@ def run(args: argparse.Namespace) -> Row:
     cards_spec = getattr(args, "cards", None) or f"qcards@{CARD_TOKENS}"
     blend_w = validate_routed_blend_weight(getattr(args, "routed_blend_weight", 0.0))
     routing_a = validate_routing_sharpen(getattr(args, "routing_sharpen", 1.0))
+    band2 = validate_second_reader_band(getattr(args, "second_reader_band", None))
     args.out.mkdir(parents=True, exist_ok=False)
     index = Index.load(args.retriever_base, args.retriever, args.release, "cuda")
     table, card_tokens = qcards.load_table(args.release / "ror_rich.jsonl", cards_spec)
@@ -198,6 +210,7 @@ def run(args: argparse.Namespace) -> Row:
         rr=not args.plain,
         routed_blend_weight=blend_w,
         routing_sharpen=routing_a,
+        second_reader_band=band2,
     )
     stages: dict[str, Index | Scorer] = {"retriever": index, "mmbert": mm}
     for i, reader in enumerate(qwen, 1):
@@ -211,6 +224,7 @@ def run(args: argparse.Namespace) -> Row:
         "cards": cards_spec,
         "routed_blend_weight": blend_w,
         "routing_sharpen": routing_a,
+        "second_reader_band": list(band2) if band2 is not None else None,
         "rr": not args.plain,
         "smoke": args.smoke,
         "seed": 0,
@@ -230,6 +244,7 @@ def run(args: argparse.Namespace) -> Row:
             [d for _, d in args.qwen],
             routed_blend_weight=blend_w,
             routing_sharpen=routing_a,
+            second_reader_band=band2,
         )
         if args.smoke:
             subset = random.Random(0).sample(range(len(data)), 200)
@@ -259,6 +274,7 @@ def main() -> None:
     parser.add_argument("--cards", default=f"qcards@{CARD_TOKENS}")
     parser.add_argument("--routed-blend-weight", type=float, default=0.0)
     parser.add_argument("--routing-sharpen", type=float, default=1.0)
+    parser.add_argument("--second-reader-band", type=float, nargs=2, default=None, metavar=("LOW", "HIGH"))
     parser.add_argument("--mm", type=Path, nargs=2, metavar=("CHECKPOINT", "PREDICTIONS"))
     parser.add_argument(
         "--qwen", type=Path, nargs=2, action="append", default=[], metavar=("CHECKPOINT", "PREDICTIONS")
