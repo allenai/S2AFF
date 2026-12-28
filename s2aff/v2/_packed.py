@@ -578,7 +578,9 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
         for reader in qwen:
             problem = _fixed.fusable(reader.reader.encoder)
             if problem is not None:
-                has_lora = any(isinstance(m, LoRALinear) for m in reader.reader.encoder.modules())
+                has_lora = isinstance(reader.reader.encoder, nn.Module) and any(
+                    isinstance(m, LoRALinear) for m in reader.reader.encoder.modules()
+                )
                 if _is_qwen3_4b(reader.reader.encoder) or has_lora:
                     _LOG.info("Using reference CUDA Qwen path alongside packed retriever/mmBERT")
                 else:

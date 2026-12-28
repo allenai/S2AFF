@@ -389,6 +389,12 @@ def fake_enable(monkeypatch: pytest.MonkeyPatch, fail: str = "", error: Callable
         def encode(self, texts: list[str]) -> None:
             maybe("index")
 
+        def offload_projections(self) -> None:
+            pass
+
+        def restore_projections(self) -> None:
+            pass
+
     class PackedReader:
         device = target
 
@@ -693,7 +699,7 @@ def test_fusable_rejects_other_architectures():
             use_cache=False,
         )
     )
-    assert _fixed.fusable(small) == "expected the Qwen3-1.7B reader architecture"
+    assert _fixed.fusable(small) == "expected the Qwen3-1.7B or Qwen3-4B reader architecture"
     assert _fixed.fusable(torch.nn.Linear(2, 2)) == "expected a Qwen3 reader"
 
 
