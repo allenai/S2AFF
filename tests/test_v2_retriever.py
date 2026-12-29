@@ -175,6 +175,26 @@ def test_rr_encoding_matches_separate_search_and_singletons(fixed, rr, k):
         assert singles[examples[5]][0] == written
 
 
+@pytest.mark.parametrize("size", [2, 32, 33])
+def test_mixed_fixed_fallback_preserves_ties_and_block_boundaries(size):
+    """A single fixed block can copy just the IDs without replaying tied scores."""
+    matrix = torch.nn.functional.normalize(torch.ones(60, 32), dim=1)
+    index = Index(encoder(), tokenizer(), list(map(str, range(60))), matrix)
+    index._fixed_shapes = True
+    texts = ["First University Toronto; Second Institute Tokyo", *(["plain"] * (size - 1))]
+    full = torch.ones(size, 32)
+    parts = torch.ones(2, 32)
+    expected = index._top(full, 50)
+    _, expected[0] = merge_rr(full[0] @ matrix.T, parts @ matrix.T, 50)
+    with (
+        patch.object(index, "_queries", return_value=torch.cat([full, parts])),
+        patch.object(index, "_scores", wraps=index._scores) as scores,
+    ):
+        assert index.search(texts, 24) == [list(map(str, row[:24])) for row in expected]
+    if size <= 32:
+        assert scores.call_count == 1
+
+
 def test_segmented_batch_keeps_round_robin_tie_order():
     """All rows need a segment merge, even when their full rankings tie."""
     matrix = torch.nn.functional.normalize(torch.ones(60, 32), dim=1)

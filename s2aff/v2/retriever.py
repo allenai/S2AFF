@@ -492,6 +492,11 @@ class Index:
                 # Every row is ranked by merge_rr below. Mixed batches still
                 # need the original matrix shape for unsplit rows and ties.
                 hits = [[] for _ in batch]
+            elif combine and len(batch) <= self._block(queries):
+                # One fixed GPU block. Rank at the reference depth so only IDs
+                # cross to the host, without a score transfer or a tie replay.
+                _, ids = next(self._blocks(queries, depth))
+                hits = ids[:, :head].tolist()
             else:
                 hits = self._top(queries, depth, head)
             if flat and not batched:
