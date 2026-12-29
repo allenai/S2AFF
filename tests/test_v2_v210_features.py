@@ -786,3 +786,58 @@ def test_per_preset_routing_sharpen_and_second_reader_band() -> None:
     for bad_band in ([0.5, 0.5], [0.9, 0.1], [0.0, 0.95], [0.05, 1.0], [0.1]):
         with pytest.raises(ValueError, match="second_reader_band"):
             cascade.validate_second_reader_band(bad_band)
+
+
+def test_per_preset_routed_blend_weight(tmp_path: Path) -> None:
+    from s2aff.v2 import _bundle
+
+    root = tmp_path / "bundle"
+    reg = root / "registry"
+    reg.mkdir(parents=True)
+    for rel in (
+        "registry/index.pt",
+        "registry/ror_rich.jsonl",
+        "retriever.pt",
+        "mmbert.pt",
+        "qwen.pt",
+        "qwen2.pt",
+        "models/specter3-base/config.json",
+        "models/specter3-base/tokenizer.json",
+        "models/mmBERT-base/config.json",
+        "models/mmBERT-base/tokenizer.json",
+        "models/Qwen3-1.7B-Base/config.json",
+        "models/Qwen3-1.7B-Base/tokenizer.json",
+    ):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(rel.encode("utf-8"))
+    (reg / "manifest.json").write_text(
+        json.dumps(
+            {
+                "ror_version": "v2.17",
+                "indexed": 16,
+                "checkpoint_sha256": _bundle.digest(root / "retriever.pt"),
+                "files": {
+                    "index.pt": _bundle.digest(reg / "index.pt"),
+                    "ror_rich.jsonl": _bundle.digest(reg / "ror_rich.jsonl"),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    files = {p.relative_to(root).as_posix(): _bundle.digest(p) for p in sorted(root.rglob("*")) if p.is_file()}
+    manifest = {
+        **_bundle.LOCKED,
+        "ror_version": "v2.17",
+        "temperatures": {"mmbert": 1.0, "qwen": 1.0, "qwen_pair": 1.0},
+        "routed_blend_weight": {"balanced": 0.25, "accurate": 0.0},
+        "files": files,
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert _bundle.verify(root, "fast", manifest_sha256=None, ror_version="v2.17").routed_blend_weight == 0.0
+    assert _bundle.verify(root, "balanced", manifest_sha256=None, ror_version="v2.17").routed_blend_weight == 0.25
+    assert _bundle.verify(root, "accurate", manifest_sha256=None, ror_version="v2.17").routed_blend_weight == 0.0
+    manifest["routed_blend_weight"] = {"fast": 0.1}
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="routed_blend_weight"):
+        _bundle.verify(root, "balanced", manifest_sha256=None, ror_version="v2.17")

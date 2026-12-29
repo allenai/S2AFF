@@ -178,7 +178,15 @@ def verify(
     for base in bases:
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
     temperatures = validate_temperatures(manifest.get("temperatures"), stages)
-    blend_w = validate_routed_blend_weight(manifest.get("routed_blend_weight", 0.0))
+    raw_blend = manifest.get("routed_blend_weight", 0.0)
+    if isinstance(raw_blend, dict):
+        if not raw_blend or any(k not in ("balanced", "accurate") for k in raw_blend):
+            raise ValueError(f"Invalid per-preset routed_blend_weight: {raw_blend!r}")
+        for v in raw_blend.values():
+            validate_routed_blend_weight(v)
+        blend_w = validate_routed_blend_weight(raw_blend.get(preset, 0.0))
+    else:
+        blend_w = validate_routed_blend_weight(raw_blend)
     raw_sharpen = manifest.get("routing_sharpen", 1.0)
     if isinstance(raw_sharpen, dict):
         if not raw_sharpen or any(k not in ("balanced", "accurate") for k in raw_sharpen):

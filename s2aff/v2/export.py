@@ -291,6 +291,14 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
     qwen_bases = _qwen_base_paths(args)
     raw_blend = getattr(args, "routed_blend_weight", 0.0)
     blend_w = validate_routed_blend_weight(0.0 if raw_blend is None else raw_blend)
+    bal_w = getattr(args, "routed_blend_weight_balanced", None)
+    acc_w = getattr(args, "routed_blend_weight_accurate", None)
+    per_preset_blend: dict[str, float] | None = None
+    if bal_w is not None or acc_w is not None:
+        per_preset_blend = {
+            "balanced": validate_routed_blend_weight(blend_w if bal_w is None else bal_w),
+            "accurate": validate_routed_blend_weight(blend_w if acc_w is None else acc_w),
+        }
     raw_sharpen = getattr(args, "routing_sharpen", 1.0)
     routing_a = validate_routing_sharpen(1.0 if raw_sharpen is None else raw_sharpen)
     bal_a = getattr(args, "routing_sharpen_balanced", None)
@@ -361,7 +369,9 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
         manifest["qwen_bases"] = qwen_bases
     if shared_base:
         manifest["shared_qwen_base"] = _bundle.SHARED_QWEN_BASE_WEIGHTS
-    if blend_w > 0.0:
+    if per_preset_blend is not None:
+        manifest["routed_blend_weight"] = per_preset_blend
+    elif blend_w > 0.0:
         manifest["routed_blend_weight"] = blend_w
     if per_preset_sharpen is not None:
         manifest["routing_sharpen"] = per_preset_sharpen
@@ -428,6 +438,8 @@ def main() -> None:
     parser.add_argument(
         "--routed-blend-weight", type=float, default=0.0, help="Stage-1 mmBERT logit blend weight on routed rows"
     )
+    parser.add_argument("--routed-blend-weight-balanced", type=float, default=None)
+    parser.add_argument("--routed-blend-weight-accurate", type=float, default=None)
     parser.add_argument(
         "--routing-sharpen",
         type=float,
