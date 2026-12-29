@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 import torch
+
 from s2aff.v2 import bench, lists, predict
 from s2aff.v2.cascade import PRESETS, Cascade, Prediction
 from s2aff.v2.io import Row, rows, write_rows
@@ -37,6 +40,29 @@ class Scores:
             [self.confidence if t == "maybe" else 0.01] + [0.01] * (len(c) - 1)
             for t, c in zip(texts, lists, strict=True)
         ]
+
+
+def test_bootstrap_projection_needs_no_model_stack(tmp_path):
+    """Run the ranking join in a clean interpreter without installed ML packages."""
+    path = tmp_path / "lists.jsonl"
+    write_rows(path, [{"id": "query", "candidates": IDS}])
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            (
+                "import json, sys; from pathlib import Path; from s2aff.v2.lists import project; "
+                "print(json.dumps(list(project([{'id': 'query'}], [Path(sys.argv[1])]))))"
+            ),
+            str(path),
+        ],
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert json.loads(result.stdout) == [{"id": "query", "candidates": IDS}]
 
 
 def test_crossfit_and_project(tmp_path):
@@ -121,7 +147,7 @@ def test_long_benchmark_reports_progress_outside_timings(monkeypatch, capsys):
 def test_evaluation_lists_include_validation(tmp_path, monkeypatch):
     data = [{"string": "A", "id": "a", "required": []}]
     monkeypatch.setattr(lists, "load_index", lambda *a: Search())
-    monkeypatch.setattr(lists, "inputs", lambda *a: data)
+    monkeypatch.setattr("s2aff.v2.eval.inputs", lambda *a: data)
     checkpoint = tmp_path / "ckpt"
     checkpoint.write_bytes(b"placeholder")
     args = argparse.Namespace(

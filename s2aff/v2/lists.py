@@ -7,15 +7,15 @@ import json
 import os
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
-
-import torch
+from typing import TYPE_CHECKING
 
 from .cascade import Search
 from .data import GAP, GOLD, load_clean, training_data
-from .eval import inputs
 from .io import Row, candidates, digest, rankings, unique, write_rows
 from .provenance import COUNTS
-from .retriever import Index, row_fold
+
+if TYPE_CHECKING:
+    from .retriever import Index
 
 
 def project(records: Sequence[Row], files: Iterable[Path], *, own_former: bool = False) -> Iterator[Row]:
@@ -46,6 +46,10 @@ def ranked(index: Search, records: Sequence[Row], *, rr: bool) -> Iterator[Row]:
 
 def load_index(base: Path, weights: Path, release: Path, device: str, fold: int | None) -> Index:
     """Do not use an in-fold model to construct a training list."""
+    import torch
+
+    from .retriever import Index
+
     config = torch.load(weights, map_location="cpu", weights_only=True, mmap=os.name != "nt")["config"]
     expected = None if fold is None else f"{fold}/2"
     if config.get("holdout") != expected or config.get("smoke"):
@@ -55,6 +59,8 @@ def load_index(base: Path, weights: Path, release: Path, device: str, fold: int 
 
 def crossfit(records: Sequence[Row], indexes: Iterable[Search]) -> list[Row]:
     """Route every query through its held-out model and restore the input order."""
+    from .retriever import row_fold
+
     result = {}
     unique(records)
     for fold, index in zip(range(2), indexes, strict=True):
@@ -107,6 +113,8 @@ def generate(args: argparse.Namespace) -> Row:
             pseudo_sha256=digest(args.pseudo),
         )
     elif args.mode == "eval":
+        from .eval import inputs
+
         index = load_index(args.base, args.weights, args.release, args.device, None)
         for part in COUNTS:
             data = inputs(args.bench, part)
