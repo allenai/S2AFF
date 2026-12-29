@@ -488,6 +488,10 @@ class Index:
             queries = encoded[: len(batch)] if combine else encoded
             if batched and flat:
                 hits = self._round_robin(encoded, list(map(len, parts)), k, depth, head)
+            elif all(parts):
+                # Every row is ranked by merge_rr below. Mixed batches still
+                # need the original matrix shape for unsplit rows and ties.
+                hits = [[] for _ in batch]
             else:
                 hits = self._top(queries, depth, head)
             if flat and not batched:

@@ -175,6 +175,18 @@ def test_rr_encoding_matches_separate_search_and_singletons(fixed, rr, k):
         assert singles[examples[5]][0] == written
 
 
+def test_segmented_batch_keeps_round_robin_tie_order():
+    """All rows need a segment merge, even when their full rankings tie."""
+    matrix = torch.nn.functional.normalize(torch.ones(60, 32), dim=1)
+    index = Index(encoder(), tokenizer(), list(map(str, range(60))), matrix)
+    texts = ["First University Toronto; Second Institute Tokyo", "Another University Paris | Third Institute Vienna"]
+    full = torch.ones(32)
+    parts = torch.ones(2, 32)
+    _, expected = merge_rr(full @ matrix.T, parts @ matrix.T, 50)
+    with patch.object(index, "_queries", side_effect=lambda strings: torch.ones(len(strings), 32)):
+        assert index.search(texts, 12) == [list(map(str, expected[:12]))] * 2
+
+
 def test_limits_folds_and_fp32():
     tok = tokenizer()
     model = encoder()
