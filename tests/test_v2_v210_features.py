@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from s2aff.v2 import _bundle, adapters, cascade, export, qcards
+from s2aff.v2 import _bundle, _packed, adapters, cascade, export, qcards
 from s2aff.v2.api import S2AFFV2
 from s2aff.v2.io import digest, write_rows
-from s2aff.v2.reader import QWEN, Reader, Scorer
+from s2aff.v2.reader import QWEN, ListInput, Reader, Scorer
 from transformers import Qwen3Config, Qwen3Model
 from v2_fixtures import TEXTS, VERSION
 
@@ -272,7 +272,7 @@ def test_long_input_exceeds_1024_tokens_without_truncation(bundle: Path) -> None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bidirectional graph parity test")
-def test_cuda_bidir_qwen_graph_and_retriever_bf16_guard() -> None:
+def test_cuda_bidir_qwen_graph() -> None:
     from s2aff.v2 import serving
 
     torch.manual_seed(0)
@@ -863,7 +863,7 @@ def test_load_shared_merges_single_adapter_and_fp8_helpers(monkeypatch: pytest.M
 
     # 3. serving.cuda_graphs cleanly skips dynamic packed stages without .static (e.g. PackedQwen)
     class _FakeDynamicPacked:
-        graph = None
+        pass
 
     class _FakeStage:
         _graphs = None
@@ -871,7 +871,7 @@ def test_load_shared_merges_single_adapter_and_fp8_helpers(monkeypatch: pytest.M
 
     fake = _FakeStage()
     with serving.cuda_graphs(fake):  # type: ignore[arg-type]
-        assert fake._packed.graph is None
+        assert not hasattr(fake._packed, "graph")
         assert serving.captured_shapes(fake) == 0  # type: ignore[arg-type]
 
     # 4. Single-adapter load_shared merges LoRA in-place (zero LoRALinear remaining) and matches unmerged
@@ -973,3 +973,325 @@ def test_load_shared_merges_single_adapter_and_fp8_helpers(monkeypatch: pytest.M
         y_single = r_single._run(_Tensors(ids, mask, pos, True))
         y_pair = r_pair0._run(_Tensors(ids, mask, pos, True))
     assert (y_single - y_pair).abs().max().item() < 1e-5
+
+
+needs_fast = pytest.mark.skipif(
+    not torch.cuda.is_available() or _packed.unavailable(torch.device("cuda")) is not None,
+    reason="requires CUDA with Triton and FlashAttention",
+)
+needs_fp8 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9), reason="requires SM89+"
+)
+
+
+def test_bf16_guard_checks_target_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s2aff.v2 import serving
+    from test_v2_fast_mode import record_devices
+
+    active = record_devices(monkeypatch)
+
+    def check(*, including_emulation: bool) -> bool:
+        assert not including_emulation
+        return active == [torch.device("cuda:1")]
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", check)
+    assert not serving._supports_bf16(torch.device("cpu"))
+    assert not serving._supports_bf16(torch.device("cuda:0"))
+    assert serving._supports_bf16(torch.device("cuda:1"))
+    assert not active
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph capture")
+@torch.inference_mode()
+def test_cuda_retriever_no_bf16_eager_and_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s2aff.v2 import retriever, serving
+
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        use_cache=False,
+    )
+    model = retriever.Retriever(Qwen3Model(cfg), 0).cuda().eval()
+    ids = torch.arange(16, device="cuda")[None]
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    observed = []
+    model.encoder.register_forward_pre_hook(lambda *_: observed.append(torch.is_autocast_enabled("cuda")))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *, including_emulation: False)
+    eager = model(ids, mask)
+    assert observed == [False]
+    observed.clear()
+    graphs = serving._EncoderGraphs(model.encoder, frozenset({(1, 16)}), retrieval=True)
+    try:
+        replay = model._vectors(ids, mask, graphs)
+        assert graphs.captured() == 1 and observed and not any(observed)
+        torch.testing.assert_close(eager, replay)
+    finally:
+        graphs.close()
+
+
+@pytest.mark.parametrize("failure", ["oom", "compile", "nan", "both"])
+def test_packed_warmup_retries_fp16_before_exact(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    from test_v2_fast_mode import fake_enable
+
+    stages = fake_enable(monkeypatch)
+    scorer = stages.qwen[0]
+    scorer.reader.encoder = torch.nn.Linear(2, 2)
+    attempts = []
+
+    class Pack:
+        budget = length = 32
+        slots = 2
+        device = scorer.device
+
+        def __init__(self, reader, *, use_fp8):
+            self.encoder = reader.encoder
+            self.use_fp8 = use_fp8
+            attempts.append(use_fp8)
+            if use_fp8 and failure == "oom":
+                raise torch.cuda.OutOfMemoryError
+
+        def forward(self, *args):
+            if self.use_fp8 and failure == "compile":
+                raise RuntimeError("compile failed")
+            return torch.tensor([float("nan") if self.use_fp8 or failure == "both" else 0.0])
+
+    monkeypatch.setenv("S2AFF_PACKED_QWEN", "1")
+    monkeypatch.setattr(_packed, "_is_qwen3_4b", lambda _: True)
+    monkeypatch.setattr(_packed, "fp8_available", lambda _: True)
+    monkeypatch.setattr(_packed, "PackedQwen", Pack)
+    assert _packed.enable(stages.index, stages.fast, stages.qwen) == (failure != "both")
+    assert attempts == [True, False]
+    if failure != "both":
+        assert not scorer._packed.use_fp8
+        scorer.reader.encoder.load_state_dict(scorer.reader.encoder.state_dict())
+        assert scorer._packed is None
+    else:
+        assert stages.index._packed is stages.fast._packed is None
+
+
+@needs_fast
+@torch.inference_mode()
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cuda_packed_norm_rope_and_head(dtype: torch.dtype) -> None:
+    from s2aff.v2 import _packed_kernels as kernels
+
+    torch.manual_seed(78)
+    x = torch.randn(17, 2560, device="cuda", dtype=dtype)
+    weight = torch.rand(2560, device="cuda", dtype=torch.float16)
+    eps = 1e-6
+
+    def norm(t):
+        return (t.float() * torch.rsqrt(t.float().square().mean(-1, keepdim=True) + eps)).to(t.dtype)
+
+    if dtype == torch.float16:
+        torch.testing.assert_close(kernels.rms_fp16(x, weight, eps), norm(x) * weight, atol=0.002, rtol=0.002)
+    ends = torch.tensor([6, 0, 16, 6], device="cuda", dtype=torch.int32)
+    hw = torch.randn(1, 2560, device="cuda") * 0.01
+    for bias in (None, torch.tensor([0.25], device="cuda")):
+        y = kernels.rms_head(x, ends, weight, hw, bias, eps)
+        expected = torch.nn.functional.linear((norm(x[ends].half()) * weight).float(), hw, bias).flatten()
+        torch.testing.assert_close(y, expected, atol=0.0005, rtol=0.001)
+        assert torch.equal(y[:1], kernels.rms_head(x, ends[:1], weight, hw, bias, eps))
+        assert kernels.rms_head(x, ends[:0], weight, hw, bias, eps).shape == (0,)
+    qkv = torch.randn(17, 48, 128, device="cuda", dtype=dtype)
+    q, k, v = qkv.clone().split([32, 8, 8], dim=1)
+    angle = torch.randn(17, 64, device="cuda").repeat(1, 2)
+    cos, sin = angle.cos().to(dtype), angle.sin().to(dtype)
+    wq, wk = weight[:128], weight[128:256]
+    kernels.qwen_rope_packed(qkv, cos, sin, wq, wk, eps, 32)
+    assert torch.equal(qkv[:, 40:], v)
+    for a, w, got in ((q, wq, qkv[:, :32]), (k, wk, qkv[:, 32:40])):
+        z = norm(a) * w
+        left, right = z.chunk(2, -1)
+        ref = z * cos[:, None] + torch.cat([-right, left], -1) * sin[:, None]
+        torch.testing.assert_close(got, ref.to(dtype), atol=0.004, rtol=0.01)
+    pair = torch.randn(5, 2 * 9728, device="cuda", dtype=torch.float16)
+    gate, up = pair.chunk(2, -1)
+    torch.testing.assert_close(kernels.silu_mul_fp16(pair), torch.nn.functional.silu(gate) * up, atol=0.002, rtol=0.002)
+    for fn, args in (
+        (kernels.rms_fp16, (x.half().T, weight, eps)),
+        (kernels.rms_fp8, (x.T, weight, eps)),
+        (kernels.qwen_rope_packed, (qkv, cos.T, sin, wq, wk, eps, 32)),
+        (kernels.rms_head, (x, ends[::2], weight, hw, None, eps)),
+        (kernels.silu_mul_fp16, (pair[:, ::2],)),
+        (kernels.silu_mul_fp8, (pair[:, ::2],)),
+        (kernels.quant_fp8, (x.T,)),
+    ):
+        with pytest.raises(ValueError, match="contiguous"):
+            fn(*args)
+
+
+@needs_fast
+@needs_fp8
+@torch.inference_mode()
+def test_cuda_packed_fp8_kernels_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s2aff.v2 import _packed_kernels as kernels
+
+    monkeypatch.setattr(_packed, "_FP8_CHECKED", {})
+    monkeypatch.setenv("S2AFF_QWEN_FP8", "1")
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(81)
+    before = torch.cuda.get_rng_state()
+    assert _packed.fp8_available(device)
+    assert torch.equal(before, torch.cuda.get_rng_state())
+    x = torch.randn(137, 2560, device=device, dtype=torch.bfloat16)
+    x[1].zero_()
+    w = torch.rand(2560, device=device, dtype=torch.float16)
+    pair = torch.randn(7, 19456, device=device, dtype=x.dtype)
+    gate, up = pair.chunk(2, -1)
+    ref = torch.nn.functional.silu(gate) * up
+    rms = (x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)).bfloat16()
+    a, sa = kernels.quant_fp8(x)
+    for (q, s), expected in (
+        ((a, sa), x),
+        (kernels.rms_fp8(x, w, 1e-6), rms.float() * w),
+        (kernels.silu_mul_fp8(pair), ref),
+    ):
+        assert q.dtype == torch.float8_e4m3fn and s.shape == (len(q), 1) and (s > 0).all()
+        assert (q.float() * s - expected.float()).norm() < 0.04 * expected.float().norm()
+    # An identity product has no reduction error. Check both scale axes,
+    # the partial M tile and fused residual addition exactly.
+    eye = torch.eye(64, device=device).to(torch.float8_e4m3fn)
+    exact_a = a[:, :64].contiguous()
+    rows = torch.arange(137, device=device).float().remainder(4)[:, None] + 1
+    cols = torch.arange(64, device=device).float().remainder(8)[None, :] + 1
+    truth = exact_a.float() * rows * cols
+    assert torch.equal(kernels.fp8_mm(exact_a, eye, rows, cols), truth.bfloat16())
+    residual = torch.ones_like(truth, dtype=torch.bfloat16)
+    kernels.fp8_mm(exact_a, eye, rows, cols, out=residual, add_out=True)
+    assert torch.equal(residual, (truth + 1).bfloat16())
+
+    def check_product(got: torch.Tensor, ref: torch.Tensor) -> None:
+        # Tensor-core accumulation differs from fp32, especially near cancellation.
+        # Bound absolute error near zero and overall relative L2 error separately.
+        torch.testing.assert_close(got.float(), ref, rtol=0.008, atol=0.008)
+        assert (got.float() - ref).norm() < 0.004 * ref.norm()
+
+    for n in (64, 128, 256):
+        b, sb = _packed._quant_weight_fp8_colwise(torch.randn(n, 2560, device=device) * 0.02)
+        expected = (a.float() @ b.float()) * (sa * sb)
+        actual = kernels.fp8_mm(a, b, sa, sb)
+        check_product(actual, expected)
+        assert torch.equal(kernels.fp8_mm(a[-1:], b, sa[-1:], sb), actual[-1:])
+        out = torch.ones_like(actual)
+        assert kernels.fp8_mm(a, b, sa, sb, out=out, add_out=True) is out
+        check_product(out, expected + 1)
+        empty = kernels.fp8_mm(a[:0], b, sa[:0], sb)
+        assert empty.shape == (0, n) and empty.dtype == torch.bfloat16 and empty.device == device
+    for i, invalid in enumerate(
+        (
+            [a.float(), a.cpu(), a.T.contiguous().T],
+            [b.half(), b.cpu()],
+            [sa[:-1], sa.half(), sa.cpu(), sa.repeat(1, 2)[:, 0]],
+            [sb[:, :-1], sb.half(), sb.cpu()],
+        )
+    ):
+        for bad in invalid:
+            args = [a, b, sa, sb]
+            args[i] = bad
+            with pytest.raises(ValueError):
+                kernels.fp8_mm(*args)
+    for bad in (out[:-1], out.half(), out.cpu(), out.T.contiguous().T, None):
+        with pytest.raises(ValueError):
+            kernels.fp8_mm(a, b, sa, sb, out=bad, add_out=True)
+
+
+def _qwen4b_reader(*, bidir: bool) -> Reader:
+    torch.manual_seed(42)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=2560,
+        intermediate_size=9728,
+        num_hidden_layers=1,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        use_cache=False,
+        attn_implementation="sdpa",
+    )
+    reader = Reader(Qwen3Model(cfg), 2560, pad=0)
+    reader.bidir = bidir
+    reader.encoder.layers[0].self_attn.is_causal = not bidir
+    if bidir:
+        adapters.apply(reader, rank=8, alpha=16, dropout=0)
+        for module in reader.modules():
+            if isinstance(module, adapters.LoRALinear):
+                torch.nn.init.normal_(module.lora_B, std=0.005)
+                module.fold_scale()
+    reader.encoder.half()
+    return reader.cuda().eval()
+
+
+@needs_fast
+@torch.inference_mode()
+@pytest.mark.parametrize("bidir", [True, False])
+def test_cuda_packed_qwen_reference_and_invariance(bidir: bool) -> None:
+    reader = _qwen4b_reader(bidir=bidir)
+    rows = [
+        ListInput(i, torch.randint(1, 64, (n,)).tolist(), [0, n // 2, n - 1], [0] * 3, [1] * 3)
+        for i, n in enumerate((31, 135, 2049, 67))
+    ]
+    reference = torch.stack([reader([row]) for row in rows])
+
+    def scores(pack: _packed.PackedQwen, inputs: list[ListInput]) -> dict[int, torch.Tensor]:
+        results = {}
+        for group, batch in pack.batches(inputs):
+            values = pack.run(batch)[: batch.count].view(len(group), 3)
+            for row, logits in zip(group, values, strict=True):
+                results[row.index] = logits
+        return results
+
+    def invariant(pack: _packed.PackedQwen) -> torch.Tensor:
+        batch = scores(pack, rows)
+        shuffled = scores(pack, [rows[i] for i in (3, 2, 0, 1)])
+        for row in rows:
+            assert torch.equal(batch[row.index], shuffled[row.index])
+            assert torch.equal(batch[row.index], scores(pack, [row])[row.index])
+        return torch.stack([batch[row.index] for row in rows])
+
+    fp16 = invariant(_packed.PackedQwen(reader))
+    torch.testing.assert_close(fp16, reference, atol=0.005, rtol=0.005)
+    if torch.cuda.get_device_capability() >= (8, 9):
+        packed = _packed.PackedQwen(reader, use_fp8=True)
+        fp8 = invariant(packed)
+        assert (fp8 - fp16).norm() < 0.2 * fp16.norm()
+        packed.release_replaced_weights()
+        assert torch.equal(fp8, invariant(packed))
+        for model in (reader, reader.encoder):
+            with pytest.raises(RuntimeError, match="released FP16"):
+                model.load_state_dict({}, strict=False)
+
+
+@needs_fast
+@torch.inference_mode()
+@pytest.mark.parametrize("four_b", [False, True])
+def test_cuda_qwen_dispatch_and_graphs(monkeypatch: pytest.MonkeyPatch, four_b: bool) -> None:
+    from types import SimpleNamespace
+
+    from s2aff.v2 import _fixed, serving
+    from test_v2_fast_mode import mmbert, qwen_reader, specter
+
+    monkeypatch.setenv("S2AFF_PACKED_QWEN", "1")
+    monkeypatch.setenv("S2AFF_QWEN_FP8", "0")
+    reader = _qwen4b_reader(bidir=True) if four_b else Reader(qwen_reader(), 2048, pad=0)
+    scorer = Scorer(reader, SimpleNamespace(model=QWEN), "cuda", budget=1024, size=8)
+    index = specter()
+    fast = Scorer(mmbert(), SimpleNamespace(), "cuda")
+    assert _packed.enable(index, fast, [scorer])
+    with serving.cuda_graphs(index, fast, scorer):
+        if four_b:
+            assert isinstance(scorer._packed, _packed.PackedQwen) and not scorer._packed.use_fp8
+            assert scorer._fused is None and scorer._graphs is None and serving.captured_shapes(scorer) == 0
+            reader.load_state_dict(reader.state_dict())
+            assert scorer._packed is None
+        else:
+            assert isinstance(scorer._fused, _fixed.FusedQwen) and scorer._packed is None
+            assert scorer._graphs is not None
+            ids = torch.ones((8, 64), device="cuda", dtype=torch.long)
+            assert scorer._graphs.replay(reader.encoder, ids, ids.bool()) is not None
+            assert serving.captured_shapes(scorer) == 1

@@ -26,6 +26,14 @@ _LOG = logging.getLogger(__name__)
 _CAPTURE = Lock()
 
 
+def _supports_bf16(device: torch.device) -> bool:
+    """Check native bf16 on the encoder device, even when another GPU is current."""
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_bf16_supported(including_emulation=False)
+
+
 def _shapes(step: int, limit: int, budget: int, size: int) -> frozenset[tuple[int, int]]:
     return frozenset((min(size, budget // width), width) for width in range(step, limit + 1, step))
 
@@ -177,7 +185,8 @@ class _EncoderGraphs:
     def _capture(self, ids: Tensor, mask: Tensor) -> _Replay:
         static_ids, static_mask = ids.clone(), mask.clone()
         # A cached bf16 copy of an fp32 master can be freed after capture, leaving a dangling pointer.
-        with _CAPTURE, torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._retrieval, cache_enabled=False):
+        use_bf16 = self._retrieval and _supports_bf16(self._device)
+        with _CAPTURE, torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16, cache_enabled=False):
 
             def reference(x: Tensor, m: Tensor) -> Tensor:
                 return _fixed_hidden(self._encoder, x, m)
@@ -367,7 +376,8 @@ def captured_shapes(stage: Index | Scorer) -> int:
     """Count successful captures while the serving context is active, excluding eager fallbacks."""
     packed = stage._packed
     if packed is not None:
-        return packed.graph.captured() if packed.graph is not None else 0
+        graph = getattr(packed, "graph", None)
+        return graph.captured() if graph is not None else 0
     return stage._graphs.captured() if stage._graphs is not None else 0
 
 
@@ -378,8 +388,9 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     Enter once before accepting requests and exit after draining them. Keep weights and
     device placement fixed. Loading a state dict retires that encoder's graphs until the
     next context. CPU, dynamic batches and unrecognized configurations stay eager.
-    In fast mode, the retriever and mmBERT each replay one packed shape, and Qwen
-    readers replay their fused projections without comparing them to the reference.
+    SPECTER3 and mmBERT each replay one packed shape in fast mode. PackedQwen
+    (4B, native SM89+ FP8 or fixed-shape FP16) runs eagerly. FusedQwen (including
+    v2.0.1's 1.7B readers) replays padded buckets without reference comparison.
     The graphs on one device share a memory pool, a replay stream and a lock, so
     replays of different stages are serialized on the GPU. Each Qwen reader after
     the first gets its own arena, so Accurate's two seeds can replay concurrently.
@@ -388,7 +399,7 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     with ExitStack() as stack:
         for stage in stages:
             packed = stage._packed
-            if stage._graphs is not None or (packed is not None and packed.graph is not None):
+            if stage._graphs is not None or getattr(packed, "graph", None) is not None:
                 raise RuntimeError("CUDA graphs already enabled on this stage")
             if packed is not None:
                 if not hasattr(packed, "static"):

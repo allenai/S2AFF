@@ -165,7 +165,7 @@ def gather_kv(qkv: Tensor, index: Tensor) -> Tensor:
 
 @triton.jit
 def _rms_fp16_kernel(X, W, O, D: tl.constexpr, BLOCK: tl.constexpr, EPS: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, BLOCK)
     keep = i < D
     x = tl.load(X + row * D + i, mask=keep, other=0.0).to(tl.float32)
@@ -176,7 +176,7 @@ def _rms_fp16_kernel(X, W, O, D: tl.constexpr, BLOCK: tl.constexpr, EPS: tl.cons
 
 @triton.jit
 def _rms_fp8_kernel(X, W, O_FP8, SCALE, D: tl.constexpr, BLOCK: tl.constexpr, EPS: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, BLOCK)
     keep = i < D
     x = tl.load(X + row * D + i, mask=keep, other=0.0).to(tl.float32)
@@ -193,7 +193,7 @@ def _rms_fp8_kernel(X, W, O_FP8, SCALE, D: tl.constexpr, BLOCK: tl.constexpr, EP
 def _qwen_rope_packed_kernel(
     QKV, C, S, WQ, WK, TOTAL_DIM: tl.constexpr, Q_GROUPS: tl.constexpr, EPS: tl.constexpr, IS_BF16: tl.constexpr
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     slot = tl.program_id(1) * 8 + tl.arange(0, 8)
     i = tl.arange(0, 64)
     off = row * TOTAL_DIM + slot[:, None] * 128 + i[None, :]
@@ -222,8 +222,8 @@ def _qwen_rope_packed_kernel(
 
 @triton.jit
 def _silu_mul_fp16_kernel(P, O, N, H: tl.constexpr, B: tl.constexpr):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    valid = i < N * H
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    valid = i < tl.cast(N, tl.int64) * H
     j = (i // H) * 2 * H + i % H
     a = tl.load(P + j, mask=valid, other=0.0).to(tl.float32)
     b = tl.load(P + j + H, mask=valid, other=0.0)
@@ -232,7 +232,7 @@ def _silu_mul_fp16_kernel(P, O, N, H: tl.constexpr, B: tl.constexpr):
 
 @triton.jit
 def _silu_mul_amax_kernel(P, O_BF16, AMAX_I32, H: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     col_off = tl.program_id(1) * BLOCK
     idx = col_off + tl.arange(0, BLOCK)
     keep = idx < H
@@ -248,8 +248,8 @@ def _silu_mul_amax_kernel(P, O_BF16, AMAX_I32, H: tl.constexpr, BLOCK: tl.conste
 
 @triton.jit
 def _quant_from_amax_kernel(X, AMAX_I32, O_FP8, SCALE, N, H: tl.constexpr, B: tl.constexpr):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    valid = i < N * H
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    valid = i < tl.cast(N, tl.int64) * H
     row = i // H
     col = i % H
     amax = tl.load(AMAX_I32 + row, mask=valid, other=0).to(tl.float32, bitcast=True)
@@ -261,7 +261,7 @@ def _quant_from_amax_kernel(X, AMAX_I32, O_FP8, SCALE, N, H: tl.constexpr, B: tl
 
 @triton.jit
 def _quant_fp8_kernel(X, O_FP8, SCALE, D: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, BLOCK)
     keep = i < D
     x = tl.load(X + row * D + i, mask=keep, other=0.0).to(tl.float32)
@@ -383,8 +383,8 @@ def _fp8_gemm_kernel(
 ):
     # Data-parallel SM89+ FP8 Tensor Core GEMM (zero Stream-K): every row accumulates K in
     # the exact same deterministic order, guaranteeing bit-for-bit row-position and M invariance.
-    pid = tl.program_id(0)
-    num_pid_m = tl.cdiv(M, BM)
+    pid = tl.program_id(0).to(tl.int64)
+    num_pid_m = tl.cdiv(tl.cast(M, tl.int64), BM)
     num_pid_n = N // BN
     num_pid_in_group = GROUP_M * num_pid_n
     group_id = pid // num_pid_in_group
@@ -431,7 +431,14 @@ def fp8_mm(
     """Rowwise-scaled SM89+ FP8 GEMM ``(a_fp8 @ b_fp8) * scale_a * scale_b`` into bf16 (with optional fused add)."""
     m, k = a_fp8.shape
     bk_dim, n = b_fp8.shape
-    if bk_dim != k or k % 64 != 0 or n % 64 != 0:
+    if a_fp8.dtype != float8_e4m3fn or b_fp8.dtype != float8_e4m3fn:
+        raise ValueError("Expected float8_e4m3fn GEMM inputs")
+    if not a_fp8.is_cuda or b_fp8.device != a_fp8.device:
+        raise ValueError("Expected FP8 inputs on the same CUDA device")
+    for scale, size in ((scale_a, m), (scale_b, n)):
+        if scale.numel() != size or scale.dtype != float32 or scale.device != a_fp8.device:
+            raise ValueError("Expected one fp32 scale per row or column on the input device")
+    if bk_dim != k or not k or not n or k % 64 != 0 or n % 64 != 0:
         raise ValueError(f"Expected FP8 GEMM shapes with K%64==0 and N%64==0, got ({m},{k}) @ ({bk_dim},{n})")
     if not (a_fp8.is_contiguous() and scale_a.is_contiguous() and scale_b.is_contiguous()):
         raise ValueError("Expected contiguous FP8 activations and scales")
@@ -439,6 +446,10 @@ def fp8_mm(
         if add_out:
             raise ValueError("add_out=True requires an output tensor")
         out = empty((m, n), device=a_fp8.device, dtype=bfloat16)
+    elif out.shape != (m, n) or out.dtype != bfloat16 or out.device != a_fp8.device or not out.is_contiguous():
+        raise ValueError("Expected contiguous (M, N) bf16 output on the input device")
+    if m == 0:
+        return out
     bm, bk = 128, 64
     bn = 256 if n % 256 == 0 else (128 if n % 128 == 0 else 64)
     grid = (triton.cdiv(m, bm) * (n // bn),)
@@ -482,8 +493,8 @@ def _rms_head_kernel(
     HAS_BIAS: tl.constexpr,
 ):
     # One program per readout token: identical reduction tree for E=1 (singleton) and E=384 (batch).
-    row = tl.program_id(0)
-    src = tl.load(ENDS + row)
+    row = tl.program_id(0).to(tl.int64)
+    src = tl.load(ENDS + row).to(tl.int64)
     i = tl.arange(0, BLOCK)
     keep = i < D
     x = tl.load(H + src * D + i, mask=keep, other=0.0).to(tl.float16).to(tl.float32)

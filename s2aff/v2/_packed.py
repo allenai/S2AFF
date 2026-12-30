@@ -1,7 +1,6 @@
 """Fast mode: packed, prefix-cached encoders and a bf16 retrieval scan for CUDA serving.
 
-Fast mode replaces three exact v2.0.1 computations with faster ones that agree closely
-but not bit for bit:
+Fast mode accelerates the following stages with small numerical differences:
 
 * SPECTER3 queries run as packed variable-length rows in one fixed 2,048-token shape.
   The instruction prefix shared by every query is computed once per shape and its keys
@@ -10,8 +9,10 @@ but not bit for bit:
 * Retrieval scans a bf16 copy of the registry, then rescores the top 64 cards of each
   query exactly in fp32 and ranks them by that score.
 
-Fused fp16 Qwen projections live in ``_fixed.FusedQwen``. Each computation depends only
-on its own string, so results do not depend on batch size, order or neighboring inputs.
+SPECTER3 and mmBERT can replay CUDA graphs. Qwen3-4B runs eagerly with PackedQwen
+and varlen FlashAttention-2, using native Triton FP8 on verified SM89+ devices or
+fixed-shape FP16. The v2.0.1 1.7B readers retain graph-backed ``_fixed.FusedQwen``.
+Each string is independent of batch size, order and neighboring inputs.
 CUDA graph replay and eager execution run the same kernels with the same shapes.
 """
 
@@ -530,9 +531,10 @@ def fp8_available(device: torch.device) -> bool:
             from . import _packed_kernels as kernels
 
             with torch.cuda.device(device):
-                x = torch.randn((160, 64), device=device, dtype=torch.bfloat16)
+                generator = torch.Generator(device=device).manual_seed(0)
+                x = torch.randn((160, 64), device=device, dtype=torch.bfloat16, generator=generator)
                 x[133].copy_(x[0])
-                w = torch.randn((256, 64), device=device, dtype=torch.bfloat16) * 0.1
+                w = torch.randn((256, 64), device=device, dtype=torch.bfloat16, generator=generator) * 0.1
                 ref = F.linear(x, w)
                 xq, sa = kernels.quant_fp8(x)
                 wqt, sbt = _quant_weight_fp8_colwise(w.float())
@@ -568,7 +570,7 @@ def _quant_weight_fp8_colwise(wf: Tensor) -> tuple[Tensor, Tensor]:
 
 
 class PackedQwen:
-    """Zero-filler packed varlen FlashAttention-2 Qwen3 reader (1.7B or 4B; native SM89+ FP8 or pure FP16).
+    """Eager Qwen3-4B reader with varlen FlashAttention-2 and no filler in FP8 mode.
 
     In FP8 mode (SM89+ Ada/Hopper/Blackwell), any LoRA adapter is merged in fp32 per layer and
     quantized per-channel to ``float8_e4m3fn`` (``3.75 GiB`` per 4B reader, zero dynamic LoRA overhead).
@@ -589,7 +591,6 @@ class PackedQwen:
         self.reader = reader
         self.encoder: nn.Module = encoder
         self.device = reader.head.weight.device
-        self.graph: _StaticGraph | None = None
         self.use_fp8 = use_fp8
         default_budget = QWEN_FP8_TOKENS if use_fp8 else QWEN_TOKENS
         self.budget = default_budget if budget is None else budget
@@ -695,7 +696,11 @@ class PackedQwen:
             return
         from .adapters import LoRALinear
 
+        def reject_reload(*args: Any) -> None:
+            raise RuntimeError("PackedQwen released FP16 weights for FP8 serving. Reload the bundle to change weights.")
+
         encoder: Any = self.encoder
+        encoder.register_load_state_dict_pre_hook(reject_reload)
         for layer in encoder.layers:
             for mod in (
                 layer.self_attn.q_proj,
@@ -835,40 +840,68 @@ def _warm_up(
     from . import _fixed, serving
 
     use_packed_qwen = os.environ.get("S2AFF_PACKED_QWEN", "1").strip().lower() not in ("0", "false", "no", "off")
-    use_fp8 = use_packed_qwen and fp8_available(device)
     payload, sizes, _ = pack_static([[0, 0]], [[1]], READER_TOKENS, READER_SLOTS, READER_LENGTH, READER_OUTPUTS)
     with torch.cuda.device(device):
         packed_index.encode(["warm-up"])
         packed_reader.forward(*upload(payload, sizes, packed_reader.device), READER_LENGTH)
         fused: list[_fixed.FusedQwen | None] = []
-        packed_qwen: list[PackedQwen | None] = []
+        selected: list[Scorer | None] = []
         for reader in qwen:
             enc = reader.reader.encoder
             if _fixed.fusable(enc) is not None:
                 fused.append(None)
-                packed_qwen.append(None)
-            elif use_packed_qwen and isinstance(enc, transformers.Qwen3Model):
+                selected.append(None)
+            elif use_packed_qwen and _is_qwen3_4b(enc):
                 fused.append(None)
-                packed_qwen.append(PackedQwen(reader.reader, use_fp8=use_fp8))
+                selected.append(reader)
             else:
                 fused.append(_fixed.FusedQwen.of(enc, serving._QWEN))
-                packed_qwen.append(None)
+                selected.append(None)
         height, width = min(serving._QWEN, key=lambda shape: shape[0] * shape[1])
-        for forward, pq, reader in zip(fused, packed_qwen, qwen, strict=True):
-            if pq is not None:
-                if pq.use_fp8:
-                    q_payload, q_sizes, q_max = pack_flat([[0] * 16], [[15]])
-                    pq.forward(*upload(q_payload, q_sizes, reader.device), q_max)
-                else:
-                    q_payload, q_sizes, _ = pack_static(
-                        [[0] * 16], [[15]], pq.budget, pq.slots, pq.length, QWEN_OUTPUTS
-                    )
-                    pq.forward(*upload(q_payload, q_sizes, reader.device), pq.length)
-            elif forward is not None:
+        for forward, reader in zip(fused, qwen, strict=True):
+            if forward is not None:
                 ids = torch.zeros((height, width), dtype=torch.long, device=reader.device)
                 forward(ids, torch.ones_like(ids, dtype=torch.bool))
         torch.cuda.synchronize(device)
-    return fused, packed_qwen
+        if any(reader is not None for reader in selected) and fp8_available(device):
+            try:
+                return fused, _warm_packed(selected, use_fp8=True)
+            except Exception as error:  # noqa: BLE001 - includes Triton compiler failures and CUDA OOM
+                _LOG.warning("PackedQwen FP8 warm-up failed (%s), retrying in FP16", error)
+            # Leave the exception frame before releasing cached blocks. Both readers
+            # must retry together because Accurate can share their packed inputs.
+            torch.cuda.empty_cache()
+        return fused, _warm_packed(selected, use_fp8=False)
+
+
+def _warm_packed(selected: Sequence[Scorer | None], *, use_fp8: bool) -> list[PackedQwen | None]:
+    """Test all selected readers before releasing any shared projection weights."""
+    packed = [PackedQwen(r.reader, use_fp8=use_fp8) if r is not None else None for r in selected]
+    for pq in packed:
+        if pq is None:
+            continue
+        if use_fp8:
+            payload, sizes, maximum = pack_flat([[0] * 16], [[15]])
+        else:
+            payload, sizes, _ = pack_static([[0] * 16], [[15]], pq.budget, pq.slots, pq.length, QWEN_OUTPUTS)
+            maximum = pq.length
+        out = pq.forward(*upload(payload, sizes, pq.device), maximum)
+        if not torch.isfinite(out).all():
+            raise RuntimeError("Non-finite PackedQwen warm-up logits")
+    return packed
+
+
+def _retire_packed_qwen(readers: Sequence[Scorer]) -> Callable[..., None]:
+    """Retire shared FP16 packs together when an encoder or its adapters change."""
+    refs = [weakref.ref(r) for r in readers]
+
+    def hook(*args: Any) -> None:
+        for ref in refs:
+            owner = ref()
+            if owner is not None:
+                owner._packed = None
+
+    return hook
 
 
 def _is_qwen3_4b(encoder: Any) -> bool:
@@ -956,9 +989,13 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
     assert packed_index is not None and packed_reader is not None
     # Release unused fp32 retriever projections (~1.64 GiB) now that bf16 packed warm-up succeeded.
     packed_index.offload_projections()
+    retire = _retire_packed_qwen([r for r, pq in zip(qwen, packed_qwen, strict=True) if pq is not None])
     for pq in packed_qwen:
         if pq is not None:
-            pq.release_replaced_weights()
+            if pq.use_fp8:
+                pq.release_replaced_weights()
+            else:
+                pq.encoder.register_load_state_dict_pre_hook(retire)
     # Fusion/FP8 quantization frees each Qwen layer's original projection storage. Return those
     # cached blocks to the driver, or they fragment the allocator and raise peak reserved memory.
     torch.cuda.empty_cache()
