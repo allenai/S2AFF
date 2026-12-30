@@ -25,7 +25,7 @@ from .serving import _EncoderGraphs
 
 if TYPE_CHECKING:
     from ._fixed import FusedQwen
-    from ._packed import PackedReader
+    from ._packed import PackedQwen, PackedReader
 
 _LOG = logging.getLogger(__name__)
 MMBERT = "base"
@@ -528,6 +528,24 @@ class Reader(nn.Module):
             for mod in reader.modules():
                 if isinstance(mod, adapters.LoRALinear):
                     mod.fold_scale()
+            # When only a single adapter is loaded (e.g. Balanced preset), merge it into
+            # the base weights in-place so serving pays zero dynamic LoRA GEMM overhead.
+            if len(checkpoints) == 1:
+                with torch.no_grad():
+                    for layer in reader.encoder.layers:
+                        for parent, names in (
+                            (layer.self_attn, ("q_proj", "k_proj", "v_proj", "o_proj")),
+                            (layer.mlp, ("gate_proj", "up_proj", "down_proj")),
+                        ):
+                            for name in names:
+                                mod = getattr(parent, name)
+                                if isinstance(mod, adapters.LoRALinear):
+                                    scale = 1.0 if mod._folded_scale else (mod.alpha / mod.rank)
+                                    merged = (
+                                        mod.base.weight.float() + scale * (mod.lora_B.float() @ mod.lora_A.float())
+                                    ).to(mod.base.weight.dtype)
+                                    mod.base.weight.copy_(merged)
+                                    setattr(parent, name, mod.base)
             reader.requires_grad_(False).eval()
             if any(p.is_meta for p in reader.parameters()) or any(b.is_meta for b in reader.buffers()):
                 raise RuntimeError(f"Uninitialized meta tensor in shared reader: {ckpt}")
@@ -556,8 +574,8 @@ class Scorer:
         self.budget, self.size = budget, size
         self._fixed_shapes = fp16 and self.reader.head.weight.is_cuda
         self._graphs: _EncoderGraphs | None = None
-        # Fast mode (see _packed.enable): packed mmBERT, or fused Qwen projections.
-        self._packed: PackedReader | None = None
+        # Fast mode (see _packed.enable): packed mmBERT/Qwen, or fused Qwen projections.
+        self._packed: PackedReader | PackedQwen | None = None
         self._fused: FusedQwen | None = None
 
     def same_inputs(self, other: Scorer) -> bool:
@@ -636,7 +654,7 @@ class Scorer:
             layout.extend((row.index, len(row.ends)) for row in batch)
             if isinstance(tensors, Batch):
                 if self._packed is None:
-                    raise RuntimeError("Packed inputs require a packed mmBERT reader")
+                    raise RuntimeError("Packed inputs require a packed reader")
                 logits = self._packed.run(tensors)
             else:
                 logits = self.reader._run(tensors, self._graphs, self._fused)

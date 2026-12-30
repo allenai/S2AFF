@@ -841,3 +841,135 @@ def test_per_preset_routed_blend_weight(tmp_path: Path) -> None:
     (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="routed_blend_weight"):
         _bundle.verify(root, "balanced", manifest_sha256=None, ror_version="v2.17")
+
+
+def test_load_shared_merges_single_adapter_and_fp8_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from s2aff.v2 import _packed, serving
+
+    # 1. FP8 availability checks: CPU returns False, S2AFF_QWEN_FP8=0 forces False
+    assert _packed.fp8_available(torch.device("cpu")) is False
+    monkeypatch.setenv("S2AFF_QWEN_FP8", "0")
+    assert _packed.fp8_available(torch.device("cuda")) is False
+
+    # 2. Per-channel FP8 weight quantization produces exact col-major [K, N] + [1, N] fp32 scale
+    torch.manual_seed(0)
+    w = torch.randn(32, 64, dtype=torch.float32) * 0.25
+    wq_t, sb = _packed._quant_weight_fp8_colwise(w)
+    assert wq_t.shape == (64, 32) and wq_t.dtype == torch.float8_e4m3fn
+    assert wq_t.stride() == (1, 64)
+    assert sb.shape == (1, 32) and sb.dtype == torch.float32
+    recon = (wq_t.float() * sb).t()
+    assert (recon - w).abs().mean().item() / w.abs().mean().item() < 0.05
+
+    # 3. serving.cuda_graphs cleanly skips dynamic packed stages without .static (e.g. PackedQwen)
+    class _FakeDynamicPacked:
+        graph = None
+
+    class _FakeStage:
+        _graphs = None
+        _packed = _FakeDynamicPacked()
+
+    fake = _FakeStage()
+    with serving.cuda_graphs(fake):  # type: ignore[arg-type]
+        assert fake._packed.graph is None
+        assert serving.captured_shapes(fake) == 0  # type: ignore[arg-type]
+
+    # 4. Single-adapter load_shared merges LoRA in-place (zero LoRALinear remaining) and matches unmerged
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        use_cache=False,
+    )
+    base_dir = tmp_path / "qbase"
+    base_dir.mkdir()
+    cfg.save_pretrained(base_dir)
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    tok = Tokenizer(WordLevel({"<pad>": 0, "<unk>": 1, "a": 2, "b": 3}, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", eos_token="<pad>").save_pretrained(base_dir)
+
+    rich = tmp_path / "ror_rich.jsonl"
+    rich.write_text(
+        json.dumps(
+            {
+                "id": "https://ror.org/000000001",
+                "display": "Alpha Institute",
+                "names": ["Alpha Institute"],
+                "acronyms": [],
+                "city": "Boston",
+                "admin1": "MA",
+                "cc": "US",
+                "types": ["education"],
+                "status": "active",
+                "parents": [],
+                "children": [],
+                "related": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    table, card_tokens = qcards.load_table(rich, "qcards-v2.1@96")
+
+    torch.manual_seed(11)
+    enc = Qwen3Model(cfg).eval()
+    base_pt = tmp_path / "qwen_base.pt"
+    torch.save({"config": {"base_config_sha256": digest(base_dir / "config.json")}, "encoder": enc.state_dict()}, base_pt)
+
+    r_ref = Reader(enc, 32, pad=0)
+    r_ref.bidir = True
+    for layer in r_ref.encoder.layers:
+        layer.self_attn.is_causal = False
+    adapters.apply(r_ref, rank=4, alpha=8, dropout=0.0)
+    for mod in r_ref.modules():
+        if isinstance(mod, adapters.LoRALinear):
+            torch.nn.init.normal_(mod.lora_B, std=0.05)
+    ckpt1 = tmp_path / "q1.pt"
+    torch.save(
+        {
+            "config": {
+                "model": QWEN,
+                "readout": "card",
+                "bidir": True,
+                "cards": "qcards-v21",
+                "card_tokens": card_tokens,
+                "adapter": "lora",
+                "adapter_rank": 4,
+                "adapter_alpha": 8,
+                "adapter_dropout": 0.0,
+                "base_config_sha256": digest(base_dir / "config.json"),
+            },
+            "adapter": adapters.trainable_state(r_ref),
+        },
+        ckpt1,
+    )
+
+    [(r_single, _)] = Reader.load_shared(base_dir, base_pt, table, [ckpt1], "cpu", fp16=False, card_tokens=card_tokens)
+    assert not any(isinstance(m, adapters.LoRALinear) for m in r_single.modules())
+
+    [(r_pair0, _), (r_pair1, _)] = Reader.load_shared(
+        base_dir, base_pt, table, [ckpt1, ckpt1], "cpu", fp16=False, card_tokens=card_tokens
+    )
+    assert any(isinstance(m, adapters.LoRALinear) for m in r_pair0.modules())
+    assert r_pair0.encoder.layers[0].self_attn.q_proj.base.weight.data_ptr() == (
+        r_pair1.encoder.layers[0].self_attn.q_proj.base.weight.data_ptr()
+    )
+
+    from s2aff.v2.reader import _Tensors
+
+    ids = torch.tensor([[2, 3, 2, 0]])
+    mask = torch.tensor([[True, True, True, False]])
+    pos = torch.tensor([0, 1, 2])
+    with torch.no_grad():
+        y_single = r_single._run(_Tensors(ids, mask, pos, True))
+        y_pair = r_pair0._run(_Tensors(ids, mask, pos, True))
+    assert (y_single - y_pair).abs().max().item() < 1e-5

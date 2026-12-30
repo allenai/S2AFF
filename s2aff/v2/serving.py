@@ -391,6 +391,8 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
             if stage._graphs is not None or (packed is not None and packed.graph is not None):
                 raise RuntimeError("CUDA graphs already enabled on this stage")
             if packed is not None:
+                if not hasattr(packed, "static"):
+                    continue
                 # A fast-mode retriever or mmBERT replays one packed shape instead.
                 static = _StaticGraph(packed.static, arenas.get(packed.device, reader=False))
                 hook = packed.encoder.register_load_state_dict_pre_hook(lambda *args, g=static: g.close())

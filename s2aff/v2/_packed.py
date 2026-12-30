@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 import torch
@@ -43,6 +44,13 @@ _TRANSFORMERS = "4.57.6"
 READER_TOKENS, READER_ROWS, READER_LENGTH = 4096, 32, 1024
 READER_SLOTS = READER_ROWS + READER_TOKENS // READER_LENGTH
 READER_OUTPUTS = READER_ROWS * 8
+# Qwen3 reader: packed variable-length FlashAttention-2.
+# FP8 mode uses a data-parallel Triton FP8 Tensor Core GEMM (row- and M-invariant -> zero-filler
+# pack_flat up to 4,096 tokens). Pure FP16 fallback uses fixed-shape pack_static (2,048 tokens)
+# so cuBLAS executes identical reductions for singletons, batches and shuffles.
+QWEN_TOKENS, QWEN_FP8_TOKENS, QWEN_ROWS, QWEN_LENGTH = 2048, 4096, 16, 2048
+QWEN_OUTPUTS = 384
+_FP8_MAX = 448.0
 # SPECTER3: up to 96 queries in 2,048 packed tokens, after one shared instruction prefix.
 QUERY_TOKENS, QUERY_ROWS = 2048, 96
 # Rank the registry in fixed blocks of queries, then rescore candidates in fixed groups.
@@ -501,34 +509,366 @@ def _invalidate(index: weakref.ref[Index]) -> Callable[..., None]:
     return hook
 
 
+_FP8_CHECKED: dict[torch.device, bool] = {}
+
+
+@torch.inference_mode()
+def fp8_available(device: torch.device) -> bool:
+    """True when ``device`` supports accurate, row- and M-invariant SM89+ Triton FP8 GEMM."""
+    env = os.environ.get("S2AFF_QWEN_FP8")
+    if env is not None and env.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if device.type != "cuda" or not torch.version.cuda:
+        return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if device in _FP8_CHECKED:
+        return _FP8_CHECKED[device]
+    ok = False
+    try:
+        if torch.cuda.get_device_capability(device) >= (8, 9):
+            from . import _packed_kernels as kernels
+
+            with torch.cuda.device(device):
+                x = torch.randn((160, 64), device=device, dtype=torch.bfloat16)
+                x[133].copy_(x[0])
+                w = torch.randn((256, 64), device=device, dtype=torch.bfloat16) * 0.1
+                ref = F.linear(x, w)
+                xq, sa = kernels.quant_fp8(x)
+                wqt, sbt = _quant_weight_fp8_colwise(w.float())
+                out = kernels.fp8_mm(xq, wqt, sa, sbt)
+                out_s = kernels.fp8_mm(xq[:32].contiguous(), wqt, sa[:32].contiguous(), sbt)
+                rel = (out.float() - ref.float()).abs().mean().item() / max(ref.float().abs().mean().item(), 1e-6)
+                ok = bool(
+                    torch.isfinite(out).all().item()
+                    and rel < 0.15
+                    and torch.equal(out[0], out[133])
+                    and torch.equal(out[0], out_s[0])
+                )
+    except Exception:  # noqa: BLE001 - fall back to pure FP16 PackedQwen on any unsupported stack
+        ok = False
+    _FP8_CHECKED[device] = ok
+    return ok
+
+
+def _merged_weight_fp32(mod: Any) -> Tensor:
+    from .adapters import LoRALinear
+
+    if isinstance(mod, LoRALinear):
+        scale = 1.0 if mod._folded_scale else (mod.alpha / mod.rank)
+        return mod.base.weight.float() + scale * (mod.lora_B.float() @ mod.lora_A.float())
+    return mod.weight.float()
+
+
+def _quant_weight_fp8_colwise(wf: Tensor) -> tuple[Tensor, Tensor]:
+    amax = wf.abs().amax(dim=1, keepdim=True).clamp(min=1e-12)
+    scale = (amax / _FP8_MAX).to(torch.float32)
+    wq = (wf / scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn).contiguous()
+    return wq.t(), scale.t().contiguous()
+
+
+class PackedQwen:
+    """Zero-filler packed varlen FlashAttention-2 Qwen3 reader (1.7B or 4B; native SM89+ FP8 or pure FP16).
+
+    In FP8 mode (SM89+ Ada/Hopper/Blackwell), any LoRA adapter is merged in fp32 per layer and
+    quantized per-channel to ``float8_e4m3fn`` (``3.75 GiB`` per 4B reader, zero dynamic LoRA overhead).
+    In FP16 mode (SM80/SM86 Ampere or ``S2AFF_QWEN_FP8=0``), shared base weights are fused in-place
+    with zero duplication and run through varlen FlashAttention-2.
+    """
+
+    _base_fused: ClassVar[weakref.WeakKeyDictionary[Any, Tensor]] = weakref.WeakKeyDictionary()
+
+    def __init__(self, reader: Reader, *, use_fp8: bool = False, budget: int | None = None) -> None:
+        from . import _fixed
+        from .adapters import LoRALinear
+
+        encoder: Any = reader.encoder
+        problem = _fixed.fusable(encoder)
+        if problem is not None:
+            raise Unsupported(problem)
+        self.reader = reader
+        self.encoder: nn.Module = encoder
+        self.device = reader.head.weight.device
+        self.graph: _StaticGraph | None = None
+        self.use_fp8 = use_fp8
+        default_budget = QWEN_FP8_TOKENS if use_fp8 else QWEN_TOKENS
+        self.budget = default_budget if budget is None else budget
+        self.length = min(QWEN_LENGTH, self.budget)
+        self.slots = QWEN_ROWS + (self.budget + self.length - 1) // self.length
+
+        cfg: Any = encoder.config
+        self.q_heads = int(cfg.num_attention_heads)
+        self.kv_heads = int(cfg.num_key_value_heads)
+        self.head_dim = int(cfg.head_dim)
+        self.total_heads = self.q_heads + 2 * self.kv_heads
+        self.q_dim = self.q_heads * self.head_dim
+        self.kv_dim = self.kv_heads * self.head_dim
+        self.inter_dim = int(cfg.intermediate_size)
+        self.causal = bool(encoder.layers[0].self_attn.is_causal)
+
+        self.fp8_weights: list[
+            tuple[tuple[Tensor, Tensor], tuple[Tensor, Tensor], tuple[Tensor, Tensor], tuple[Tensor, Tensor]]
+        ] = []
+        self.fp16_weights: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
+        self.loras: list[
+            tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor] | None
+        ] = []
+
+        def base_lin(m: Any) -> Any:
+            return m.base if isinstance(m, LoRALinear) else m
+
+        def scaled_b_t(m: LoRALinear) -> Tensor:
+            b = m.lora_B if m._folded_scale else (m.lora_B * (m.alpha / m.rank))
+            return b.t().contiguous()
+
+        def fuse_base(group: tuple[Any, ...]) -> Tensor:
+            leader = group[0]
+            existing = self._base_fused.get(leader)
+            if existing is not None and _fixed._views(existing, group):
+                return existing
+            fused = torch.cat([m.weight for m in group])
+            at = 0
+            for m in group:
+                n = m.weight.shape[0]
+                m.weight.data = fused[at : at + n]
+                at += n
+            self._base_fused[leader] = fused
+            return fused
+
+        with torch.no_grad():
+            for layer in encoder.layers:
+                attn, mlp = layer.self_attn, layer.mlp
+                if use_fp8:
+                    w_qkv = _quant_weight_fp8_colwise(
+                        torch.cat(
+                            [
+                                _merged_weight_fp32(attn.q_proj),
+                                _merged_weight_fp32(attn.k_proj),
+                                _merged_weight_fp32(attn.v_proj),
+                            ]
+                        )
+                    )
+                    w_o = _quant_weight_fp8_colwise(_merged_weight_fp32(attn.o_proj))
+                    w_gu = _quant_weight_fp8_colwise(
+                        torch.cat([_merged_weight_fp32(mlp.gate_proj), _merged_weight_fp32(mlp.up_proj)])
+                    )
+                    w_d = _quant_weight_fp8_colwise(_merged_weight_fp32(mlp.down_proj))
+                    self.fp8_weights.append((w_qkv, w_o, w_gu, w_d))
+                    self.loras.append(None)
+                else:
+                    qb, kb, vb, ob = (
+                        base_lin(attn.q_proj),
+                        base_lin(attn.k_proj),
+                        base_lin(attn.v_proj),
+                        base_lin(attn.o_proj),
+                    )
+                    gb, ub, db = base_lin(mlp.gate_proj), base_lin(mlp.up_proj), base_lin(mlp.down_proj)
+                    qkv_w = fuse_base((qb, kb, vb))
+                    gu_w = fuse_base((gb, ub))
+                    self.fp16_weights.append((qkv_w, ob.weight, gu_w, db.weight))
+                    if isinstance(attn.q_proj, LoRALinear):
+                        aqkv = torch.cat(
+                            [attn.q_proj.lora_A, attn.k_proj.lora_A, attn.v_proj.lora_A], dim=0
+                        ).contiguous()
+                        agu = torch.cat([mlp.gate_proj.lora_A, mlp.up_proj.lora_A], dim=0).contiguous()
+                        self.loras.append(
+                            (
+                                aqkv,
+                                scaled_b_t(attn.q_proj),
+                                scaled_b_t(attn.k_proj),
+                                scaled_b_t(attn.v_proj),
+                                attn.o_proj.lora_A,
+                                scaled_b_t(attn.o_proj),
+                                agu,
+                                scaled_b_t(mlp.gate_proj),
+                                scaled_b_t(mlp.up_proj),
+                                mlp.down_proj.lora_A,
+                                scaled_b_t(mlp.down_proj),
+                            )
+                        )
+                    else:
+                        self.loras.append(None)
+
+    def release_replaced_weights(self) -> None:
+        """Drop replaced fp16 linear/LoRA CUDA storage once FP8 warm-up has succeeded."""
+        if not self.use_fp8:
+            return
+        from .adapters import LoRALinear
+
+        encoder: Any = self.encoder
+        for layer in encoder.layers:
+            for mod in (
+                layer.self_attn.q_proj,
+                layer.self_attn.k_proj,
+                layer.self_attn.v_proj,
+                layer.self_attn.o_proj,
+                layer.mlp.gate_proj,
+                layer.mlp.up_proj,
+                layer.mlp.down_proj,
+            ):
+                if isinstance(mod, LoRALinear):
+                    if mod.lora_A.is_cuda:
+                        mod.lora_A.data = torch.empty(0, dtype=torch.float16, device="cpu")
+                    if mod.lora_B.is_cuda:
+                        mod.lora_B.data = torch.empty(0, dtype=torch.float16, device="cpu")
+                    base = mod.base
+                else:
+                    base = mod
+                if base.weight.is_cuda:
+                    base.weight.data = torch.empty(0, dtype=torch.float16, device="cpu")
+
+    def forward(self, ids: Tensor, pos: Tensor, cu: Tensor, ends: Tensor, maximum: int) -> Tensor:
+        """Head logits at the readout tokens."""
+        with torch.cuda.device(self.device):
+            return self._forward(ids, pos, cu, ends, maximum)
+
+    def _forward(self, ids: Tensor, pos: Tensor, cu: Tensor, ends: Tensor, maximum: int) -> Tensor:
+        from . import _packed_kernels as kernels
+
+        enc: Any = self.encoder
+        hidden = enc.embed_tokens(ids)
+        if self.use_fp8:
+            hidden = hidden.to(torch.bfloat16)
+        cos, sin = _rotary(enc.rotary_emb, hidden, pos)
+        cos, sin = cos.contiguous(), sin.contiguous()
+        q_dim, kv_dim, inter = self.q_dim, self.kv_dim, self.inter_dim
+
+        if self.use_fp8:
+            for layer, (w_qkv, w_o, w_gu, w_d) in zip(enc.layers, self.fp8_weights, strict=True):
+                attn = layer.self_attn
+                x_q, sa = kernels.rms_fp8(hidden, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon)
+                qkv = kernels.fp8_mm(x_q, w_qkv[0], sa, w_qkv[1]).view(-1, self.total_heads, self.head_dim)
+                kernels.qwen_rope_packed(
+                    qkv, cos, sin, attn.q_norm.weight, attn.k_norm.weight, attn.q_norm.variance_epsilon, self.q_heads
+                )
+                q, k, v = qkv.split([self.q_heads, self.kv_heads, self.kv_heads], dim=1)
+                h = _varlen(q, k, v, cu, cu, maximum, self.causal, (-1, -1)).reshape(-1, q_dim)
+                h_q, sa = kernels.quant_fp8(h)
+                kernels.fp8_mm(h_q, w_o[0], sa, w_o[1], out=hidden, add_out=True)
+                x_q, sa = kernels.rms_fp8(
+                    hidden, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.variance_epsilon
+                )
+                gu = kernels.fp8_mm(x_q, w_gu[0], sa, w_gu[1])
+                act_q, sa = kernels.silu_mul_fp8(gu)
+                kernels.fp8_mm(act_q, w_d[0], sa, w_d[1], out=hidden, add_out=True)
+            return kernels.rms_head(
+                hidden, ends, enc.norm.weight, self.reader.head.weight, self.reader.head.bias, enc.norm.variance_epsilon
+            )
+        else:
+            for layer, (qkv_w, o_w, gu_w, d_w), lora in zip(enc.layers, self.fp16_weights, self.loras, strict=True):
+                attn = layer.self_attn
+                x = kernels.rms_fp16(hidden, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon)
+                qkv_flat = F.linear(x, qkv_w)
+                if lora is not None:
+                    aqkv, qbt, kbt, vbt, oa, obt, agu, gbt, ubt, da, dbt = lora
+                    aq, ak, av = F.linear(x, aqkv).chunk(3, dim=-1)
+                    qkv_flat[:, :q_dim].addmm_(aq, qbt)
+                    qkv_flat[:, q_dim : q_dim + kv_dim].addmm_(ak, kbt)
+                    qkv_flat[:, q_dim + kv_dim :].addmm_(av, vbt)
+                qkv = qkv_flat.view(-1, self.total_heads, self.head_dim)
+                kernels.qwen_rope_packed(
+                    qkv, cos, sin, attn.q_norm.weight, attn.k_norm.weight, attn.q_norm.variance_epsilon, self.q_heads
+                )
+                q, k, v = qkv.split([self.q_heads, self.kv_heads, self.kv_heads], dim=1)
+                h = _varlen(q, k, v, cu, cu, maximum, self.causal, (-1, -1)).reshape(-1, q_dim)
+                hidden = hidden + F.linear(h, o_w)
+                if lora is not None:
+                    hidden.addmm_(F.linear(h, oa), obt)
+                x = kernels.rms_fp16(
+                    hidden, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.variance_epsilon
+                )
+                gu_flat = F.linear(x, gu_w)
+                if lora is not None:
+                    ag, au = F.linear(x, agu).chunk(2, dim=-1)
+                    gu_flat[:, :inter].addmm_(ag, gbt)
+                    gu_flat[:, inter:].addmm_(au, ubt)
+                act = kernels.silu_mul_fp16(gu_flat)
+                hidden = hidden + F.linear(act, d_w)
+                if lora is not None:
+                    hidden.addmm_(F.linear(act, da), dbt)
+            return kernels.rms_head(
+                hidden, ends, enc.norm.weight, self.reader.head.weight, self.reader.head.bias, enc.norm.variance_epsilon
+            )
+
+    def batches(self, items: Sequence[ListInput]) -> Iterator[tuple[list[ListInput], Batch]]:
+        """Pack routed Qwen rows: zero-filler ``pack_flat`` in FP8 mode, fixed-shape ``pack_static`` in FP16."""
+        if self.use_fp8:
+            lengths = [len(x.tokens) for x in items]
+            outputs = [len(x.ends) for x in items]
+            for part in spans(lengths, self.budget, QWEN_ROWS, outputs, QWEN_OUTPUTS):
+                rows = list(items[part])
+                payload, sizes, maximum = pack_flat([x.tokens for x in rows], [x.ends for x in rows])
+                yield rows, Batch(upload(payload, sizes, self.device), maximum, False, sum(len(x.ends) for x in rows))
+            return
+        long = [x for x in items if len(x.tokens) > self.length]
+        short = [x for x in items if len(x.tokens) <= self.length]
+        for row in long:
+            payload, sizes, maximum = pack_flat([row.tokens], [row.ends])
+            yield [row], Batch(upload(payload, sizes, self.device), maximum, False, len(row.ends))
+        lengths = [len(x.tokens) for x in short]
+        outputs = [len(x.ends) for x in short]
+        for part in spans(lengths, self.budget, QWEN_ROWS, outputs, QWEN_OUTPUTS):
+            rows = list(short[part])
+            payload, sizes, count = pack_static(
+                [x.tokens for x in rows],
+                [x.ends for x in rows],
+                self.budget,
+                self.slots,
+                self.length,
+                QWEN_OUTPUTS,
+            )
+            yield rows, Batch(upload(payload, sizes, self.device), self.length, True, count)
+
+    def run(self, batch: Batch) -> Tensor:
+        """Logits for one packed Qwen batch."""
+        return self.forward(*batch.tensors, batch.maximum)
+
+
 @torch.inference_mode()
 def _warm_up(
     packed_index: PackedIndex, packed_reader: PackedReader, qwen: Sequence[Scorer], device: torch.device
-) -> list[_fixed.FusedQwen | None]:
-    """Fuse supported Qwen readers and compile every Triton kernel, so failures fall back before serving.
+) -> tuple[list[_fixed.FusedQwen | None], list[PackedQwen | None]]:
+    """Fuse/pack supported Qwen readers and compile every Triton kernel, so failures fall back before serving.
 
-    On failure, the locals of this frame, including any fused reader, die with it.
+    On failure, the locals of this frame, including any fused/packed reader, die with it.
     """
     from . import _fixed, serving
 
+    use_packed_qwen = os.environ.get("S2AFF_PACKED_QWEN", "1").strip().lower() not in ("0", "false", "no", "off")
+    use_fp8 = use_packed_qwen and fp8_available(device)
     payload, sizes, _ = pack_static([[0, 0]], [[1]], READER_TOKENS, READER_SLOTS, READER_LENGTH, READER_OUTPUTS)
     with torch.cuda.device(device):
         packed_index.encode(["warm-up"])
         packed_reader.forward(*upload(payload, sizes, packed_reader.device), READER_LENGTH)
-        fused: list[_fixed.FusedQwen | None] = [
-            _fixed.FusedQwen.of(reader.reader.encoder, serving._QWEN)
-            if _fixed.fusable(reader.reader.encoder) is None
-            else None
-            for reader in qwen
-        ]
+        fused: list[_fixed.FusedQwen | None] = []
+        packed_qwen: list[PackedQwen | None] = []
+        for reader in qwen:
+            enc = reader.reader.encoder
+            if _fixed.fusable(enc) is not None:
+                fused.append(None)
+                packed_qwen.append(None)
+            elif use_packed_qwen and isinstance(enc, transformers.Qwen3Model):
+                fused.append(None)
+                packed_qwen.append(PackedQwen(reader.reader, use_fp8=use_fp8))
+            else:
+                fused.append(_fixed.FusedQwen.of(enc, serving._QWEN))
+                packed_qwen.append(None)
         height, width = min(serving._QWEN, key=lambda shape: shape[0] * shape[1])
-        for forward, reader in zip(fused, qwen, strict=True):
-            if forward is None:
-                continue
-            ids = torch.zeros((height, width), dtype=torch.long, device=reader.device)
-            forward(ids, torch.ones_like(ids, dtype=torch.bool))
+        for forward, pq, reader in zip(fused, packed_qwen, qwen, strict=True):
+            if pq is not None:
+                if pq.use_fp8:
+                    q_payload, q_sizes, q_max = pack_flat([[0] * 16], [[15]])
+                    pq.forward(*upload(q_payload, q_sizes, reader.device), q_max)
+                else:
+                    q_payload, q_sizes, _ = pack_static(
+                        [[0] * 16], [[15]], pq.budget, pq.slots, pq.length, QWEN_OUTPUTS
+                    )
+                    pq.forward(*upload(q_payload, q_sizes, reader.device), pq.length)
+            elif forward is not None:
+                ids = torch.zeros((height, width), dtype=torch.long, device=reader.device)
+                forward(ids, torch.ones_like(ids, dtype=torch.bool))
         torch.cuda.synchronize(device)
-    return fused
+    return fused, packed_qwen
 
 
 def _is_qwen3_4b(encoder: Any) -> bool:
@@ -558,7 +898,11 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
     stages: list[Index | Scorer] = [index, fast, *qwen]
     if any(stage._graphs is not None for stage in stages):
         raise RuntimeError("Enable the packed/fused CUDA path before CUDA graphs")
-    if index._packed is not None or fast._packed is not None or any(q._fused is not None for q in qwen):
+    if (
+        index._packed is not None
+        or fast._packed is not None
+        or any(q._fused is not None or getattr(q, "_packed", None) is not None for q in qwen)
+    ):
         return True
     device = index.matrix.device
     reason = unavailable(device)
@@ -571,6 +915,7 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
     packed_index: PackedIndex | None = None
     packed_reader: PackedReader | None = None
     fused: list[_fixed.FusedQwen | None] = []
+    packed_qwen: list[PackedQwen | None] = []
     failure: str | None = None
     try:
         from .adapters import LoRALinear
@@ -587,7 +932,7 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
                     raise Unsupported(problem)
         packed_index = PackedIndex(index)
         packed_reader = PackedReader(fast.reader)
-        fused = _warm_up(packed_index, packed_reader, qwen, device)
+        fused, packed_qwen = _warm_up(packed_index, packed_reader, qwen, device)
     except Unsupported as error:
         failure = str(error)
     except torch.cuda.OutOfMemoryError:
@@ -600,21 +945,28 @@ def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
         index._packed = fast._packed = None
         for reader in qwen:
             reader._fused = None
+            if hasattr(reader, "_packed"):
+                reader._packed = None
         packed_index = packed_reader = None
         fused = []
+        packed_qwen = []
         torch.cuda.empty_cache()
         _LOG.warning("Using the exact v2.0.1 path: %s", failure)
         return False
     assert packed_index is not None and packed_reader is not None
     # Release unused fp32 retriever projections (~1.64 GiB) now that bf16 packed warm-up succeeded.
     packed_index.offload_projections()
-    # Fusion frees each Qwen layer's original projection storage. Return those cached
-    # blocks to the driver, or they fragment the allocator and raise peak reserved
-    # memory by about 1 GiB with Balanced.
+    for pq in packed_qwen:
+        if pq is not None:
+            pq.release_replaced_weights()
+    # Fusion/FP8 quantization frees each Qwen layer's original projection storage. Return those
+    # cached blocks to the driver, or they fragment the allocator and raise peak reserved memory.
     torch.cuda.empty_cache()
     packed_index.encoder.register_load_state_dict_pre_hook(_invalidate(weakref.ref(index)))
     index._packed = packed_index
     fast._packed = packed_reader
-    for reader, forward in zip(qwen, fused, strict=True):
+    for reader, forward, pq in zip(qwen, fused, packed_qwen, strict=True):
         reader._fused = forward
+        if pq is not None:
+            reader._packed = pq
     return True
