@@ -219,7 +219,7 @@ def rebuild_v2(
     *,
     wikidata: Path | None = None,
     company_main: Path | None = None,
-    amp: bool = False,
+    amp: bool = True,
     device: str = "cpu",
 ) -> dict[str, Any]:
     """Build a new local release atomically without uploading or retraining."""
@@ -264,7 +264,11 @@ def main(argv: list[str] | None = None) -> None:
     local.add_argument("--out", type=Path, required=True, help="New output directory")
     local.add_argument("--wikidata", type=Path, help="Optional Wikidata alias JSONL")
     local.add_argument("--company-main", type=Path, help="Optional company_main.tsv overrides for shared_names.json")
-    local.add_argument("--amp", action="store_true", help="Enable additive &/+ -> and normalization in shared_names")
+    local.add_argument(
+        "--amp",
+        action="store_true",
+        help="Deprecated no-op (&/+ -> and normalization is always enabled in shared_names)",
+    )
     local.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     args = parser.parse_args(argv)
     if args.command == "v2":
