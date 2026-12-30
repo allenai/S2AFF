@@ -31,9 +31,9 @@ The full sample has 174,735 distinct strings. **10,522 rows (9,413 distinct stri
 
 ### L40S Pareto plots
 
-[![Throughput against four quality metrics for v2.1.0 and comparison systems](assets/pareto_optc_zoom_2x2.png)](assets/pareto_optc_zoom_2x2.svg)
+[![Throughput against four quality metrics for S2AFF v2.1.0 and Setpoint 2.17](assets/pareto_v210_zoom_2x2.png)](assets/pareto_v210_zoom_2x2.svg)
 
-Full-size plots show [weighted Exact](assets/pareto_optc_weighted_exact.svg), [pooled Exact](assets/pareto_optc_pooled_exact.svg), [empty correct](assets/pareto_optc_empty_correct.svg), [GROBID Exact](assets/pareto_optc_grobid_exact.svg) and [non-Latin Exact](assets/pareto_optc_nonlatin_exact.svg).
+Full-size plots (S2AFF v2.1.0 Fast / Balanced / Accurate vs public baselines): [weighted Exact](assets/pareto_v210_weighted_exact.svg), [weighted Link F1](assets/pareto_v210_weighted_link_f1.svg), [pooled Exact](assets/pareto_v210_pooled_exact.svg), [empty correct](assets/pareto_v210_empty_correct.svg), [GROBID Exact](assets/pareto_v210_grobid_exact.svg) and [non-Latin Exact](assets/pareto_v210_nonlatin_exact.svg).
 
 ## Historical v2.0.1 results with v4 labels
 
