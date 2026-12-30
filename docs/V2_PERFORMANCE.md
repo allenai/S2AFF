@@ -14,7 +14,7 @@
 
 The benchmark used one NVIDIA L40S, PyTorch 2.10.0+cu128, Triton 3.6.0 and Transformers 4.57.6. Each pass covered 4,096 affiliations in eight warm batches of 512. Throughput includes the full prediction call. The table summarizes three passes and 200 single requests, excluding setup. All five configurations had zero repeat, singleton, shuffle and eager-versus-graph record differences **within each configuration**. Switching precision can change scores and decisions.
 
-The 4B readers run eager PackedQwen with variable-length FlashAttention-2. Native SM89+ Triton FP8 uses dynamic packs up to 4,096 tokens. Pure FP16 keeps the projection shape at `M=2048` even for short routed requests. That costs latency at the tail. Balanced / Accurate singleton p99 rises from **47 / 66 ms** with FP8 to **117 / 225 ms** with `S2AFF_QWEN_FP8=0`. Both measurements were on L40S. Ampere uses the FP16 path, but these numbers do not measure an Ampere GPU. Hopper and Blackwell must pass the runtime probe and warm-up. L40S is the certified FP8 device.
+The 4B readers run eager PackedQwen with variable-length FlashAttention-2. Native SM89+ Triton FP8 uses dynamic packs up to 4,096 tokens. Pure FP16 keeps the projection shape at `M=2048` for routed inputs up to 2,048 tokens (longer single lists run alone via unpadded `pack_flat`), even for short routed requests. That costs latency at the tail. Balanced / Accurate singleton p99 rises from **47 / 66 ms** with FP8 to **117 / 225 ms** with `S2AFF_QWEN_FP8=0`. Both measurements were on L40S. Ampere uses the FP16 path, but these numbers do not measure an Ampere GPU. Hopper and Blackwell must pass the runtime probe and warm-up. L40S is the certified FP8 device.
 
 ### Release verification
 
