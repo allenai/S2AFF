@@ -1,4 +1,4 @@
-S2AFF v2.0.1 model attribution
+S2AFF v2.1.0 and v2.0.1 model attribution
 
 The release contains modified model weights and local tokenizer and
 configuration files. The Python wheel contains the serving code. The
@@ -16,7 +16,13 @@ MIT License. Copyright (c) 2026 JHU-CLSP. See LICENSE.mmBERT.
 https://github.com/JHU-CLSP/mmBERT/blob/3c25f01713dc73a013f0a67c5d4336c42345fd07/LICENSE
 S2AFF fine-tuned mmBERT as a candidate reader and added a classification head.
 
-Qwen3-1.7B-Base, Qwen Team
+Qwen3-4B-Base, Qwen Team (v2.1.0)
+https://huggingface.co/Qwen/Qwen3-4B-Base
+Apache License 2.0. See LICENSE.Qwen.
+S2AFF fine-tuned bidirectional and causal LoRA readers. The release
+includes a shared fp16 base, two adapters and fp32 classification heads.
+
+Qwen3-1.7B-Base, Qwen Team (v2.0.1)
 https://huggingface.co/Qwen/Qwen3-1.7B-Base
 Apache License 2.0. Copyright 2024 Alibaba Cloud. See LICENSE.Qwen.
 S2AFF fine-tuned two adapters and merged them into separate reader

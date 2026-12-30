@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-### Neural affiliation matching
+### Model bundle 2.1.0
+
+- Released Option C (v32, 2×4B) with `mm-v210`, bidirectional `v32-bi-4b` and causal `w25-ca4b`. Two adapters share one Qwen3-4B-Base checkpoint. The bundle uses `qcards-v2.1@96`, preset-specific routing and a second-reader uncertainty gate.
+- Added eager PackedQwen with variable-length FlashAttention-2, native SM89+ Triton FP8 and a pure FP16 fallback. The v2.0.1 Qwen3-1.7B readers retain FusedQwen and CUDA graphs. [Serving guide](docs/V2_SERVING.md)
+- Published the [11.91 GiB bundle](README.md#neural-quickstart) at `s3://ai2-s2-research-public/s2aff-release/v2.1.0/` with manifest SHA-256 `9d092d33f0315e9aeeaf52ce05f11866f2d968ee96d07aac5b253acd65041f21`. Python and Rust package versions remain `0.302`.
+- Accurate reached 97.822% weighted Exact at 281.5 affiliations/s on L40S. [Benchmarks and follow-up estimates](docs/V2_TEST_REPORT.md)
+
+### Neural affiliation matching (v2.0.1)
 
 - Added `S2AFFV2.from_pretrained` and the optional `v2` installation extra. The public presets are Fast, Balanced (default) and Accurate. The neural API keeps multiple ROR IDs, aligned probabilities, the ROR release and the routing decision. See the [quickstart](README.md#neural-quickstart).
 - Added a [separate TIMO predictor](docs/V2_SERVING.md#opt-in-timo-adapter) for the multi-organization schema. The existing `S2AFF` and single-organization TIMO interfaces remain available. Consumers of the research preview should select one of the three public presets.

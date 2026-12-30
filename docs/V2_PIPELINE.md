@@ -2,6 +2,12 @@
 
 The research pipeline lives under `s2aff.v2`. See [Serving v2](V2_SERVING.md) for the verified local bundle, Python API and opt-in multi-organization TIMO adapter. The v0.300 entry point and TIMO interface retain their existing behavior. Model artifacts ship separately from the Python wheel. Keep runs and data outside the package, for example under `scratch/`.
 
+## v2.1.0 release inputs
+
+Option C uses `mm-v210`, bidirectional `v32-bi-4b` and causal `w25-ca4b`, in that order. Place `Qwen3-4B-Base` alongside `mmBERT-base` and `specter3-base`. Use the [shared-base export command](V2_SERVING.md#local-bundle) for `qcards-v2.1@96`, the shared-name index, routing settings and the two adapter files. Pin the resulting manifest independently. Recheck held-out overlap and [serving parity](V2_PERFORMANCE.md) for a new export.
+
+The 1.7B training, prediction and ensemble examples below document the v2.0.1 workflow. For current inference, use the [v2.1.0 quickstart](../README.md#neural-quickstart).
+
 ## Environment and verification
 
 Use Python 3.11 and local model snapshots. Rust is optional for v2 inference. The commands below build the matching native extension to test the legacy pipeline as well. Run the following from the repository root in Bash with the virtual environment activated. `B` is the benchmark root. `M` contains the local `Qwen3-1.7B-Base`, `mmBERT-base` and `specter3-base` snapshot directories.

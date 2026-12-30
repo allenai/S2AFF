@@ -1,4 +1,34 @@
-# Serving performance and parity · S2AFF v2.0.1
+# S2AFF serving performance and parity
+
+## v2.1.0 on L40S
+
+**Balanced processes 457.9 affiliations/s** with a 46.9 ms singleton p99. Accurate adds a second, gated reader and reaches 281.5 affiliations/s. Fast skips Qwen entirely. See [quality and Pareto plots](V2_TEST_REPORT.md) and [serving controls](V2_SERVING.md#packed-and-fused-cuda-inference).
+
+| Preset and Qwen precision | Lists/s, median (range) | Singleton p50 / p95 / p99 ms | Peak / reserved GiB | Routed |
+| --- | ---: | ---: | ---: | ---: |
+| Fast (no Qwen) | 960.4 (959.2–979.6) | 23.3 / 23.9 / 24.3 | 3.17 / 3.39 | 0.00% |
+| Balanced FP8 | 457.9 (454.7–458.2) | 23.7 / 44.9 / 46.9 | 7.45 / 8.54 | 8.37% |
+| Accurate FP8 | 281.5 (279.5–281.8) | 23.8 / 46.2 / 65.7 | 10.84 / 11.79 | 13.60% |
+| Balanced FP16 | 319.3 (317.3–320.1) | 24.1 / 116.5 / 117.4 | 10.72 / 11.83 | 8.37% |
+| Accurate FP16 | 164.8 (164.2–165.2) | 25.0 / 128.1 / 224.9 | 11.38 / 12.59 | 13.60% |
+
+The benchmark used one NVIDIA L40S, PyTorch 2.10.0+cu128, Triton 3.6.0 and Transformers 4.57.6. Each pass covered 4,096 affiliations in eight warm batches of 512. Throughput includes the full prediction call. The table summarizes three passes and 200 single requests, excluding setup. All five configurations had zero repeat, singleton, shuffle and eager-versus-graph record differences **within each configuration**. Switching precision can change scores and decisions.
+
+The 4B readers run eager PackedQwen with variable-length FlashAttention-2. Native SM89+ Triton FP8 uses dynamic packs up to 4,096 tokens. Pure FP16 keeps the projection shape at `M=2048` even for short routed requests. That costs latency at the tail. Balanced / Accurate singleton p99 rises from **47 / 66 ms** with FP8 to **117 / 225 ms** with `S2AFF_QWEN_FP8=0`. Both measurements were on L40S. Ampere uses the FP16 path, but these numbers do not measure an Ampere GPU. Hopper and Blackwell must pass the runtime probe and warm-up. L40S is the certified FP8 device.
+
+### Release verification
+
+The table reports the Option C benchmark runs before the final kernel safety changes. The release check used the [pinned public download](../README.md#neural-quickstart) in a fresh L40S session. The loader verified all 22 bundle files. Each of the following configurations produced identical results for 24 synthetic affiliations as singletons, a batch and a reversed batch.
+
+- Fast captured SPECTER3 and mmBERT graphs and loaded no Qwen reader.
+- Balanced routed 6 inputs to one PackedQwen reader in both FP8 and forced FP16.
+- Accurate routed 11 inputs with two PackedQwen readers loaded in both FP8 and forced FP16.
+
+The final L40S test run passed all 18 selected CUDA tests with zero skips. These checks cover kernel numerics, routing to the correct encoder implementation, graph capture, and bitwise invariance within a precision mode. They do not remeasure blind accuracy or throughput.
+
+## Historical v2.0.1 measurements
+
+The remaining tables describe the 1.7B FusedQwen release, including its memory guidance.
 
 On one L40S, the default [packed and fused CUDA path](V2_SERVING.md#packed-and-fused-cuda-inference) reaches **1,045.3 affiliations/s for Fast**, **459.0 for Balanced** and **306.1 for Accurate** — **4.89×**, **3.41×** and **2.78×** the original eager Python default (and **+87%**, **+44%** and **+35%** over the earlier padded fixed-shape graphs), while cutting reserved GPU memory by 2.3–2.9 GiB. Batch-size, shuffle and graph-vs-eager invariance all hold with zero differences across all three presets, and held-out v4 test accuracy is statistically indistinguishable from the fallback fixed-shape path (12–16 answer flips across 28,916 rows, all McNemar *p* ≥ 0.125). [Technical report & Pareto plots](V2_REPORT.md) · [Quality and paired intervals](V2_TEST_REPORT.md) · [Serving guide](V2_SERVING.md)
 

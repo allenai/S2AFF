@@ -1,4 +1,43 @@
-# S2AFF v2.0.1 test results · v4 labels
+# S2AFF test results
+
+## v2.1.0 blind evaluation
+
+Accurate reached **97.822% weighted Exact** and **98.879% weighted Link F1** with native FP8 on L40S. Against v2.0.1 Accurate, the paired Exact difference was +0.344 percentage points (95% CI +0.099 to +0.595). The corresponding Fast and Balanced differences were +0.275 and +0.203 points. Both of those intervals include zero. The paired bootstrap used 10,000 draws with seed 0.
+
+The test29k run scored all 29,000 inputs. The retained v4 evaluation excludes the 84 cases used for the earlier shared-name rule. Pooled Exact gives equal weight to the 28,916 remaining rows. Weighted Exact and Link F1 use occurrence weights on 11,963 unseen rows. Empty correct is weighted accuracy on rows allowing no links. All quality metrics below are percentages. The main rows use the default engine, with FP8 for Qwen. [Competitor comparison](../README.md#choosing-a-preset) · [Timings and parity](V2_PERFORMANCE.md)
+
+| Preset | Weighted Exact | Weighted Link F1 | Empty correct | Pooled Exact | Non-Latin Exact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v2.1.0 Fast | 97.113 | 98.510 | 89.053 | 96.244 | 94.299 |
+| v2.1.0 Balanced | 97.590 | 98.755 | 89.552 | 96.905 | 95.399 |
+| v2.1.0 Accurate | 97.822 | 98.879 | 89.818 | 97.126 | 95.819 |
+| Balanced (FP16) | 97.562 | 98.741 | 89.460 | 96.912 | 95.499 |
+| Accurate (FP16) | 97.865 | 98.899 | 90.135 | 97.137 | 95.839 |
+
+### Follow-up on 200,000 production rows
+
+The full sample has 174,735 distinct strings. **10,522 rows (9,413 distinct strings) were labeled.** The estimates use inverse sampling probabilities for three strata defined by the original systems. The paper-disjoint analysis excludes 337 rows using a list of 294 training paper IDs, leaving 199,663 rows, 174,442 distinct strings and 10,504 labeled rows. It uses the same estimator. The intervals use 5,000 bootstrap draws grouped by distinct string (seed 20261223).
+
+| System | Overall Exact [95% CI] | Empty correct | Paper-disjoint Exact | Paper-disjoint empty correct |
+| --- | ---: | ---: | ---: | ---: |
+| v2.0.1 Fast | 96.806 [96.316, 97.288] | 87.779 | 96.798 | 87.761 |
+| v2.0.1 Balanced | 97.333 [96.880, 97.773] | 89.219 | 97.327 | 89.202 |
+| v2.0.1 Accurate | 97.389 [96.934, 97.820] | 89.219 | 97.383 | 89.202 |
+| Setpoint Fast v2.17 | 95.686 [95.107, 96.235] | 88.789 | 95.737 | 88.772 |
+| Setpoint Full v2.17 | 96.384 [95.872, 96.856] | 89.754 | 96.435 | 89.739 |
+| v2.1.0 Fast | 97.082 [96.588, 97.545] | 89.818 | 97.075 | 89.802 |
+| v2.1.0 Balanced | 97.495 [97.028, 97.933] | 90.450 | 97.489 | 90.435 |
+| v2.1.0 Accurate | 97.649 [97.200, 98.088] | 90.763 | 97.644 | 90.748 |
+
+### L40S Pareto plots
+
+[![Throughput against four quality metrics for v2.1.0 and comparison systems](assets/pareto_optc_zoom_2x2.png)](assets/pareto_optc_zoom_2x2.svg)
+
+Full-size plots show [weighted Exact](assets/pareto_optc_weighted_exact.svg), [pooled Exact](assets/pareto_optc_pooled_exact.svg), [empty correct](assets/pareto_optc_empty_correct.svg), [GROBID Exact](assets/pareto_optc_grobid_exact.svg) and [non-Latin Exact](assets/pareto_optc_nonlatin_exact.svg).
+
+## Historical v2.0.1 results with v4 labels
+
+The remaining results describe v2.0.1 and its earlier evaluation protocol.
 
 **Accurate reached 97.479% Exact and 98.732% Link F1** on the occurrence-weighted holdout (using the default [packed and fused CUDA engine](V2_SERVING.md#packed-and-fused-cuda-inference); 97.487% / 98.736% on the fallback fixed-shape path). It led Setpoint Full 2.17 by 1.188 percentage points of Exact (paired 95% CI 0.834 to 1.537) and 0.651 points of Link F1 (0.469 to 0.832). See [serving speed and parity](V2_PERFORMANCE.md) for throughput, latency and memory across presets, and the [v2.0.1 technical report](V2_REPORT.md) for the full labeling convention, collective test set construction, apples-to-apples L40S competitor timings, post-hoc rule breakouts and per-metric Pareto plots.
 

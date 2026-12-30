@@ -4,14 +4,14 @@ S2AFF turns a free-text affiliation into [Research Organization Registry](https:
 
 ## Neural quickstart
 
-From a fresh checkout, install the `v2` extra and download the v2.0.1 release with the AWS CLI. Use a fresh directory with room for 10.46 GiB of artifacts. The weights are separate from the Python package. Rust is optional.
+From a fresh checkout, install the `v2` extra and download the v2.1.0 release with the AWS CLI. Use a fresh directory with room for 11.91 GiB of artifacts. The weights are separate from the Python package. Rust is optional.
 
 ```bash
 uv venv --python 3.11
 uv sync --locked --extra v2
 source .venv/bin/activate
 AWS_REGION=us-west-2 aws s3 sync --no-sign-request \
-  s3://ai2-s2-research-public/s2aff-release/v2.0.1/ ./v2.0.1/
+  s3://ai2-s2-research-public/s2aff-release/v2.1.0/ ./v2.1.0/
 ```
 
 Load one model per service and reuse it. After the download, inference runs locally. The loader checks the pinned manifest, every file digest, the registry version and the model settings.
@@ -20,10 +20,10 @@ Load one model per service and reuse it. After the download, inference runs loca
 from s2aff import S2AFFV2
 
 with S2AFFV2.from_pretrained(
-    "./v2.0.1/bundle",
+    "./v2.1.0/bundle",
     preset="balanced",
     ror_version="v2.17-2026-12-14",
-    manifest_sha256="a63c61120badfe3b00bcd982b00771fd06a7d2a324fe89f2056c5601683d4a76",
+    manifest_sha256="9d092d33f0315e9aeeaf52ce05f11866f2d968ee96d07aac5b253acd65041f21",
 ) as model:
     text = "University of Washington, Seattle, WA"
     result = model.predict(text)
@@ -35,17 +35,24 @@ with S2AFFV2.from_pretrained(
 
 ### Choosing a preset
 
-Start with **Balanced**. All three presets retrieve candidates with SPECTER3 and score eight with mmBERT. Fast stops there. If any probability is strictly between 0.02 and 0.98, Balanced sends twelve candidates to one Qwen reader. Accurate averages two independent readers on those same rows. Each preset keeps matches at or above 0.50 in retrieval order, then applies the [shared-name rule](docs/V2_SERVING.md#shared-name-abstention).
+Start with **Balanced** for 457.9 affiliations/s and 97.590% weighted Exact on the S2 holdout. Choose **Fast** for throughput or **Accurate** for the highest measured Exact. All three retrieve with SPECTER3 and score eight candidates with mmBERT. Fast stops there. On uncertain rows, Balanced scores twelve candidates with a bidirectional Qwen3-4B reader and blends mmBERT logits for the first eight. Accurate uses a causal second reader when the first remains uncertain. Both readers share one 4B base in the bundle. See [routing and calibration](docs/V2_SERVING.md#probability-calibration).
 
-| Preset | L40S lists/s | Old Exact | S2 holdout | With PDF | Without PDF | GROBID | Non-Latin |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast | 1,045.3 | 97.968 | 96.838 | 96.212 | 95.842 | 95.325 | 93.199 |
-| Balanced | 459.0 | 98.530 | 97.386 | 96.814 | 96.270 | 96.200 | 93.779 |
-| Accurate | 306.1 | 98.651 | 97.479 | 96.914 | 96.522 | 96.250 | 94.079 |
+| System | L40S lists/s | Weighted Exact | Weighted Link F1 | Pooled Exact | GROBID Exact | Non-Latin Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S2AFF v2.1.0 Fast | 960.4 | 97.113 | 98.510 | 96.244 | 95.775 | 94.299 |
+| S2AFF v2.1.0 Balanced | 457.9 | 97.590 | 98.755 | 96.905 | 96.575 | 95.399 |
+| S2AFF v2.1.0 Accurate | 281.5 | 97.822 | 98.879 | 97.126 | 96.800 | 95.819 |
+| S2AFF v2.0.1 Fast | 1,045.3 | 96.838 | 98.350 | 95.722 | 95.325 | 93.199 |
+| S2AFF v2.0.1 Balanced | 459.0 | 97.386 | 98.673 | 96.334 | 96.200 | 93.779 |
+| S2AFF v2.0.1 Accurate | 306.1 | 97.479 | 98.732 | 96.490 | 96.250 | 94.079 |
+| Setpoint Fast 2.17 | 937.0 | 95.782 | 97.767 | 94.591 | 93.400 | 91.958 |
+| Setpoint Full 2.17 | 213.4 | 96.291 | 98.081 | 94.844 | 93.700 | 91.738 |
+| OpenAlex v3 | 67.1 | 86.868 | 92.487 | 85.081 | 85.175 | 77.736 |
+| S2AFF v0.300 | 128.4 | 74.921 | 83.414 | 71.282 | 72.550 | 58.072 |
 
-Exact is the percentage of affiliations with the complete allowed set of organizations. The old benchmark contains 54,616 rows from eleven sources and includes the [effect of the v2.0.1 shared-name rule](docs/V2_TEST_REPORT.md#development-results-with-the-shared-name-rule). All five S2 columns report Exact percentages using v4 labels. The holdout uses occurrence weights. The last four columns show metadata with and without a PDF, GROBID extractions and an additional non-Latin panel. The 84 rows were removed after scoring the original sample and added to validation. See [Link F1, baselines and paired intervals](docs/V2_TEST_REPORT.md).
+Quality scores are percentages. Exact requires a complete allowed set of ROR IDs. The weighted columns cover the 11,963-row unseen holdout. Pooled Exact covers 28,916 retained v4 rows after moving 84 shared-name cases to validation. Throughput includes tokenization through postprocessing. S2AFF v2 timings use warm batches of 512 on an L40S, with native FP8 for v2.1.0 Qwen and optimized inference for v0.300. See [test results and Pareto plots](docs/V2_TEST_REPORT.md) and [latency, memory and parity](docs/V2_PERFORMANCE.md).
 
-Throughput counts affiliations per second, including tokenization, retrieval, routing and postprocessing. We measured warm batches of 512 on one L40S. On supported CUDA stacks the GPU path uses packed, prefix-cached retrieval and mmBERT encoders, bf16 index scanning with fp32 top-64 rescoring, fused Qwen projections, two-stream Accurate scoring and CUDA graphs by default. Pass `cuda_graphs=False` for eager inference or `device="cpu"` for CPU. See [throughput, latency, memory and parity](docs/V2_PERFORMANCE.md). Training, development, v4 test and 200,000-row follow-up datasets are published at `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
+The 200,000-row follow-up estimates 97.649% Exact for Accurate from 10,522 labeled rows. Excluding 337 rows for paper disjointness gives 97.644%. The [earlier v2.0.1 release](docs/V2_SERVING.md#local-bundle) remains available at `s3://ai2-s2-research-public/s2aff-release/v2.0.1/`. Training and evaluation data are under `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
 
 ### Migrating from v0.300
 
@@ -55,7 +62,7 @@ Keep using `S2AFF` and the original TIMO predictor for the legacy contract. To m
 
 To refresh the registry, use [`python update_ror.py v2`](docs/V2_PIPELINE.md#registry-refresh) with the versioned ROR dump, Wikidata aliases and certified retriever. Write the new registry to a fresh directory. [Export a new bundle](docs/V2_SERVING.md#local-bundle) to rebuild the shared-name lookup and checksums, rerun parity checks, and pin the new manifest and ROR version together. Keep the downloaded release intact.
 
-[Technical report & Pareto plots](docs/V2_REPORT.md) · [Model and data attribution](NOTICE) · [Training and evaluation](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
+[v2.1.0 Pareto plots](docs/V2_TEST_REPORT.md) · [v2.0.1 technical report](docs/V2_REPORT.md) · [Model and data attribution](NOTICE) · [Training and evaluation](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
 
 ## Legacy pipeline
 
@@ -99,7 +106,7 @@ No activation required; commands below use `uv run --python .venv`.
 
 Download the models (expected size ~3.4 GiB):
 ```
-AWS_REGION=us-west-2 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release data/ --exclude 'v2.0.1/*' --exclude 'v2_data/*'
+AWS_REGION=us-west-2 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release data/ --exclude 'v2.0.1/*' --exclude 'v2.1.0/*' --exclude 'v2_data/*'
 ```
 
 ### Optional: Rust acceleration (faster)
