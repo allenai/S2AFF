@@ -16,19 +16,19 @@ from s2aff.consts import (
     MAX_INTERSECTION_DENOMINATOR,
     NS,
     PATHS,
-    USE_PROB_WEIGHTS,
-    WORD_MULTIPLIER,
     REINSERT_CUTOFF_FRAC,
     SCORE_BASED_EARLY_CUTOFF,
+    USE_PROB_WEIGHTS,
+    WORD_MULTIPLIER,
 )
 from s2aff.file_cache import cached_path
-from s2aff.util.s3 import is_standard_ror_version, ror_version_from_path
 from s2aff.model import parse_ner_prediction
-from s2aff.text import STOPWORDS, fix_text, INVERTED_ABBREVIATION_DICTIONARY, normalize_geoname_id
+from s2aff.text import INVERTED_ABBREVIATION_DICTIONARY, STOPWORDS, fix_text, normalize_geoname_id
+from s2aff.util.s3 import is_standard_ror_version, ror_version_from_path
 
 logger = logging.getLogger("s2aff")
 
-ror_extractor = re.compile(r"(?:https?://)?ror\.org/(0[a-z0-9]{8})", re.I)
+ror_extractor = re.compile(r"(?:https?://)?ror\.org/(0[a-z0-9]{8})", re.IGNORECASE)
 grid_extractor = re.compile(r"(grid\.\d{4,6}\.[0-9a-f]{1,2})")
 isni_extractor = re.compile(r"(?=(\d{4}\s{0,1}\d{4}\s{0,1}\d{4}\s{0,1}[xX\d]{4}))")
 
@@ -43,7 +43,7 @@ def get_special_tokens_dict():
         "cls_token": "<s>",
         "mask_token": "<mask>",
     }
-    special_tokens_dict.update({f"additional_special_tokens": [f"<reserved-{i}>" for i in range(10)]})
+    special_tokens_dict.update({"additional_special_tokens": [f"<reserved-{i}>" for i in range(10)]})
     special_tokens_dict.update(
         {
             "[NAME]": special_tokens_dict["additional_special_tokens"][0],
@@ -241,7 +241,7 @@ class RORIndex:
             raw = json.load(f)
             ror = [coerce_v2_to_v1like(r) for r in raw]  # normalize v2 → v1-like
             self.ror_dict = {i["id"]: i for i in ror if i.get("name")}
-            for key in self.ror_dict.keys():
+            for key in self.ror_dict:
                 self.ror_dict[key]["works_count"] = self.works_counts.get(key, 0)
 
         self.grid_to_ror = {}
@@ -266,16 +266,18 @@ class RORIndex:
                     if line_json["action"] == "append":
                         if line_json["value"] not in self.ror_dict[line_json["ror_id"]][line_json["key"]]:
                             self.ror_dict[line_json["ror_id"]][line_json["key"]].append(line_json["value"])
-                    elif line_json["action"] == "remove":
-                        if line_json["value"] in self.ror_dict[line_json["ror_id"]][line_json["key"]]:
-                            self.ror_dict[line_json["ror_id"]][line_json["key"]].remove(line_json["value"])
+                    elif (
+                        line_json["action"] == "remove"
+                        and line_json["value"] in self.ror_dict[line_json["ror_id"]][line_json["key"]]
+                    ):
+                        self.ror_dict[line_json["ror_id"]][line_json["key"]].remove(line_json["value"])
 
         # works_count came from OpenAlex and it has some errors
         # fixing them here by swapping works_count between parent ROR and child ROR
         # when the child ROR has suspiciously way more works_count AND the parent and child names are
         # name (location_1) and name (location_2)
         for i in range(2):  # have to do this twice because there are multi-level hierarchies
-            for ror_id in self.ror_dict.keys():
+            for ror_id in self.ror_dict:
                 parent_works_count = self.ror_dict[ror_id]["works_count"]
                 parent_name = self.ror_dict[ror_id]["name"]
                 relationships = self.ror_dict[ror_id]["relationships"]
@@ -290,11 +292,10 @@ class RORIndex:
                         # we only care about the ones where the names are the same EXCEPT anything in parentheses
                         name_no_parens = parent_name.split("(")[0].strip()
                         child_name_no_parens = child_name.split("(")[0].strip()
-                        if name_no_parens == child_name_no_parens:
-                            if child_works_count > parent_works_count:
-                                self.ror_dict[ror_id]["works_count"] = child_works_count
-                                self.ror_dict[child_id]["works_count"] = parent_works_count
-                                break  # we sorted so this swap is only necessary once
+                        if name_no_parens == child_name_no_parens and child_works_count > parent_works_count:
+                            self.ror_dict[ror_id]["works_count"] = child_works_count
+                            self.ror_dict[child_id]["works_count"] = parent_works_count
+                            break  # we sorted so this swap is only necessary once
 
         ror_address_inverted_index = defaultdict(set)
         ror_city_inverted_index = defaultdict(set)
@@ -529,11 +530,11 @@ class RORIndex:
                 return [ror_from_extracted_id], [1.0]
             
         ner_prediction = ner_predictor.predict([raw_affiliation])
-        main, child, address, early_candidates = parse_ner_prediction(ner_prediction[0], self)
+        main, _child, address, early_candidates = parse_ner_prediction(ner_prediction[0], self)
         candidates, scores = self.get_candidates_from_main_affiliation(main, address, early_candidates)
         return candidates, scores
 
-    def get_candidates_from_main_affiliation(self, main, address="", early_candidates=[]):
+    def get_candidates_from_main_affiliation(self, main, address="", early_candidates=[]):  # noqa: B006 - read-only legacy default
         """Get ROR candidates via ngram and token Jaccard similarity.
         If you have a raw affiliation string, this is how to use this function:
 
@@ -614,8 +615,8 @@ class RORIndex:
         def _tie_key(score):
             scaled = score * tie_scale
             if scaled >= 0:
-                return int(math.floor(scaled + 0.5))
-            return int(math.ceil(scaled - 0.5))
+                return math.floor(scaled + 0.5)
+            return math.ceil(scaled - 0.5)
 
         typed_key_to_int = getattr(self, "_typed_key_to_int", None)
         ranked_before = sorted(
@@ -654,7 +655,7 @@ class RORIndex:
         if address != "" and len(address) > 0:
             if type(address) is list:
                 address = " ".join(address)
-            address_fixed_tokens = set([i for i in address.lower().replace(",", "").split(" ") if i not in STOPWORDS])
+            address_fixed_tokens = {i for i in address.lower().replace(",", "").split(" ") if i not in STOPWORDS}
 
             inverted = self.address_index["full_index"]
             acceptable_rors = set()
@@ -699,10 +700,10 @@ class RORIndex:
         self._rust_backend = get_rust_backend(self)
         return self._rust_backend
 
-    def get_candidates_from_main_affiliation_python(self, main, address="", early_candidates=[]):
+    def get_candidates_from_main_affiliation_python(self, main, address="", early_candidates=[]):  # noqa: B006 - read-only legacy default
         return self.get_candidates_from_main_affiliation(main, address, early_candidates)
 
-    def get_candidates_from_main_affiliation_rust(self, main, address="", early_candidates=[]):
+    def get_candidates_from_main_affiliation_rust(self, main, address="", early_candidates=[]):  # noqa: B006 - read-only legacy default
         rust_backend = self._get_rust_backend()
         if rust_backend is not None:
             address_arg = address
@@ -995,7 +996,7 @@ def jaccard_word_nns(
     )
 
 
-def get_text_ngrams(text, weights_lookup_f=None, ns={3, 4, 5}):
+def get_text_ngrams(text, weights_lookup_f=None, ns={3, 4, 5}):  # noqa: B006 - read-only legacy default
     """
     Get character bigrams, trigrams, quadgrams, and optionally unigrams for a piece of text.
     Note: respects word boundaries
@@ -1023,42 +1024,15 @@ def get_text_ngrams(text, weights_lookup_f=None, ns={3, 4, 5}):
     else:
         unigram_inv_probs = [1] * len(words)
 
-    text = " ".join(words)
-
     ngrams = []
     weights = []
-
-    if 3 in ns:
-        trigrams = map(
-            lambda x: "".join(x),
-            filter(lambda x: " " not in x, zip(text, text[1:], text[2:])),
-        )
-        trigram_weights = sum(
-            [[j / max(len(i) - 2, 1e-6)] * (len(i) - 2) for i, j in zip(words, unigram_inv_probs)], []
-        )
-        ngrams += list(trigrams)
-        weights += trigram_weights
-
-    if 4 in ns:
-        quadgrams = map(
-            lambda x: "".join(x),
-            filter(lambda x: " " not in x, zip(text, text[1:], text[2:], text[3:])),
-        )
-        quadgram_weights = sum(
-            [[j / max(len(i) - 3, 1e-6)] * (len(i) - 3) for i, j in zip(words, unigram_inv_probs)], []
-        )
-        ngrams += list(quadgrams)
-        weights += quadgram_weights
-
-    if 5 in ns:
-        fivegrams = map(
-            lambda x: "".join(x),
-            filter(lambda x: " " not in x, zip(text, text[1:], text[2:], text[3:], text[4:])),
-        )
-        fivegram_weights = sum(
-            [[j / max(len(i) - 4, 1e-6)] * (len(i) - 4) for i, j in zip(words, unigram_inv_probs)], []
-        )
-        ngrams += list(fivegrams)
-        weights += fivegram_weights
+    for size in (3, 4, 5):
+        if size not in ns:
+            continue
+        for word, weight in zip(words, unigram_inv_probs, strict=True):
+            count = len(word) - size + 1
+            if count > 0:
+                ngrams.extend(word[i : i + size] for i in range(count))
+                weights.extend([weight / count] * count)
 
     return ngrams, weights

@@ -1,5 +1,4 @@
 import pytest
-
 import s2aff
 from s2aff import S2AFF
 

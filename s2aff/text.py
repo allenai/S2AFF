@@ -1,8 +1,9 @@
 import html
 import re
+
 import numpy as np
-from text_unidecode import unidecode
 import pandas as pd
+from text_unidecode import unidecode
 
 RE_BASIC = re.compile(r"[^,a-zA-Z0-9\s]+")
 RE_APOSTRAPHE_S = re.compile(r"(\w+)'s")
@@ -47,27 +48,25 @@ ABBREVIATION_DICTIONARY = {
 INVERTED_ABBREVIATION_DICTIONARY = {v.lower(): k.lower() for k, v in ABBREVIATION_DICTIONARY.items()}
 INVERTED_ABBREVIATION_DICTIONARY["tech"] = "technology"
 
-STOPWORDS = set(
-    [
-        "it",
-        "its",
-        "is",
-        "are",
-        "a",
-        "an",
-        "the",
-        "and",
-        "as",
-        "of",
-        "at",
-        "by",
-        "for",
-        "with",
-        "into",
-        "from",
-        "in",
-    ]
-)
+STOPWORDS = {
+    "it",
+    "its",
+    "is",
+    "are",
+    "a",
+    "an",
+    "the",
+    "and",
+    "as",
+    "of",
+    "at",
+    "by",
+    "for",
+    "with",
+    "into",
+    "from",
+    "in",
+}
 
 
 CERTAINLY_MAIN = {

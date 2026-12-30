@@ -31,13 +31,12 @@ import logging
 import sys
 import unittest
 
-from .interface import Instance, Prediction
-
+from .interface import Instance
 
 try:
     from timo_interface import with_timo_container
-except ImportError as e:
-    logging.warning(
+except ImportError:
+    logging.getLogger(__name__).warning(
         """
     This test can only be run by a TIMO test runner. No tests will run. 
     You may need to add this file to your project's pytest exclusions.

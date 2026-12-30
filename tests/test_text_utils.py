@@ -1,6 +1,5 @@
 import numpy as np
 import pytest
-
 from s2aff.text import fix_text, normalize_geoname_id
 
 

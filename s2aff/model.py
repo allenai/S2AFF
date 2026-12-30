@@ -1,4 +1,5 @@
 import os
+
 import torch
 
 # have to do this to avoid weird bugs
@@ -6,21 +7,21 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 torch.multiprocessing.set_sharing_strategy("file_system")
 
 import gc
-import numpy as np
-import lightgbm as lgb
+
 import kenlm
-from s2aff.text import fix_text
+import lightgbm as lgb
+import numpy as np
+from blingfire import text_to_words
+from simpletransformers.ner import NERArgs, NERModel
+
+from s2aff.consts import PATHS
 from s2aff.features import (
     FEATURE_NAMES,
     build_query_context,
     make_lightgbm_features,
     parse_ror_entry_into_single_string_lightgbm,
 )
-from simpletransformers.ner import NERModel, NERArgs
-from blingfire import text_to_words
-from s2aff.consts import PATHS
-from s2aff.text import fix_text, CERTAINLY_MAIN
-
+from s2aff.text import CERTAINLY_MAIN, fix_text
 
 FEATURE_NAMES = list(FEATURE_NAMES)
 
@@ -53,7 +54,7 @@ def parse_ner_prediction(ner_prediction, ror_index):
     address = ""
     previous_tag_suffix = "not a tag"
     for d in ner_prediction:
-        word, tag = list(d.items())[0]
+        word, tag = next(iter(d.items()))
         if "SPLIT" in tag:
             tag = "O"
         if tag != "O":

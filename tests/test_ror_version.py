@@ -3,9 +3,8 @@ import json
 import botocore
 import botocore.exceptions
 import pytest
-
-from s2aff.consts import resolve_ror_version
 import s2aff.util.s3 as s3_util
+from s2aff.consts import resolve_ror_version
 from s2aff.util.s3 import is_standard_ror_version, ror_version_from_path
 
 
@@ -86,7 +85,8 @@ def test_s3_listing_uses_short_timeouts(monkeypatch):
     assert config.signature_version is botocore.UNSIGNED
     assert config.connect_timeout <= 10
     assert config.read_timeout <= 10
-    assert config.retries == {"total_max_attempts": 2}
+    # Botocore can populate the retry mode when a previous client uses the config.
+    assert config.retries["total_max_attempts"] == 2
 
 
 def _write_tiny_ror_inputs(tmp_path, ror_name):
@@ -113,12 +113,12 @@ def _write_tiny_ror_inputs(tmp_path, ror_name):
     country_path.write_text("geonameid\tCountry\tISO\tISO3\tfips\n6252001\tUnited States\tUS\tUSA\tUS\n")
     works_path = tmp_path / "works_counts.csv"
     works_path.write_text("ror,works_count\nhttps://ror.org/0tiny0001,10\n")
-    return dict(
-        ror_data_path=str(ror_path),
-        ror_edits_path=str(edits_path),
-        country_info_path=str(country_path),
-        works_counts_path=str(works_path),
-    )
+    return {
+        "ror_data_path": str(ror_path),
+        "ror_edits_path": str(edits_path),
+        "country_info_path": str(country_path),
+        "works_counts_path": str(works_path),
+    }
 
 
 @pytest.mark.parametrize(

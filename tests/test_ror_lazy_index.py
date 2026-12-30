@@ -5,11 +5,9 @@ import threading
 import time
 
 import pytest
-
-import s2aff.rust_backend as rust_backend
+from s2aff import S2AFF, rust_backend
 from s2aff.features import parse_ror_entry_into_single_string_lightgbm
 from s2aff.model import PairwiseRORLightGBMReranker
-from s2aff import S2AFF
 from s2aff.ror import RORIndex
 
 LAZY_ATTRS = ["word_index", "ngram_index", "idf_weight", "idf_lookup", "idf_lookup_min", "_typed_keys", "_typed_key_to_int"]
@@ -47,12 +45,12 @@ def ror_inputs(tmp_path):
     country_path.write_text("geonameid\tCountry\tISO\tISO3\tfips\n6252001\tUnited States\tUS\tUSA\tUS\n")
     works_path = tmp_path / "works_counts.csv"
     works_path.write_text("ror,works_count\n" + "".join(f"{r['id']},{10 * i}\n" for i, r in enumerate(RECORDS)))
-    return dict(
-        ror_data_path=str(ror_path),
-        ror_edits_path=str(edits_path),
-        country_info_path=str(country_path),
-        works_counts_path=str(works_path),
-    )
+    return {
+        "ror_data_path": str(ror_path),
+        "ror_edits_path": str(edits_path),
+        "country_info_path": str(country_path),
+        "works_counts_path": str(works_path),
+    }
 
 
 def _built(index):
@@ -163,7 +161,7 @@ def test_stub_without_build_inputs_raises_and_keeps_set_values():
             getattr(stub, name)
     assert getattr(stub, "_typed_key_to_int", None) is None
     with pytest.raises(AttributeError):
-        stub.not_an_attribute
+        _ = stub.not_an_attribute
 
     stub.word_index = {}
     stub.idf_weight = None

@@ -1,6 +1,5 @@
 import numpy as np
 import pytest
-
 from s2aff.features import build_query_context, make_lightgbm_features_with_query_context
 from s2aff.rust_backend import get_rust_backend, rust_available
 from s2aff.text import fix_text

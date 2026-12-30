@@ -1,5 +1,5 @@
+from s2aff import file_cache
 from s2aff.data import load_gold_affiliation_annotations
-import s2aff.file_cache as file_cache
 
 
 def _make_sample_csv(path):

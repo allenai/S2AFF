@@ -1,16 +1,21 @@
-from collections import Counter
-
 import numpy as np
 import pytest
-
 from s2aff.ror import (
     RORIndex,
     coerce_v2_to_v1like,
     get_special_tokens_dict,
+    get_text_ngrams,
     normalize_geoname_id,
     parse_ror_entry_into_single_string,
     sum_list_of_list_of_tuples,
 )
+
+
+def test_ngram_order_and_weight_per_word():
+    grams, weights = get_text_ngrams("abc  x abcde", weights_lookup_f=len)
+    assert grams == ["abc", "abc", "bcd", "cde", "abcd", "bcde", "abcde"]
+    assert weights == [3, 5 / 3, 5 / 3, 5 / 3, 2.5, 2.5, 5]
+    assert get_text_ngrams("ab cde", ns={4}) == ([], [])
 
 
 def make_stub_index():

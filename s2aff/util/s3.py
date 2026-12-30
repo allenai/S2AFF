@@ -1,16 +1,17 @@
 import os
 import re
-from typing import Optional, Tuple, Iterable, Dict, Any
+from collections.abc import Iterable
+from typing import Any
 
 import boto3
-from botocore.config import Config
 from botocore import UNSIGNED
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 _ROR_VERSION_RE = re.compile(r"^v(?P<major>\d+)\.(?P<minor>\d+)-(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})$")
 
 
-def _parse_ror_version(version: str) -> Optional[Tuple[int, int, int, int, int]]:
+def _parse_ror_version(version: str) -> tuple[int, int, int, int, int] | None:
     match = _ROR_VERSION_RE.match(version)
     if not match:
         return None
@@ -27,20 +28,19 @@ def _parse_ror_version(version: str) -> Optional[Tuple[int, int, int, int, int]]
 # If you modify these functions, also update update_ror.py
 
 
-def _iter_s3_objects(s3, bucket: str, prefix: str) -> Iterable[Dict[str, Any]]:
+def _iter_s3_objects(s3, bucket: str, prefix: str) -> Iterable[dict[str, Any]]:
     continuation = None
     while True:
         kwargs = {"Bucket": bucket, "Prefix": prefix}
         if continuation:
             kwargs["ContinuationToken"] = continuation
         response = s3.list_objects_v2(**kwargs)
-        for obj in response.get("Contents", []):
-            yield obj
+        yield from response.get("Contents", [])
         if not response.get("IsTruncated"):
             break
         continuation = response.get("NextContinuationToken")
 
-def ror_version_from_path(path) -> Optional[str]:
+def ror_version_from_path(path) -> str | None:
     suffix = "-ror-data.json"
     name = os.path.basename(str(path))
     if name.endswith(suffix):

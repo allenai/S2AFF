@@ -1,6 +1,6 @@
 import warnings
 
-import s2aff.flags as flags
+from s2aff import flags
 
 
 def test_normalize_pipeline_variants():

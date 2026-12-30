@@ -1,9 +1,8 @@
 import os
 import warnings
-from typing import Optional
 
 
-def _normalize_pipeline(value: Optional[str]):
+def _normalize_pipeline(value: str | None):
     if value is None:
         return None
     value = str(value).strip().lower()
@@ -19,11 +18,11 @@ def _normalize_pipeline(value: Optional[str]):
 def _rust_available() -> bool:
     try:
         from s2aff.rust_backend import rust_available
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional native initialization must never disable Python
         return False
     try:
         return rust_available()
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional native initialization must never disable Python
         return False
 
 

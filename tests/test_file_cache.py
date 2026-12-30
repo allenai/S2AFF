@@ -3,8 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
-
-import s2aff.file_cache as file_cache
+from s2aff import file_cache
 
 
 def test_cached_path_returns_existing_file(tmp_path):
