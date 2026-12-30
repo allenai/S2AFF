@@ -8,9 +8,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import CARD_TOKENS, TAU, qcards, shared_names
+from . import CARD_TOKENS, TAU, shared_names
 from .cascade import (
-    FAST_K,
     QWEN_COUNTS,
     QWEN_K,
     validate_routed_blend_weight,
@@ -21,22 +20,22 @@ from .io import Row, check_input, digest
 
 RETRIEVER_BASE = "models/specter3-base"
 MM_BASE = "models/mmBERT-base"
-QWEN_BASE = "models/Qwen3-1.7B-Base"
+QWEN_BASE = "models/Qwen3-4B-Base"
 QWEN_WEIGHTS = ("qwen.pt", "qwen2.pt")
 SHARED_QWEN_BASE_WEIGHTS = "qwen_base.pt"
-LOCKED = {"tau": TAU, "cards": f"qcards@{CARD_TOKENS}", "retriever_precision": "fp32+bf16"}
-SUPPORTED_CARDS = ("qcards@64", "qcards-v2.1@96", "qcards-v21@96")
-SAFE_MODEL_DIR = re.compile(r"^[A-Za-z0-9._-]+$")
-
-
-def validate_model_subpath(raw: object) -> str:
-    """Validate a bundle model directory path of the form ``models/<safe_name>``."""
-    if not isinstance(raw, str) or not raw.startswith("models/"):
-        raise ValueError(f"Invalid model subpath: {raw!r}")
-    name = raw[len("models/") :]
-    if name in (".", "..") or not SAFE_MODEL_DIR.fullmatch(name):
-        raise ValueError(f"Invalid model directory name: {raw!r}")
-    return raw
+LOCKED = {
+    "version": "2.1.0",
+    "tau": TAU,
+    "cards": f"qcards-v2.1@{CARD_TOKENS}",
+    "retriever_precision": "fp32+bf16",
+    "qwen_bases": [QWEN_BASE, QWEN_BASE],
+    "shared_qwen_base": SHARED_QWEN_BASE_WEIGHTS,
+}
+ROUTING = {
+    "routed_blend_weight": {"balanced": 0.25, "accurate": 0.0},
+    "routing_sharpen": {"balanced": 1.5, "accurate": 1.1},
+    "second_reader_band": [0.1, 0.9],
+}
 
 
 def _object(pairs: list[tuple[str, object]]) -> Row:
@@ -98,15 +97,10 @@ class Bundle:
     ror_version: str
     indexed: int
     temperatures: dict[str, float]
-    shared_names: frozenset[str] | None = None
-    shared_names_amp: bool = False
-    cards: str = f"qcards@{CARD_TOKENS}"
-    card_tokens: int = CARD_TOKENS
-    qwen_bases: tuple[str, ...] = (QWEN_BASE, QWEN_BASE)
-    shared_qwen_base: str | None = None
-    routed_blend_weight: float = 0.0
-    routing_sharpen: float = 1.0
-    second_reader_band: tuple[float, float] | None = None
+    shared_names: frozenset[str] | None
+    routed_blend_weight: float
+    routing_sharpen: float
+    second_reader_band: tuple[float, float]
 
 
 def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
@@ -138,76 +132,38 @@ def verify(
     if not isinstance(version, str) or not version.strip() or (ror_version is not None and version != ror_version):
         raise ValueError("Missing or unexpected ror_version")
     for key, value in LOCKED.items():
-        if key == "cards":
-            cards_spec = manifest.get("cards")
-            if not isinstance(cards_spec, str) or cards_spec not in SUPPORTED_CARDS:
-                raise ValueError(f"Unsupported cards={cards_spec!r}")
-        elif manifest.get(key) != value:
+        if manifest.get(key) != value:
             raise ValueError(f"Expected {key}={value}")
-    cards_spec = manifest["cards"]
-    _, card_tokens = qcards.parse_spec(cards_spec)
-
-    count = QWEN_COUNTS[preset]
-    required = {"registry/manifest.json", "registry/index.pt", "registry/ror_rich.jsonl", "retriever.pt"}
-    required.add("mmbert.pt")
-    bases = [RETRIEVER_BASE, MM_BASE]
-    stages = {"mmbert"}
-    raw_qwen_bases = manifest.get("qwen_bases")
-    if raw_qwen_bases is None:
-        qwen_bases = tuple(QWEN_BASE for _ in range(max(count, 2)))
-    else:
-        if not isinstance(raw_qwen_bases, list) or not (1 <= len(raw_qwen_bases) <= 2):
-            raise ValueError("Invalid qwen_bases metadata")
-        qwen_bases = tuple(validate_model_subpath(b) for b in raw_qwen_bases)
-    shared_qwen_base = manifest.get("shared_qwen_base")
-    if shared_qwen_base is not None:
-        if shared_qwen_base != SHARED_QWEN_BASE_WEIGHTS:
-            raise ValueError(f"Invalid shared_qwen_base: {shared_qwen_base!r}")
-        if count and len(set(qwen_bases[:count])) != 1:
-            raise ValueError("shared_qwen_base requires identical qwen_bases for all loaded Qwen readers")
-    if count:
-        if len(qwen_bases) < count:
-            raise ValueError("Missing qwen_bases entry for preset")
-        required.update(QWEN_WEIGHTS[:count])
-        if shared_qwen_base is not None:
-            required.add(shared_qwen_base)
-        for qb in qwen_bases[:count]:
-            if qb not in bases:
-                bases.append(qb)
-        stages.add("qwen_pair" if count == 2 else "qwen")
-    for base in bases:
-        required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
-    temperatures = validate_temperatures(manifest.get("temperatures"), stages)
-    raw_blend = manifest.get("routed_blend_weight", 0.0)
-    if isinstance(raw_blend, dict):
-        if not raw_blend or any(k not in ("balanced", "accurate") for k in raw_blend):
-            raise ValueError(f"Invalid per-preset routed_blend_weight: {raw_blend!r}")
-        for v in raw_blend.values():
-            validate_routed_blend_weight(v)
-        blend_w = validate_routed_blend_weight(raw_blend.get(preset, 0.0))
-    else:
-        blend_w = validate_routed_blend_weight(raw_blend)
-    raw_sharpen = manifest.get("routing_sharpen", 1.0)
-    if isinstance(raw_sharpen, dict):
-        if not raw_sharpen or any(k not in ("balanced", "accurate") for k in raw_sharpen):
-            raise ValueError(f"Invalid per-preset routing_sharpen: {raw_sharpen!r}")
-        for v in raw_sharpen.values():
-            validate_routing_sharpen(v)
-        routing_a = validate_routing_sharpen(raw_sharpen.get(preset, 1.0))
-    else:
-        routing_a = validate_routing_sharpen(raw_sharpen)
-    band2 = validate_second_reader_band(manifest.get("second_reader_band"))
-
-    files = manifest.get("files", {})
-    has_guard = "shared_name_guard" in manifest
-    if has_guard:
-        required.add(shared_names.FILE)
+    temperatures = validate_temperatures(manifest.get("temperatures"), {"mmbert", "qwen", "qwen_pair"})
+    for key, validate in (
+        ("routed_blend_weight", validate_routed_blend_weight),
+        ("routing_sharpen", validate_routing_sharpen),
+    ):
+        values = manifest.get(key)
+        if not isinstance(values, dict) or values.keys() != {"balanced", "accurate"}:
+            raise ValueError(f"Invalid per-preset {key}: {values!r}")
+        for value in values.values():
+            validate(value)
+    band = validate_second_reader_band(manifest.get("second_reader_band"))
+    if "shared_name_guard" not in manifest:
+        raise ValueError("Missing shared-name guard metadata")
     if shared_name_guard is not None and not isinstance(shared_name_guard, bool):
         raise TypeError("Expected a boolean shared_name_guard")
+    required = {
+        "registry/manifest.json",
+        "registry/index.pt",
+        "registry/ror_rich.jsonl",
+        "retriever.pt",
+        "mmbert.pt",
+        *QWEN_WEIGHTS,
+        SHARED_QWEN_BASE_WEIGHTS,
+        shared_names.FILE,
+    }
+    for base in (RETRIEVER_BASE, MM_BASE, QWEN_BASE):
+        required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
+    files = manifest.get("files", {})
     _verify_files(root, files, required)
-    if not has_guard and (shared_name_guard or shared_names.FILE in files):
-        raise ValueError("Missing shared-name guard metadata")
-    if count == 2 and files["qwen.pt"] == files["qwen2.pt"]:
+    if files["qwen.pt"] == files["qwen2.pt"]:
         raise ValueError("Accurate requires two distinct Qwen checkpoints")
     release = read_json(root / "registry/manifest.json")
     if release.get("ror_version") != version:
@@ -220,21 +176,15 @@ def verify(
     ):
         raise ValueError("Registry file checksum mismatch")
     indexed = release.get("indexed")
-    if type(indexed) is not int or indexed < (QWEN_K if count else FAST_K):
+    if type(indexed) is not int or indexed < QWEN_K:
         raise ValueError("Invalid registry size for preset")
-    names = shared_names.load(root, manifest["shared_name_guard"], release) if has_guard else None
-    amp = has_guard and manifest["shared_name_guard"].get("rule") == shared_names.RULE_AMP
+    names = shared_names.load(root, manifest["shared_name_guard"], release)
     return Bundle(
         version,
         indexed,
         temperatures,
         None if shared_name_guard is False else names,
-        amp,
-        cards=cards_spec,
-        card_tokens=card_tokens,
-        qwen_bases=qwen_bases,
-        shared_qwen_base=shared_qwen_base,
-        routed_blend_weight=float(blend_w),
-        routing_sharpen=float(routing_a),
-        second_reader_band=band2,
+        routed_blend_weight=manifest["routed_blend_weight"].get(preset, 0.0),
+        routing_sharpen=manifest["routing_sharpen"].get(preset, 1.0),
+        second_reader_band=band,
     )

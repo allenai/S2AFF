@@ -81,19 +81,3 @@ def candidates(row: Row, minimum: int = 1) -> list[str]:
     ):
         raise ValueError(f"Expected at least {minimum} distinct candidates")
     return ids
-
-
-def rankings(paths: Iterable[Path]) -> dict[str, Row]:
-    """Accept only ID-to-candidate mappings, rejecting label or provenance fields."""
-    by_id = unique(row for path in paths for row in rows(path))
-    if any(r.keys() != {"id", "candidates"} for r in by_id.values()):
-        raise ValueError("List files must contain only IDs and candidate rankings")
-    return by_id
-
-
-def attach_lists(records: list[Row], path: Path, depth: int = 24) -> list[Row]:
-    """Require exactly one ranked list for every row, preserving input order."""
-    by_id = rankings([path])
-    if unique(records).keys() != by_id.keys():
-        raise ValueError(f"Candidate coverage differs from inputs in {path}")
-    return [dict(r, candidates=candidates(by_id[r["id"]], depth)[:depth]) for r in records]

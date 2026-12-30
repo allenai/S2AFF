@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
-import unicodedata
 from collections.abc import Iterator, Sequence
 from itertools import pairwise
 from pathlib import Path
@@ -16,12 +14,11 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
 from ._batching import fixed_batches
 from .io import Row, digest, rows, unique
-from .serving import _EncoderGraphs, _supports_bf16
+from .serving import _supports_bf16
 
 if TYPE_CHECKING:
     from ._packed import PackedIndex
@@ -130,17 +127,6 @@ def _stable_rr(full: _Hits, parts: list[_Hits], k: int) -> list[int] | None:
     return None
 
 
-def fold_key(text: str) -> str:
-    """Canonical v2 fold key, including non-Latin letters and digits."""
-    return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
-
-
-def row_fold(row: Row, n: int = 2) -> int:
-    """Assign all names of a ROR record, or variants of a query, to one fold."""
-    value = "record:" + " ".join(sorted(row["required"])) if row["_source"] == "ror_train" else fold_key(row["string"])
-    return int.from_bytes(hashlib.sha256(value.encode("utf8")).digest()[:8], "big") % n
-
-
 def tokenize(tok: PreTrainedTokenizerBase, texts: Sequence[str], prefix: str, limit: int) -> list[Tokens]:
     """Use each checkpoint's own special tokens and truncate including the prompt."""
     result: list[Tokens] = []
@@ -226,22 +212,19 @@ class Retriever(nn.Module):
 
     def forward(self, ids: Tensor, mask: Tensor) -> Tensor:
         """Last non-padding token, normalized in fp32 outside mixed precision."""
-        return self._vectors(ids, mask, None)
+        return self._vectors(ids, mask)
 
-    def _vectors(self, ids: Tensor, mask: Tensor, graphs: _EncoderGraphs | None, *, checked: bool = False) -> Tensor:
+    def _vectors(self, ids: Tensor, mask: Tensor, *, checked: bool = False) -> Tensor:
         if not checked:
             self.check_precision()
-        hidden = graphs.replay(self.encoder, ids, mask) if graphs is not None else None
-        if hidden is None:
-            use_bf16 = _supports_bf16(ids.device)
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=_supports_bf16(ids.device)):
+            hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
         last = mask.shape[1] - 1 - mask.flip(1).long().argmax(1)
         vectors = hidden[torch.arange(len(ids), device=ids.device), last].float()
         return F.normalize(vectors, dim=-1)
 
     def encode(self, seqs: Sequence[Tokens], budget: int) -> Tensor:
-        """Restore input order and retain a single contrastive batch across microbatches."""
+        """Encode length-bucketed sequences and restore input order."""
         device = next(self.parameters()).device
         order: list[int] = []
         vectors: list[Tensor] = []
@@ -251,11 +234,7 @@ class Retriever(nn.Module):
             ids = torch.tensor([seqs[i] + [self.pad] * (width - len(seqs[i])) for i in group], device=device)
             lengths = torch.tensor([len(seqs[i]) for i in group], device=device)
             mask = torch.arange(width, device=device) < lengths[:, None]
-            if self.training and len(group) < len(seqs):
-                # Recompute with the same dropout masks so the token cap also bounds saved activations.
-                vectors.append(checkpoint(self, ids, mask, use_reentrant=False))
-            else:
-                vectors.append(self(ids, mask))
+            vectors.append(self(ids, mask))
             order.extend(group)
         inverse = torch.tensor(order, device=device).argsort()
         return torch.cat(vectors).index_select(0, inverse)
@@ -302,7 +281,6 @@ class Index:
         self.grid = grid or {}
         self.matrix = matrix.to(next(model.parameters()).device)
         self._fixed_shapes = self.matrix.is_cuda
-        self._graphs: _EncoderGraphs | None = None
         # Fast mode (see _packed.enable): prefix-cached queries and a bf16 scan.
         self._packed: PackedIndex | None = None
 
@@ -388,8 +366,7 @@ class Index:
             ids = payload[:, :width].contiguous()
             mask = torch.arange(width, device=device) < payload[:, width : width + 1]
             # All-valid rows can select a different causal SDPA kernel. fixed_batches isolates them.
-            graphs = self._graphs if len(seqs[group[0]]) < width else None
-            encoded = self.model._vectors(ids, mask, graphs, checked=True)
+            encoded = self.model._vectors(ids, mask, checked=True)
             vectors[payload[: len(group), -1]] = encoded[: len(group)]
         return vectors
 

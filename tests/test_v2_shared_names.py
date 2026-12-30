@@ -9,8 +9,7 @@ import pytest
 from s2aff import S2AFFV2
 from s2aff.timo.interface_v2 import Instance, Predictor, PredictorConfig
 from s2aff.v2 import _bundle, shared_names
-from s2aff.v2 import eval as evaluation
-from s2aff.v2.io import Row, digest, write_rows
+from s2aff.v2.io import Row
 from v2_fixtures import VERSION, write_manifest
 
 
@@ -51,14 +50,11 @@ def test_amp_normalization_is_additive_and_versioned():
         record("c", "GNP+"),
         record("d", "GNP"),
     ]
-    base = shared_names.collisions(records, {})
-    assert base == {"gnp"}
-    assert not shared_names.abstains("Lahey Hospital & Medical Center", base)
-    amp_keys = shared_names.collisions(records, {}, amp=True)
+    amp_keys = shared_names.collisions(records, {})
     assert amp_keys == {"gnp", "lahey hospital and medical center"}
-    assert shared_names.abstains("Lahey Hospital & Medical Center", amp_keys, amp=True)
-    assert shared_names.abstains("Lahey Hospital and Medical Center", amp_keys, amp=True)
-    assert shared_names.abstains("GNP+", amp_keys, amp=True)
+    assert shared_names.abstains("Lahey Hospital & Medical Center", amp_keys)
+    assert shared_names.abstains("Lahey Hospital and Medical Center", amp_keys)
+    assert shared_names.abstains("GNP+", amp_keys)
 
 
 def test_company_main_override_and_parent_exemptions():
@@ -126,12 +122,11 @@ def test_timo_default_and_disable(guarded, monkeypatch):
 
 
 def test_guard_cannot_be_silently_lost_or_corrupted(guarded, bundle):
-    with pytest.raises(ValueError, match="Missing shared-name"):
-        S2AFFV2.from_pretrained(bundle, shared_name_guard=True)
     root = guarded
     manifest = _bundle.read_json(root / "manifest.json")
     meta = manifest["shared_name_guard"]
-    write_manifest(root)
+    del manifest["shared_name_guard"]
+    (root / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="Missing shared-name"):
         S2AFFV2.from_pretrained(root)
     for change in ({"dump_sha256": "0" * 64}, {"rule": "generic"}, {"default": False}, {"keys": 2}):
@@ -149,33 +144,3 @@ def test_guard_cannot_be_silently_lost_or_corrupted(guarded, bundle):
     index.unlink()
     with pytest.raises(ValueError, match="bundle files"):
         S2AFFV2.from_pretrained(root)
-
-
-def test_validation_extension_is_pinned_disjoint_and_empty_only(tmp_path, monkeypatch):
-    base = tmp_path / "v2/data/validation.jsonl"
-    base.parent.mkdir(parents=True)
-    write_rows(base, [{"id": "orig", "string": "Original"}])
-    moved = tmp_path / "gold/test29k/shared_rule/labels_shared_rule_moved.jsonl"
-    moved.parent.mkdir(parents=True)
-    row = {"row_id": "new", "string": "SCU", "required": [], "optional": [], "former": [], "abstain": ["a", "b"]}
-    monkeypatch.setitem(evaluation.COUNTS, "validation", 1)
-    monkeypatch.setattr(evaluation, "MOVED_COUNT", 1)
-    write_rows(moved, [row])
-    with pytest.raises(ValueError, match="SHA-256"):
-        evaluation.inputs(tmp_path, "validation")
-    monkeypatch.setattr(evaluation, "MOVED_SHA256", digest(moved))
-    validation = evaluation.inputs(tmp_path, "validation")
-    assert [r["id"] for r in validation] == ["orig", "new"]
-    assert validation[-1] == {
-        "id": "new",
-        "string": "SCU",
-        "required": [],
-        "optional": [],
-        "former": [],
-        "promoted": [],
-    }
-    for change in ({"row_id": "orig"}, {"required": ["a"]}, {"optional": ["a"]}, {"abstain": []}):
-        write_rows(moved, [row | change])
-        monkeypatch.setattr(evaluation, "MOVED_SHA256", digest(moved))
-        with pytest.raises(ValueError):
-            evaluation.inputs(tmp_path, "validation")

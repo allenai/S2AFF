@@ -11,9 +11,7 @@ from pathlib import Path
 from .io import Row, digest
 
 FILE = "shared_names.json"
-RULE = "guard-v3/shared"
-RULE_AMP = "guard-v3/shared-amp"
-RULES = (RULE, RULE_AMP)
+RULE = "guard-v3/shared-amp"
 _BREAK = re.compile(r"[,;\n\r|；，、()\[\]{}/\\@:]")
 _LONG_NUMBER = re.compile(r"\d{4,}")
 _POSSESSIVE = re.compile(r"(?<=\w)['’]s\b", re.IGNORECASE)
@@ -30,7 +28,7 @@ def _key(text: str, *, amp: bool = False) -> str:
     return " ".join(_NON_WORD.sub(" ", folded).split())
 
 
-def abstains(text: str, names: frozenset[str], *, amp: bool = False) -> bool:
+def abstains(text: str, names: frozenset[str]) -> bool:
     """Match only a bare affiliation against the precomputed registry collisions."""
     bare = text.strip().strip(".").strip()
     if not bare or _BREAK.search(bare) or _LONG_NUMBER.search(bare):
@@ -43,7 +41,7 @@ def abstains(text: str, names: frozenset[str], *, amp: bool = False) -> bool:
     forms = (_THE.sub("", bare), bare)
     if any(_key(f) in names for f in forms):
         return True
-    return amp and any(_key(f, amp=True) in names for f in forms)
+    return any(_key(f, amp=True) in names for f in forms)
 
 
 def _company(text: str) -> str:
@@ -89,7 +87,7 @@ def _unrelated(hits: set[str], edges: dict[str, set[str]]) -> bool:
     return bool(remaining)
 
 
-def collisions(records: Iterable[Row], overrides: dict[str, str], *, amp: bool = False) -> frozenset[str]:
+def collisions(records: Iterable[Row], overrides: dict[str, str]) -> frozenset[str]:
     """Build normalized shared keys from active native ROR names, including acronyms."""
     hits: dict[str, set[str]] = defaultdict(set)
     edges: dict[str, set[str]] = defaultdict(set)
@@ -107,9 +105,7 @@ def collisions(records: Iterable[Row], overrides: dict[str, str], *, amp: bool =
             display = next(n["value"] for n in record["names"] if "ror_display" in n["types"])
             families[_company(display)].append(rid)
         for name in record["names"]:
-            keys = {_key(name["value"])}
-            if amp:
-                keys.add(_key(name["value"], amp=True))
+            keys = {_key(name["value"]), _key(name["value"], amp=True)}
             for key in keys:
                 if key:
                     hits[key].add(rid)
@@ -146,19 +142,20 @@ def build_from_dump(
     dump_sha256: str,
     companies: Path | None = None,
     *,
-    amp: bool = False,
+    amp: bool = True,
 ) -> Row:
-    """Build ``shared_names.json`` directly from a ROR dump and optional company overrides."""
+    """Build the shared-amp index. The refresh CLI's amp argument is retained for compatibility."""
+
     import ijson
 
     if digest(dump) != dump_sha256:
         raise ValueError("ROR dump differs from the index release")
     overrides = _read_overrides(companies) if companies is not None else {}
     with dump.open("rb") as stream:
-        names = collisions(ijson.items(stream, "item"), overrides, amp=amp)
+        names = collisions(ijson.items(stream, "item"), overrides)
     (root / FILE).write_text(json.dumps(sorted(names), ensure_ascii=False) + "\n", encoding="utf8", newline="\n")
     return {
-        "rule": RULE_AMP if amp else RULE,
+        "rule": RULE,
         "default": True,
         "dump_sha256": dump_sha256,
         "company_main_sha256": digest(companies) if companies is not None else None,
@@ -166,11 +163,11 @@ def build_from_dump(
     }
 
 
-def build(root: Path, bench: Path, release: Row, *, amp: bool = False) -> Row:
+def build(root: Path, bench: Path, release: Row) -> Row:
     """Add a deterministic lookup to a staged bundle and return its manifest entry."""
     dump = bench / "sources/ror" / f"{release['ror_version']}-ror-data.json"
     companies = bench / "analysis/convention/company_main.tsv"
-    return build_from_dump(root, dump, release["dump_sha256"], companies, amp=amp)
+    return build_from_dump(root, dump, release["dump_sha256"], companies)
 
 
 def load(root: Path, metadata: Row, release: Row) -> frozenset[str]:
@@ -178,7 +175,7 @@ def load(root: Path, metadata: Row, release: Row) -> frozenset[str]:
     cm_sha = metadata.get("company_main_sha256") if isinstance(metadata, dict) else None
     if (
         not isinstance(metadata, dict)
-        or metadata.get("rule") not in RULES
+        or metadata.get("rule") != RULE
         or metadata.get("default") is not True
         or not isinstance(metadata.get("dump_sha256"), str)
         or metadata["dump_sha256"] != release.get("dump_sha256")

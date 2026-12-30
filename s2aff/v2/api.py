@@ -75,8 +75,7 @@ class S2AFFV2:
             device: CPU or CUDA device string. Defaults to CUDA if available.
             manifest_sha256: Optional trusted SHA-256 of the root manifest itself.
             ror_version: Optional required release in addition to internal consistency.
-            shared_name_guard: Default on for bundles with the shared-name index.
-                False disables abstention. True requires the index even for legacy bundles.
+            shared_name_guard: Disable abstention with False. The index is always verified.
         """
         root = Path(bundle_dir).resolve(strict=True)
         bundle = _bundle.verify(
@@ -86,8 +85,7 @@ class S2AFFV2:
         import torch
 
         from . import _packed, qcards, serving
-        from .predict import load_scorer
-        from .reader import MMBERT, QWEN
+        from .reader import Reader, Scorer, load_scorer
         from .retriever import Index
 
         if device is None:
@@ -97,34 +95,24 @@ class S2AFFV2:
             raise ValueError("Expected a CPU or CUDA device")
         release = root / "registry"
         index = Index.load(root / _bundle.RETRIEVER_BASE, root / "retriever.pt", release, device)
-        table, card_tokens = qcards.load_table(release / "ror_rich.jsonl", bundle.cards)
+        table = qcards.Table(release / "ror_rich.jsonl")
         if len(index.ids) != bundle.indexed or index.known != table.meta.keys():
             raise ValueError("Registry coverage differs from index or release manifest")
-        mm = load_scorer(
-            MMBERT, root / _bundle.MM_BASE, table, root / "mmbert.pt", device, live=True, card_tokens=card_tokens
-        )
+        mm = load_scorer(root / _bundle.MM_BASE, table, root / "mmbert.pt", device)
         n_qwen = QWEN_COUNTS[preset]
-        if n_qwen and bundle.shared_qwen_base is not None:
-            from .reader import Reader, Scorer
-
+        qwen = []
+        if n_qwen:
             cuda = kind == "cuda"
-            qbase = root / bundle.qwen_bases[0]
             pairs = Reader.load_shared(
-                qbase,
-                root / bundle.shared_qwen_base,
+                root / _bundle.QWEN_BASE,
+                root / _bundle.SHARED_QWEN_BASE_WEIGHTS,
                 table,
                 [root / name for name in _bundle.QWEN_WEIGHTS[:n_qwen]],
                 device,
                 fp16=cuda,
-                card_tokens=card_tokens,
             )
             budget, size = (1024, 8) if cuda else (16384, 64)
             qwen = [Scorer(r, b, device, fp16=cuda, budget=budget, size=size) for r, b in pairs]
-        else:
-            qwen = [
-                load_scorer(QWEN, root / qb, table, root / name, device, live=True, card_tokens=card_tokens)
-                for name, qb in zip(_bundle.QWEN_WEIGHTS[:n_qwen], bundle.qwen_bases, strict=False)
-            ]
         pipeline = Cascade(
             index,
             mm,
@@ -155,7 +143,7 @@ class S2AFFV2:
 
     def _abstains(self, text: str) -> bool:
         names = self._bundle.shared_names
-        return names is not None and shared_names.abstains(text, names, amp=self._bundle.shared_names_amp)
+        return names is not None and shared_names.abstains(text, names)
 
     def _result(self, prediction: Prediction, abstain: bool) -> AffiliationResult:
         if abstain:

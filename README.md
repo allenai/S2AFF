@@ -42,17 +42,14 @@ Start with **Balanced** for 457.9 affiliations/s and 97.590% weighted Exact on t
 | S2AFF v2.1.0 Fast | 960.4 | 97.113 | 98.510 | 96.244 | 95.775 | 94.299 |
 | S2AFF v2.1.0 Balanced | 457.9 | 97.590 | 98.755 | 96.905 | 96.575 | 95.399 |
 | S2AFF v2.1.0 Accurate | 281.5 | 97.822 | 98.879 | 97.126 | 96.800 | 95.819 |
-| S2AFF v2.0.1 Fast | 1,045.3 | 96.838 | 98.350 | 95.722 | 95.325 | 93.199 |
-| S2AFF v2.0.1 Balanced | 459.0 | 97.386 | 98.673 | 96.334 | 96.200 | 93.779 |
-| S2AFF v2.0.1 Accurate | 306.1 | 97.479 | 98.732 | 96.490 | 96.250 | 94.079 |
 | Setpoint Fast 2.17 | 937.0 | 95.782 | 97.767 | 94.591 | 93.400 | 91.958 |
 | Setpoint Full 2.17 | 213.4 | 96.291 | 98.081 | 94.844 | 93.700 | 91.738 |
 | OpenAlex v3 | 67.1 | 86.868 | 92.487 | 85.081 | 85.175 | 77.736 |
 | S2AFF v0.300 | 128.4 | 74.921 | 83.414 | 71.282 | 72.550 | 58.072 |
 
-Quality scores are percentages. Exact requires a complete allowed set of ROR IDs. The weighted columns cover the 11,963-row unseen holdout. Pooled Exact covers 28,916 retained v4 rows after moving 84 shared-name cases to validation. Throughput includes tokenization through postprocessing. S2AFF v2 timings use warm batches of 512 on an L40S, with native FP8 for v2.1.0 Qwen and optimized inference for v0.300. See [test results and Pareto plots](docs/V2_TEST_REPORT.md) and [latency, memory and parity](docs/V2_PERFORMANCE.md).
+Quality scores are percentages. Exact requires a complete allowed set of ROR IDs. The weighted columns cover the 11,963-row unseen holdout. Pooled Exact covers 28,916 retained v4 rows after moving 84 shared-name cases to validation. Throughput includes tokenization through postprocessing. Timings use eight warm batches of 512 on an L40S. Qwen uses native FP8. The v0.300 baseline uses optimized Rust and GPU inference. See [test results and Pareto plots](docs/V2_TEST_REPORT.md) and [latency, memory and parity](docs/V2_PERFORMANCE.md).
 
-The 200,000-row follow-up estimates 97.649% Exact for Accurate from 10,522 labeled rows. Excluding 337 rows for paper disjointness gives 97.644%. The [earlier v2.0.1 release](docs/V2_SERVING.md#local-bundle) remains available at `s3://ai2-s2-research-public/s2aff-release/v2.0.1/`. Training and evaluation data are under `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
+The 200,000-row follow-up estimates 97.649% Exact for Accurate from 10,522 labeled rows. Excluding 337 rows for paper disjointness gives 97.644%. Training and evaluation data are under `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
 
 ### Migrating from v0.300
 
@@ -62,7 +59,7 @@ Keep using `S2AFF` and the original TIMO predictor for the legacy contract. To m
 
 To refresh the registry, use [`python update_ror.py v2`](docs/V2_PIPELINE.md#registry-refresh) with the versioned ROR dump, Wikidata aliases and certified retriever. Write the new registry to a fresh directory. [Export a new bundle](docs/V2_SERVING.md#local-bundle) to rebuild the shared-name lookup and checksums, rerun parity checks, and pin the new manifest and ROR version together. Keep the downloaded release intact.
 
-[v2.1.0 Pareto plots](docs/V2_TEST_REPORT.md) · [v2.0.1 technical report](docs/V2_REPORT.md) · [Model and data attribution](NOTICE) · [Training and evaluation](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
+[v2.1.0 Pareto plots](docs/V2_TEST_REPORT.md) · [Model and data attribution](NOTICE) · [Registry refresh and verification](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
 
 ## Legacy pipeline
 
@@ -357,4 +354,4 @@ In the original validation experiment, the `roberta-large` reranker did not impr
 
 ## Language coverage
 
-The legacy model was trained primarily on English affiliations. Validate it on your own language mix. The [v2 evaluation](docs/V2_TEST_REPORT.md#exact--link-f1-by-source) reports several non-Latin samples separately.
+The legacy model was trained primarily on English affiliations. Validate it on your own language mix. The [v2 evaluation](docs/V2_TEST_REPORT.md#blind-evaluation) reports accuracy separately for 4,999 affiliations across 18 non-Latin writing-system groups.

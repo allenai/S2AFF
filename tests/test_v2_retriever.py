@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
 import torch
-import transformers
 import update_ror
 from s2aff.v2._batching import fixed_batches
 from s2aff.v2.io import digest, rows
@@ -19,7 +17,6 @@ from s2aff.v2.retriever import (
     Index,
     Retriever,
     merge_rr,
-    row_fold,
     segments,
     tokenize,
 )
@@ -175,16 +172,12 @@ def test_rr_encoding_matches_separate_search_and_singletons(fixed, rr, k):
         assert singles[examples[5]][0] == written
 
 
-def test_limits_folds_and_fp32():
+def test_limits_and_fp32():
     tok = tokenizer()
     model = encoder()
     text = "North " * 600
     assert len(tokenize(tok, [text], INSTRUCT, QUERY_LIMIT)[0]) == 512
     assert len(tokenize(tok, [text], "", CARD_LIMIT)[0]) == 256
-    row = {"_source": "train_public", "string": "A—Ｂ", "required": ["a"]}
-    assert row_fold(row, 100) == row_fold(dict(row, string="ab"), 100)
-    ror = dict(row, _source="ror_train")
-    assert row_fold(ror, 100) == row_fold(dict(ror, string="different name"), 100)
     with patch("torch.autocast", wraps=torch.autocast) as amp:
         vectors = model.encode([[2, 3], [2], [5, 4, 3]], 4)
     amp.assert_any_call("cuda", dtype=torch.bfloat16, enabled=False)
@@ -202,63 +195,8 @@ def test_cuda_graphs_cpu_retrieval_stays_eager():
         index._fixed_shapes = fixed
         expected = index.search(texts)
         with patch("torch.cuda.Stream", side_effect=AssertionError), cuda_graphs(index):
-            assert index._graphs is None
+            assert index._packed is None
             assert index.search(texts) == expected
-
-
-@pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")
-@torch.inference_mode()
-def test_cuda_query_replay_matches_separate_and_concurrent_requests():
-    if not torch.cuda.is_bf16_supported():
-        pytest.skip("bf16 retrieval requires Ampere or newer")
-    torch.manual_seed(0)
-    matrix = torch.nn.functional.normalize(torch.randn(87, 32), dim=1)
-    index = Index(encoder().cuda(), tokenizer(), list(map(str, range(87))), matrix)
-    split = "North University Toronto; South University Paris"
-    texts = ["North", split, "South " * 50, split, "West " * 475]
-    parts = [s for text in texts for s in segments(text)]
-    separate = torch.cat([index._queries(texts), index._queries(parts)])
-    expected = index.search(texts)
-    assert expected == [index.search([s])[0] for s in texts]
-    full = ["North " * QUERY_LIMIT]
-    full_expected = index.search(full)
-    with patch("s2aff.v2.serving.transformers.__version__", "unsupported"), cuda_graphs(index):
-        assert index._graphs is None
-        assert index.search(texts) == expected
-
-    with cuda_graphs(index):
-        cache = index._graphs
-        assert cache is not None
-        assert index.search(full) == full_expected and not cache._cache
-        with patch("torch.autocast", wraps=torch.autocast) as amp:
-            assert torch.equal(index._queries(texts + parts), separate)
-            amp.assert_any_call("cuda", dtype=torch.bfloat16, enabled=True, cache_enabled=False)
-        assert cache._cache and all(entry is not None for entry in cache._cache.values())
-        assert index.search(texts) == expected
-        assert index.search(full) == full_expected
-        with pytest.raises(RuntimeError, match="already enabled"), cuda_graphs(index):
-            pytest.fail("Nested buffers should be rejected")
-
-        @torch.inference_mode()
-        def search_one(text):
-            with torch.cuda.stream(torch.cuda.Stream()):
-                return index.search([text])[0]
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            assert list(pool.map(search_one, texts * 3)) == expected * 3
-        index.model.load_state_dict(index.model.state_dict())
-        assert cache._closed and not cache._cache
-        assert index.search(texts) == expected and not cache._cache
-    assert index._graphs is None
-
-    with cuda_graphs(index):
-        retry = index._graphs
-        assert retry is not None
-        with patch.object(retry, "_capture", side_effect=RuntimeError("capture unavailable")) as capture:
-            assert index.search(texts[:1]) == expected[:1]
-            assert index.search(texts[:1]) == expected[:1]
-            capture.assert_called_once()
-    assert retry._closed and not retry._cache
 
 
 def test_graph_and_refresh_without_training(tmp_path, monkeypatch):
@@ -304,6 +242,7 @@ def test_graph_and_refresh_without_training(tmp_path, monkeypatch):
     assert old_hash == digest(ckpt)
     manifest = json.loads((out / "manifest.json").read_bytes())
     assert manifest["ror_version"] == "v2.17-2026-12-14"
+    assert manifest["shared_name_guard"]["rule"] == "guard-v3/shared-amp"
     assert [manifest[k] for k in ("indexed", "withdrawn", "resolved")] == [4, 4, 2]
     assert manifest["files"] == {name: digest(out / name) for name in manifest["files"]}
     table = {r["id"]: r for r in rows(out / "ror_rich.jsonl")}

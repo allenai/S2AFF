@@ -11,7 +11,7 @@ Fast mode accelerates the following stages with small numerical differences:
 
 SPECTER3 and mmBERT can replay CUDA graphs. Qwen3-4B runs eagerly with PackedQwen
 and varlen FlashAttention-2, using native Triton FP8 on verified SM89+ devices or
-fixed-shape FP16. The v2.0.1 1.7B readers retain graph-backed ``_fixed.FusedQwen``.
+fixed-shape FP16.
 Each string is independent of batch size, order and neighboring inputs.
 CUDA graph replay and eager execution run the same kernels with the same shapes.
 """
@@ -21,6 +21,7 @@ from __future__ import annotations
 import itertools
 import logging
 import os
+import subprocess
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -33,7 +34,6 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 if TYPE_CHECKING:
-    from . import _fixed
     from .reader import ListInput, Reader, Scorer
     from .retriever import Index
     from .serving import _StaticGraph
@@ -57,6 +57,76 @@ QUERY_TOKENS, QUERY_ROWS = 2048, 96
 # Rank the registry in fixed blocks of queries, then rescore candidates in fixed groups.
 SCAN_ROWS, RESCORE_ROWS, CANDIDATES = 512, 64, 64
 _PROBES = ["", "A", "\n", "東京", "0", "%%"]
+
+
+class KernelError(RuntimeError):
+    """A Triton kernel failed to compile or launch. Callers fall back to the reference encoder."""
+
+
+def triton_errors() -> tuple[type[Exception], ...]:
+    """Triton's own error type, which is not a RuntimeError, or nothing when Triton is unavailable."""
+    try:
+        from triton.errors import TritonError
+    except (ImportError, OSError):
+        return ()
+    return (TritonError,)
+
+
+def _views(fused: Tensor, modules: tuple[Any, ...]) -> bool:
+    """True when the modules' weights are consecutive row blocks of ``fused``, in order."""
+    at = fused.data_ptr()
+    for module in modules:
+        weight = module.weight
+        if weight.data_ptr() != at or weight.untyped_storage().data_ptr() != fused.untyped_storage().data_ptr():
+            return False
+        at += weight.numel() * weight.element_size()
+    return at == fused.data_ptr() + fused.numel() * fused.element_size()
+
+
+def fusable(encoder: Any) -> str | None:
+    """Why a Qwen3 reader cannot use fused fast-mode projections, or None."""
+    from .adapters import LoRALinear
+
+    if not isinstance(encoder, transformers.Qwen3Model):
+        return "expected a Qwen3 reader"
+    cfg: Any = encoder.config
+    dims = (cfg.hidden_size, cfg.intermediate_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim)
+    if (
+        dims != (2560, 9728, 32, 8, 128)
+        or cfg.hidden_act != "silu"
+        or cfg.attention_bias
+        or cfg.use_cache
+        or cfg.rope_scaling
+        or encoder.has_sliding_layers
+        or cfg._attn_implementation != "sdpa"
+        or encoder.training
+    ):
+        return "expected the Qwen3-4B reader architecture"
+    lora_flags = set()
+    for layer in encoder.layers:
+        projs = (
+            layer.self_attn.q_proj,
+            layer.self_attn.k_proj,
+            layer.self_attn.v_proj,
+            layer.self_attn.o_proj,
+            layer.mlp.gate_proj,
+            layer.mlp.up_proj,
+            layer.mlp.down_proj,
+        )
+        for mod in projs:
+            is_lora = isinstance(mod, LoRALinear)
+            lora_flags.add(is_lora)
+            if is_lora and (mod.training or mod.dropout.p != 0.0):
+                return "expected eval-mode LoRA with dropout=0.0"
+    if len(lora_flags) != 1:
+        return "expected uniformly merged or uniformly LoRA-wrapped projections"
+    if any(p.dtype != torch.float16 or not p.is_cuda or not p.is_contiguous() for p in encoder.parameters()):
+        return "expected contiguous fp16 CUDA Qwen weights"
+    if any(
+        layer.self_attn.q_norm.variance_epsilon != layer.self_attn.k_norm.variance_epsilon for layer in encoder.layers
+    ):
+        return "expected equal Q and K norm epsilons"
+    return None
 
 
 class Unsupported(ValueError):
@@ -203,7 +273,7 @@ _CHECKED: dict[torch.device, str | None] = {}
 def unavailable(device: torch.device) -> str | None:
     """Why fast mode cannot run on ``device``, or None if the stack supports it."""
     if device.type != "cuda" or not torch.version.cuda:
-        return "the packed/fused CUDA path requires CUDA"
+        return "the packed CUDA path requires CUDA"
     count = torch.cuda.device_count()
     if count == 0:
         return "no CUDA device is visible"
@@ -221,11 +291,11 @@ def unavailable(device: torch.device) -> str | None:
 @torch.inference_mode()
 def _probe(device: torch.device) -> str | None:
     if torch.cuda.get_device_capability(device)[0] < 8:
-        return "the packed/fused CUDA path requires an NVIDIA GPU with compute capability 8.0 or newer"
+        return "the packed CUDA path requires an NVIDIA GPU with compute capability 8.0 or newer"
     if transformers.__version__ != _TRANSFORMERS:
-        return f"the packed/fused CUDA path is verified only with Transformers {_TRANSFORMERS}"
+        return f"the packed CUDA path is verified only with Transformers {_TRANSFORMERS}"
     try:
-        from . import _fixed_kernels, _packed_kernels  # noqa: F401
+        from . import _packed_kernels  # noqa: F401
     except (ImportError, OSError) as error:
         return f"Triton is unavailable ({error})"
     available = getattr(torch.backends.cuda, "is_flash_attention_available", None)
@@ -252,6 +322,25 @@ def _linear(module: nn.Module) -> nn.Linear:
     if type(module) is not nn.Linear or module.bias is not None:
         raise Unsupported("Expected plain bias-free projections")
     return module
+
+
+def _static_batches(
+    items: Sequence[ListInput], device: torch.device, budget: int, rows: int, slots: int, length: int, outputs: int
+) -> Iterator[tuple[list[ListInput], Batch]]:
+    """Run overlong lists alone, then fill fixed shapes without truncating any real tokens."""
+    short = []
+    for row in items:
+        if len(row.tokens) <= length:
+            short.append(row)
+        else:
+            payload, sizes, maximum = pack_flat([row.tokens], [row.ends])
+            yield [row], Batch(upload(payload, sizes, device), maximum, False, len(row.ends))
+    for part in spans([len(x.tokens) for x in short], budget, rows, [len(x.ends) for x in short], outputs):
+        group = short[part]
+        payload, sizes, count = pack_static(
+            [x.tokens for x in group], [x.ends for x in group], budget, slots, length, outputs
+        )
+        yield group, Batch(upload(payload, sizes, device), length, True, count)
 
 
 class PackedReader:
@@ -311,24 +400,9 @@ class PackedReader:
 
     def batches(self, items: Sequence[ListInput]) -> Iterator[tuple[list[ListInput], Batch]]:
         """Upload one request: long lists alone, then the rest in fixed-shape packs, in request order."""
-        long = [x for x in items if len(x.tokens) > READER_LENGTH]
-        short = [x for x in items if len(x.tokens) <= READER_LENGTH]
-        for row in long:
-            payload, sizes, maximum = pack_flat([row.tokens], [row.ends])
-            yield [row], Batch(upload(payload, sizes, self.device), maximum, False, len(row.ends))
-        lengths = [len(x.tokens) for x in short]
-        outputs = [len(x.ends) for x in short]
-        for part in spans(lengths, READER_TOKENS, READER_ROWS, outputs, READER_OUTPUTS):
-            rows = list(short[part])
-            payload, sizes, count = pack_static(
-                [x.tokens for x in rows],
-                [x.ends for x in rows],
-                READER_TOKENS,
-                READER_SLOTS,
-                READER_LENGTH,
-                READER_OUTPUTS,
-            )
-            yield rows, Batch(upload(payload, sizes, self.device), READER_LENGTH, True, count)
+        yield from _static_batches(
+            items, self.device, READER_TOKENS, READER_ROWS, READER_SLOTS, READER_LENGTH, READER_OUTPUTS
+        )
 
     def run(self, batch: Batch) -> Tensor:
         """Logits for one batch, replaying the fixed shape when a CUDA graph is available."""
@@ -492,16 +566,13 @@ class PackedIndex:
         return torch.cat(values).tolist(), torch.cat(hits).tolist()
 
 
-Forward = Callable[..., Tensor]
-
-
 def _invalidate(index: weakref.ref[Index]) -> Callable[..., None]:
     """A load_state_dict pre-hook that retires the private bf16 projection copies of a packed retriever."""
 
     def hook(*args: Any) -> None:
         owner = index()
         if owner is not None and owner._packed is not None:
-            _LOG.warning("Retriever weights changed, using the exact v2.0.1 path")
+            _LOG.warning("Retriever weights changed, using reference Transformers")
             if owner._packed.graph is not None:
                 owner._packed.graph.close()
             owner._packed.restore_projections()
@@ -581,11 +652,10 @@ class PackedQwen:
     _base_fused: ClassVar[weakref.WeakKeyDictionary[Any, Tensor]] = weakref.WeakKeyDictionary()
 
     def __init__(self, reader: Reader, *, use_fp8: bool = False, budget: int | None = None) -> None:
-        from . import _fixed
         from .adapters import LoRALinear
 
         encoder: Any = reader.encoder
-        problem = _fixed.fusable(encoder)
+        problem = fusable(encoder)
         if problem is not None:
             raise Unsupported(problem)
         self.reader = reader
@@ -625,7 +695,7 @@ class PackedQwen:
         def fuse_base(group: tuple[Any, ...]) -> Tensor:
             leader = group[0]
             existing = self._base_fused.get(leader)
-            if existing is not None and _fixed._views(existing, group):
+            if existing is not None and _views(existing, group):
                 return existing
             fused = torch.cat([m.weight for m in group])
             at = 0
@@ -805,81 +875,17 @@ class PackedQwen:
                 payload, sizes, maximum = pack_flat([x.tokens for x in rows], [x.ends for x in rows])
                 yield rows, Batch(upload(payload, sizes, self.device), maximum, False, sum(len(x.ends) for x in rows))
             return
-        long = [x for x in items if len(x.tokens) > self.length]
-        short = [x for x in items if len(x.tokens) <= self.length]
-        for row in long:
-            payload, sizes, maximum = pack_flat([row.tokens], [row.ends])
-            yield [row], Batch(upload(payload, sizes, self.device), maximum, False, len(row.ends))
-        lengths = [len(x.tokens) for x in short]
-        outputs = [len(x.ends) for x in short]
-        for part in spans(lengths, self.budget, QWEN_ROWS, outputs, QWEN_OUTPUTS):
-            rows = list(short[part])
-            payload, sizes, count = pack_static(
-                [x.tokens for x in rows],
-                [x.ends for x in rows],
-                self.budget,
-                self.slots,
-                self.length,
-                QWEN_OUTPUTS,
-            )
-            yield rows, Batch(upload(payload, sizes, self.device), self.length, True, count)
+        yield from _static_batches(items, self.device, self.budget, QWEN_ROWS, self.slots, self.length, QWEN_OUTPUTS)
 
     def run(self, batch: Batch) -> Tensor:
         """Logits for one packed Qwen batch."""
         return self.forward(*batch.tensors, batch.maximum)
 
 
-@torch.inference_mode()
-def _warm_up(
-    packed_index: PackedIndex, packed_reader: PackedReader, qwen: Sequence[Scorer], device: torch.device
-) -> tuple[list[_fixed.FusedQwen | None], list[PackedQwen | None]]:
-    """Fuse/pack supported Qwen readers and compile every Triton kernel, so failures fall back before serving.
-
-    On failure, the locals of this frame, including any fused/packed reader, die with it.
-    """
-    from . import _fixed, serving
-
-    use_packed_qwen = os.environ.get("S2AFF_PACKED_QWEN", "1").strip().lower() not in ("0", "false", "no", "off")
-    payload, sizes, _ = pack_static([[0, 0]], [[1]], READER_TOKENS, READER_SLOTS, READER_LENGTH, READER_OUTPUTS)
-    with torch.cuda.device(device):
-        packed_index.encode(["warm-up"])
-        packed_reader.forward(*upload(payload, sizes, packed_reader.device), READER_LENGTH)
-        fused: list[_fixed.FusedQwen | None] = []
-        selected: list[Scorer | None] = []
-        for reader in qwen:
-            enc = reader.reader.encoder
-            if _fixed.fusable(enc) is not None:
-                fused.append(None)
-                selected.append(None)
-            elif use_packed_qwen and _is_qwen3_4b(enc):
-                fused.append(None)
-                selected.append(reader)
-            else:
-                fused.append(_fixed.FusedQwen.of(enc, serving._QWEN))
-                selected.append(None)
-        height, width = min(serving._QWEN, key=lambda shape: shape[0] * shape[1])
-        for forward, reader in zip(fused, qwen, strict=True):
-            if forward is not None:
-                ids = torch.zeros((height, width), dtype=torch.long, device=reader.device)
-                forward(ids, torch.ones_like(ids, dtype=torch.bool))
-        torch.cuda.synchronize(device)
-        if any(reader is not None for reader in selected) and fp8_available(device):
-            try:
-                return fused, _warm_packed(selected, use_fp8=True)
-            except Exception as error:  # noqa: BLE001 - includes Triton compiler failures and CUDA OOM
-                _LOG.warning("PackedQwen FP8 warm-up failed (%s), retrying in FP16", error)
-            # Leave the exception frame before releasing cached blocks. Both readers
-            # must retry together because Accurate can share their packed inputs.
-            torch.cuda.empty_cache()
-        return fused, _warm_packed(selected, use_fp8=False)
-
-
-def _warm_packed(selected: Sequence[Scorer | None], *, use_fp8: bool) -> list[PackedQwen | None]:
-    """Test all selected readers before releasing any shared projection weights."""
-    packed = [PackedQwen(r.reader, use_fp8=use_fp8) if r is not None else None for r in selected]
+def _warm_packed(readers: Sequence[Scorer], *, use_fp8: bool) -> list[PackedQwen]:
+    """Build and exercise the complete group before releasing any shared weights."""
+    packed = [PackedQwen(r.reader, use_fp8=use_fp8) for r in readers]
     for pq in packed:
-        if pq is None:
-            continue
         if use_fp8:
             payload, sizes, maximum = pack_flat([[0] * 16], [[15]])
         else:
@@ -887,8 +893,32 @@ def _warm_packed(selected: Sequence[Scorer | None], *, use_fp8: bool) -> list[Pa
             maximum = pq.length
         out = pq.forward(*upload(payload, sizes, pq.device), maximum)
         if not torch.isfinite(out).all():
-            raise RuntimeError("Non-finite PackedQwen warm-up logits")
+            raise KernelError("Non-finite PackedQwen warm-up logits")
     return packed
+
+
+def _warm_qwen(readers: Sequence[Scorer], device: torch.device) -> list[PackedQwen]:
+    """Select one mode for all adapters. A reference reader still needs every shared projection."""
+    if not readers:
+        return []
+    for reader in readers:
+        reason = fusable(reader.reader.encoder)
+        if reason is not None:
+            _LOG.warning("Using reference Transformers for all Qwen readers: %s", reason)
+            return []
+    for use_fp8 in (True, False) if fp8_available(device) else (False,):
+        try:
+            return _warm_packed(readers, use_fp8=use_fp8)
+        except (RuntimeError, OSError, ValueError, TypeError, subprocess.CalledProcessError, *triton_errors()) as error:
+            _LOG.warning(
+                "PackedQwen %s warm-up failed (%s), using %s for all Qwen readers",
+                "FP8" if use_fp8 else "FP16",
+                str(error),
+                "FP16" if use_fp8 else "reference Transformers",
+            )
+        # Let the exception frame and all partial packs die before retrying.
+        torch.cuda.empty_cache()
+    return []
 
 
 def _retire_packed_qwen(readers: Sequence[Scorer]) -> Callable[..., None]:
@@ -904,106 +934,52 @@ def _retire_packed_qwen(readers: Sequence[Scorer]) -> Callable[..., None]:
     return hook
 
 
-def _is_qwen3_4b(encoder: Any) -> bool:
-    if not isinstance(encoder, transformers.Qwen3Model):
-        return False
-    cfg: Any = encoder.config
-    return (
-        cfg.hidden_size,
-        cfg.intermediate_size,
-        cfg.num_attention_heads,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-    ) == (2560, 9728, 32, 8, 128)
-
-
+@torch.no_grad()
 def enable(index: Index, fast: Scorer, qwen: Sequence[Scorer]) -> bool:
-    """Switch a CUDA serving pipeline to the packed/fused CUDA path, or leave every stage exact.
-
-    Returns whether the packed/fused path is active. Call before ``serving.cuda_graphs``.
-    It stays off, with a warning, when the device, the software stack or a model
-    architecture is unsupported, when a kernel fails to compile, when memory runs out
-    or when warm-up fails for any other reason. Loading new retriever weights retires
-    the packed retriever, which keeps private bf16 copies of its projections.
-    """
-    from . import _fixed
-
-    stages: list[Index | Scorer] = [index, fast, *qwen]
-    if any(stage._graphs is not None for stage in stages):
-        raise RuntimeError("Enable the packed/fused CUDA path before CUDA graphs")
-    if (
-        index._packed is not None
-        or fast._packed is not None
-        or any(q._fused is not None or getattr(q, "_packed", None) is not None for q in qwen)
-    ):
+    """Warm packed retrieval and mmBERT, then select a single mode for the Qwen group."""
+    stages = (index, fast, *qwen)
+    if any(getattr(stage._packed, "graph", None) is not None for stage in stages):
+        raise RuntimeError("Enable the packed CUDA path before CUDA graphs")
+    if any(stage._packed is not None for stage in stages):
         return True
     device = index.matrix.device
     reason = unavailable(device)
-    devices = {device, fast.device, *(q.device for q in qwen)}
-    if reason is None and len(devices) != 1:
-        reason = "the packed/fused CUDA path requires every stage on one device"
+    if reason is None and any(reader.device != device for reader in (fast, *qwen)):
+        reason = "the packed CUDA path requires every stage on one device"
     if reason is not None:
-        _LOG.warning("Using the exact v2.0.1 path: %s", reason)
+        _LOG.warning("Using reference Transformers: %s", reason)
         return False
-    packed_index: PackedIndex | None = None
-    packed_reader: PackedReader | None = None
-    fused: list[_fixed.FusedQwen | None] = []
-    packed_qwen: list[PackedQwen | None] = []
-    failure: str | None = None
-    try:
-        from .adapters import LoRALinear
 
-        for reader in qwen:
-            problem = _fixed.fusable(reader.reader.encoder)
-            if problem is not None:
-                has_lora = isinstance(reader.reader.encoder, nn.Module) and any(
-                    isinstance(m, LoRALinear) for m in reader.reader.encoder.modules()
-                )
-                if _is_qwen3_4b(reader.reader.encoder) or has_lora:
-                    _LOG.info("Using reference CUDA Qwen path alongside packed retriever/mmBERT")
+    try:
+        with torch.cuda.device(device):
+            packed_index = PackedIndex(index)
+            packed_reader = PackedReader(fast.reader)
+            payload, sizes, _ = pack_static([[0, 0]], [[1]], READER_TOKENS, READER_SLOTS, READER_LENGTH, READER_OUTPUTS)
+            with torch.inference_mode():
+                packed_index.encode(["warm-up"])
+                packed_reader.forward(*upload(payload, sizes, device), READER_LENGTH)
+                torch.cuda.synchronize(device)
+                packed_qwen = _warm_qwen(qwen, device)
+    except (RuntimeError, OSError, ValueError, TypeError, subprocess.CalledProcessError, *triton_errors()) as error:
+        _LOG.warning(
+            "Using reference Transformers: packed CUDA warm-up failed (%s: %s)", type(error).__name__, str(error)
+        )
+    else:
+        packed_index.offload_projections()
+        packed_index.encoder.register_load_state_dict_pre_hook(_invalidate(weakref.ref(index)))
+        index._packed = packed_index
+        fast._packed = packed_reader
+        if packed_qwen:
+            retire = _retire_packed_qwen(qwen)
+            for reader, packed in zip(qwen, packed_qwen, strict=True):
+                if packed.use_fp8:
+                    packed.release_replaced_weights()
                 else:
-                    raise Unsupported(problem)
-        packed_index = PackedIndex(index)
-        packed_reader = PackedReader(fast.reader)
-        fused, packed_qwen = _warm_up(packed_index, packed_reader, qwen, device)
-    except Unsupported as error:
-        failure = str(error)
-    except torch.cuda.OutOfMemoryError:
-        failure = "insufficient GPU memory for the packed/fused CUDA path"
-    except Exception as error:  # noqa: BLE001 - any warm-up failure must leave the exact path serving
-        # For example a read-only Triton cache, a failed ptxas call or an unexpected value.
-        failure = f"packed/fused CUDA kernels failed ({type(error).__name__}: {error})"
-    if failure is not None:
-        # Drop every partial object before returning cached blocks to the driver.
-        index._packed = fast._packed = None
-        for reader in qwen:
-            reader._fused = None
-            if hasattr(reader, "_packed"):
-                reader._packed = None
-        packed_index = packed_reader = None
-        fused = []
-        packed_qwen = []
+                    packed.encoder.register_load_state_dict_pre_hook(retire)
+                reader._packed = packed
         torch.cuda.empty_cache()
-        _LOG.warning("Using the exact v2.0.1 path: %s", failure)
-        return False
-    assert packed_index is not None and packed_reader is not None
-    # Release unused fp32 retriever projections (~1.64 GiB) now that bf16 packed warm-up succeeded.
-    packed_index.offload_projections()
-    retire = _retire_packed_qwen([r for r, pq in zip(qwen, packed_qwen, strict=True) if pq is not None])
-    for pq in packed_qwen:
-        if pq is not None:
-            if pq.use_fp8:
-                pq.release_replaced_weights()
-            else:
-                pq.encoder.register_load_state_dict_pre_hook(retire)
-    # Fusion/FP8 quantization frees each Qwen layer's original projection storage. Return those
-    # cached blocks to the driver, or they fragment the allocator and raise peak reserved memory.
+        return True
+    # Drop both partial objects before returning cached blocks to the driver.
+    packed_index = packed_reader = None
     torch.cuda.empty_cache()
-    packed_index.encoder.register_load_state_dict_pre_hook(_invalidate(weakref.ref(index)))
-    index._packed = packed_index
-    fast._packed = packed_reader
-    for reader, forward, pq in zip(qwen, fused, packed_qwen, strict=True):
-        reader._fused = forward
-        if pq is not None:
-            reader._packed = pq
-    return True
+    return False

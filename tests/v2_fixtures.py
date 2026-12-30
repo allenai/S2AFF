@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
 import torch
 import update_ror
-from s2aff.v2 import adapters, qcards
+from s2aff.v2 import adapters
 from s2aff.v2.io import digest
 from s2aff.v2.reader import MMBERT, QWEN, Reader
 from s2aff.v2.retriever import Retriever
@@ -55,7 +56,14 @@ def write_manifest(root: Path, **overrides: Any) -> None:
     manifest = {
         "ror_version": VERSION,
         "tau": 0.5,
-        "cards": "qcards@64",
+        "version": "2.1.0",
+        "cards": "qcards-v2.1@96",
+        "qwen_bases": ["models/Qwen3-4B-Base"] * 2,
+        "shared_qwen_base": "qwen_base.pt",
+        "shared_name_guard": json.loads((root / "registry/manifest.json").read_bytes())["shared_name_guard"],
+        "routing_sharpen": {"balanced": 1.5, "accurate": 1.1},
+        "routed_blend_weight": {"balanced": 0.25, "accurate": 0.0},
+        "second_reader_band": [0.1, 0.9],
         "retriever_precision": "fp32+bf16",
         "temperatures": {"mmbert": 1, "qwen": 2, "qwen_pair": 0.5},
         "files": {
@@ -71,11 +79,12 @@ def write_manifest(root: Path, **overrides: Any) -> None:
 def build_bundle(work: Path) -> Path:
     """Make a real 16-organization index, two reader architectures and three heads."""
     root = work / "bundle"
-    models = root / "models"
+    root.mkdir()
+    models = work / "models"
     retriever = models / "specter3-base"
     snapshot(retriever, QWEN)
     snapshot(models / "mmBERT-base", MMBERT)
-    snapshot(models / "Qwen3-1.7B-Base", QWEN)
+    snapshot(models / "Qwen3-4B-Base", QWEN)
     model, _ = Retriever.load(retriever)
     config = {
         "base": "specter3-base",
@@ -101,41 +110,56 @@ def build_bundle(work: Path) -> Path:
         for i, name in enumerate(["North", "South", "City", "North City"] * 4)
     ]
     dump.write_text(json.dumps(records), encoding="utf8")
-    update_ror.rebuild_v2(dump, retriever, root / "retriever.pt", root / "registry")
-    table = qcards.Table(root / "registry/ror_rich.jsonl")
-    for role, name, bias in ((MMBERT, "mmbert", 0.0), (QWEN, "qwen", 2.0), (QWEN, "qwen2", -1.0)):
-        reader, _ = Reader.load(role, models / ("mmBERT-base" if role == MMBERT else "Qwen3-1.7B-Base"), table)
-        with torch.no_grad():
-            reader.head.weight.zero_()
-            reader.head.bias.fill_(bias)
-        readout = "card" if role == MMBERT else "slots"
-        config = {"model": role, "readout": readout, "cards": "qcards", "card_tokens": 64}
-        torch.save({"config": config, "model": reader.state_dict()}, root / f"{name}.pt")
+    release = work / "release"
+    update_ror.rebuild_v2(dump, retriever, root / "retriever.pt", release)
+    (root / "registry").mkdir()
+    for name in ("manifest.json", "index.pt", "ror_rich.jsonl"):
+        shutil.copyfile(release / name, root / "registry" / name)
+    shutil.copyfile(release / "shared_names.json", root / "shared_names.json")
+    shutil.copytree(models, root / "models", ignore=shutil.ignore_patterns("*.safetensors"))
+    mm = Reader(ModernBertModel.from_pretrained(models / "mmBERT-base"), 32, 0)
+    with torch.no_grad():
+        mm.head.weight.zero_()
+        mm.head.bias.zero_()
+    config = {"model": MMBERT, "readout": "card", "cards": "qcards-v21", "card_tokens": 96}
+    torch.save({"config": config, "model": mm.state_dict()}, root / "mmbert.pt")
+    base = models / "Qwen3-4B-Base"
+    encoder = Qwen3Model.from_pretrained(base).half()
+    config = {"model": QWEN, "base_config_sha256": digest(base / "config.json")}
+    torch.save({"config": config, "encoder": encoder.state_dict()}, root / "qwen_base.pt")
+    for i, name in enumerate(("qwen.pt", "qwen2.pt")):
+        make_adapter(root, root / name, i, bidir=i == 0, constant=True)
     write_manifest(root)
     return root
 
 
-def make_adapter(root: Path, dest: Path, seed: int) -> None:
-    """Create a deterministic rank-32 adapter with nonconstant output scores."""
-    weights = root / "qwen.pt"
-    table = qcards.Table(root / "registry/ror_rich.jsonl")
-    reader, _ = Reader.load(QWEN, root / "models/Qwen3-1.7B-Base", table, weights)
+def make_adapter(root: Path, dest: Path, seed: int, *, bidir: bool = True, constant: bool = False) -> None:
+    """Create original fp32 adapters or compact serving adapters with predictable logits."""
+    base = root.parent / "models/Qwen3-4B-Base"
+    reader = Reader(Qwen3Model.from_pretrained(base), 32, 0)
     generator = torch.Generator().manual_seed(seed)
-    adapters.apply(reader)
+    rank = 64 if bidir else 32
+    adapters.apply(reader, rank=rank, alpha=rank * 2)
     with torch.no_grad():
-        reader.head.weight.normal_(0, 0.025, generator=generator)
+        reader.head.weight.normal_(0, 0 if constant else 0.025, generator=generator)
+        reader.head.bias.fill_(2 if bidir else -1)
         for layer in reader.modules():
             if isinstance(layer, adapters.LoRALinear):
                 layer.lora_A.normal_(0, 0.025, generator=generator)
                 layer.lora_B.normal_(0, 0.01, generator=generator)
     config = {
         "model": QWEN,
-        "readout": "slots",
-        "cards": "qcards",
-        "card_tokens": 64,
+        "readout": "card" if bidir else "slots",
+        "cards": "qcards-v21",
+        "card_tokens": 96,
         "adapter": "lora",
-        "adapter_rank": adapters.RANK,
-        "adapter_alpha": adapters.ALPHA,
+        "adapter_rank": rank,
+        "adapter_alpha": rank * 2,
         "adapter_dropout": adapters.DROPOUT,
+        "base_config_sha256": digest(base / "config.json"),
     }
+    if bidir:
+        config["bidir"] = True
+    if constant:
+        reader.encoder.half()
     torch.save({"config": config, "adapter": adapters.trainable_state(reader)}, dest)

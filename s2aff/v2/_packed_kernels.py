@@ -2,8 +2,7 @@
 
 Loaded lazily, only when fast mode is enabled on a CUDA device with Triton. Every
 kernel works on flat, packed token rows: one row per token, no padding between
-sequences. Unlike ``_fixed_kernels`` these kernels do not reproduce the reference
-rounding order, so fast mode is close to, but not bit-identical with, v2.0.1.
+sequences. The packed reductions can round differently from the reference encoder.
 """
 
 from __future__ import annotations
@@ -159,7 +158,7 @@ def gather_kv(qkv: Tensor, index: Tensor) -> Tensor:
 
 
 # ---------------------------------------------------------------------------
-# Generalized packed Qwen3 reader kernels (1.7B & 4B, FP16 & native SM89+ FP8)
+# Packed Qwen3-4B reader kernels (FP16 & native SM89+ FP8)
 # ---------------------------------------------------------------------------
 
 

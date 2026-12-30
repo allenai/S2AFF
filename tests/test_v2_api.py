@@ -59,7 +59,10 @@ def test_public_cpu_parity_and_calibration(bundle, preset):
         for result in results:
             assert isinstance(result, AffiliationResult)
             assert len(result.ror_ids) == len(set(result.ror_ids)) == k
-            assert result.probabilities == pytest.approx([expected] * k)
+            scores = [expected] * k
+            if preset == "balanced":
+                scores[:8] = [1 / (1 + math.exp(-0.75))] * 8
+            assert result.probabilities == pytest.approx(scores)
             assert result.routed == (preset in ("accurate", "balanced"))
             assert (result.preset, result.ror_version) == (preset, VERSION)
     model.close()
@@ -94,6 +97,14 @@ def test_no_match_alignment_and_validation(bundle, monkeypatch):
     [
         ({"ror_version": "v9.9-2026-12-14"}, "ror_version"),
         ({"ror_version": ""}, "ror_version"),
+        ({"version": "2.0.1"}, "version"),
+        ({"qwen_bases": ["models/Qwen3-4B-Base", "models/other"]}, "qwen_bases"),
+        ({"shared_qwen_base": None}, "shared_qwen_base"),
+        ({"routed_blend_weight": 0.0}, "routed_blend_weight"),
+        ({"routing_sharpen": {"balanced": 1.5}}, "routing_sharpen"),
+        ({"routing_sharpen": {"balanced": True, "accurate": 1.1}}, "routing_sharpen"),
+        ({"routed_blend_weight": {"balanced": 0.25, "accurate": 2}}, "routed_blend_weight"),
+        ({"second_reader_band": None}, "second_reader_band"),
         ({"tau": 0.51}, "tau"),
         ({"cards": "qcards@32"}, "qcards"),
         ({"retriever_precision": "bf16"}, "fp32"),
@@ -140,6 +151,7 @@ def test_bundle_inventory_release_and_identity(bundle, tmp_path):
     write_manifest(root)
     with pytest.raises(ValueError, match="distinct"):
         S2AFFV2.from_pretrained(root, "accurate")
+    shutil.copyfile(bundle / "qwen2.pt", root / "qwen2.pt")
     registry = root / "registry/manifest.json"
     release = json.loads(registry.read_bytes())
     for key, value, msg in (
@@ -154,15 +166,23 @@ def test_bundle_inventory_release_and_identity(bundle, tmp_path):
 
 
 @pytest.mark.parametrize("preset", ["fast", "balanced"])
-def test_bundles_need_only_selected_stages(bundle, tmp_path, preset):
-    excluded = ["qwen2.pt", "qwen.pt", "Qwen3-1.7B-Base"] if preset == "fast" else ["qwen2.pt"]
-    root = shutil.copytree(bundle, tmp_path / "copy", ignore=shutil.ignore_patterns(*excluded))
-    temperatures = {"mmbert": 1} if preset == "fast" else {"mmbert": 1, "qwen": 1}
-    write_manifest(root, temperatures=temperatures)
-    with S2AFFV2.from_pretrained(root, preset, device="cpu") as model:
+def test_complete_inventory_but_only_selected_readers_load(bundle, tmp_path, preset, monkeypatch):
+    root = shutil.copytree(bundle, tmp_path / "copy", ignore=shutil.ignore_patterns("qwen2.pt"))
+    write_manifest(root)
+    with pytest.raises(ValueError, match="bundle files"):
+        S2AFFV2.from_pretrained(root, preset, device="cpu")
+    loaded = []
+    original = torch.load
+
+    def load(path, **kwargs):
+        loaded.append(path.name)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(torch, "load", load)
+    with S2AFFV2.from_pretrained(bundle, preset, device="cpu") as model:
         assert model.predict(TEXTS[0]).preset == preset
-    with pytest.raises(ValueError):
-        S2AFFV2.from_pretrained(root, "balanced" if preset == "fast" else "accurate", device="cpu")
+    assert "qwen2.pt" not in loaded
+    assert ("qwen_base.pt" in loaded) == ("qwen.pt" in loaded) == (preset == "balanced")
 
 
 def test_retired_preset_rejected(bundle):
@@ -171,7 +191,7 @@ def test_retired_preset_rejected(bundle):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")
-def test_public_cuda_graphs_reuse_and_cleanup(bundle):
+def test_public_unpacked_cuda_is_eager(bundle):
     texts = TEXTS + [TEXTS[0]]
     with S2AFFV2.from_pretrained(bundle, "accurate", device="cuda:0", cuda_graphs=False) as eager:
         expected = eager.predict(texts)
@@ -180,7 +200,7 @@ def test_public_cuda_graphs_reuse_and_cleanup(bundle):
         assert model._pipeline is not None
         pipeline = model._pipeline
         stages = [pipeline.retriever, pipeline.fast, *pipeline.qwen]
-        assert all(serving.captured_shapes(cast(Any, s)) > 0 for s in stages)
+        assert all(serving.captured_shapes(cast(Any, s)) == 0 for s in stages)
     assert all(serving.captured_shapes(cast(Any, s)) == 0 for s in stages)
 
 
@@ -190,7 +210,7 @@ def test_public_cuda_graphs_reuse_and_cleanup(bundle):
 def test_adapter_and_nonconstant_scores(bundle, tmp_path, device):
     """Run a nontrivial LoRA merge through both live loading paths without training."""
     root = shutil.copytree(bundle, tmp_path / "adapter")
-    make_adapter(root, root / "qwen.pt", 20261216)
+    make_adapter(bundle, root / "qwen.pt", 20261216)
     write_manifest(root)
     texts = [*TEXTS, "South City " * 80, TEXTS[0]]
     with S2AFFV2.from_pretrained(root, "balanced", device=device, cuda_graphs=False) as eager:
@@ -203,8 +223,7 @@ def test_adapter_and_nonconstant_scores(bundle, tmp_path, device):
         qwen = model._pipeline.qwen[0]
         assert isinstance(qwen, Scorer)
         assert not any(isinstance(layer, adapters.LoRALinear) for layer in qwen.reader.modules())
-        if device == "cuda:0" and transformers.__version__ == "4.57.6":
-            assert serving.captured_shapes(qwen) > 0
+        assert serving.captured_shapes(qwen) == 0
 
 
 def test_manifest_rejects_ambiguous_keys_and_external_shards(bundle, tmp_path, monkeypatch):
@@ -214,8 +233,58 @@ def test_manifest_rejects_ambiguous_keys_and_external_shards(bundle, tmp_path, m
     path.write_text('{"tau": 0.51, "tau": 0.50}', encoding="utf8")
     with pytest.raises(ValueError, match="Duplicate"):
         S2AFFV2.from_pretrained(root)
-    index = root / "models/Qwen3-1.7B-Base/model.safetensors.index.json"
+    index = root / "models/Qwen3-4B-Base/model.safetensors.index.json"
     index.write_text(json.dumps({"weight_map": {"x": "../unverified.safetensors"}}), encoding="utf8")
     write_manifest(root)
     with pytest.raises(ValueError, match="shard"):
         S2AFFV2.from_pretrained(root)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"model": "qwen3-4b"},
+        {"cards": "qcards"},
+        {"readout": "slots"},
+        {"card_tokens": 64},
+        {"bidir": False, "readout": "slots"},
+        {"base_config_sha256": "bad"},
+        {"adapter_rank": True},
+        {"adapter_alpha": float("inf")},
+        {"adapter_dropout": 1.0},
+    ],
+)
+def test_invalid_shared_checkpoint_is_rejected(bundle, tmp_path, change):
+    root = shutil.copytree(bundle, tmp_path / "invalid")
+    path = root / "qwen.pt"
+    state = torch.load(path, weights_only=True)
+    state["config"].update(change)
+    torch.save(state, path)
+    write_manifest(root)
+    with pytest.raises(ValueError, match="checkpoint|adapter|backbone|LoRA"):
+        S2AFFV2.from_pretrained(root, "accurate", device="cpu")
+
+
+def test_reader_boundaries_and_permutation_invariance(bundle):
+    from s2aff.v2.reader import Inputs
+
+    with S2AFFV2.from_pretrained(bundle, "accurate", device="cpu") as model:
+        pipe = model._pipeline
+        assert pipe is not None
+        records = pipe.retriever.search(TEXTS, 12, rr=True)
+        for scorer in (pipe.fast, *pipe.qwen):
+            assert isinstance(scorer, Scorer)
+            builder = scorer.builder
+            assert len(builder.bodies(["University " * 150])[0]) == 96
+            k = 8 if scorer is pipe.fast else 12
+            lists = [ids[:k] for ids in records]
+            row = Inputs(builder, [{"string": TEXTS[0], "candidates": lists[0]}]).pack(0)
+            assert len(row.ends) == k and row.ends[-1] == len(row.tokens) - 1
+            assert all(row.tokens[j] == builder.sep for j in row.ends)
+            if scorer is pipe.qwen[1]:
+                slots = [t for mark in builder.marks[:k] for t in (*mark, builder.sep)]
+                assert row.tokens[-len(slots) :] == slots
+            scorer._fixed_shapes = True
+            expected = scorer.score(TEXTS, lists)
+            assert expected == scorer.score(TEXTS[::-1], lists[::-1])[::-1]
+            assert expected == [scorer.score([text], [ids])[0] for text, ids in zip(TEXTS, lists, strict=True)]

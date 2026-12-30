@@ -1,28 +1,14 @@
-"""Query-conditioned, dynamically trimmed ROR cards with in-list relationship tags.
+"""Query-conditioned ROR cards with in-list relationship tags.
 
-The reader packs the position and relationship tags separately from the 64-token body.
-
-    [j] display | city, admin1, CC | type [| inactive] [| ACR1 | ACR2] [| name1 | name2] [| child of [k] ...]
-
-* ``admin1`` (first-level subdivision) is left out when empty or equal to the city; ``type`` is the first ROR type,
-  with ``funder`` used only when it is the record's only type; ``inactive`` is printed only for inactive records.
-* Up to two acronyms: those the string contains as a word first, then ROR order; at most ``ACRONYM_CHARS`` long.
-* Up to two other names, ranked by their match to the string: whole folded name inside the folded string (tier 3)
-  over distinctive-token overlap (tier 2) over character 4-gram overlap (tier 1, for other scripts and typos).
-  Only names with a match are kept; when none matches, the first Latin-script name of at most ``FALLBACK_CHARS``
-  characters is kept instead.
-* Relationship tags name the other cards of the same list that are the record's ROR parent, child or related record
-  (``child of [k]``: card k is this record's parent). At most three, parents first, then children, then related,
-  each by position.
-
-The body (everything but the position label and the tags) depends only on the string and the record, so it is built
-once per (string, record) pair; tags depend on the list and are added when a list is packed.
+The display name, location, type and status precede the best matching alias,
+up to two acronyms and an optional second alias. Alias selection favors novel
+tokens, recognizes CJK variants and retains same-script fallbacks. Readers
+truncate the body at 96 tokens and append positions and relationship tags
+separately so a long alias cannot erase a link or a readout.
 """
 
 from __future__ import annotations
 
-import math
-import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
@@ -123,7 +109,6 @@ class Name:
     whole: float
     distinctive: frozenset[str]
     generic: frozenset[str]
-    total: float
     is_latin: bool
 
     @cached_property
@@ -147,27 +132,8 @@ def prepare(value: str) -> Name | None:
         3.0 + min(len(f), 100) / 100,
         frozenset(t for t in tokens if weight(t) == 1),
         frozenset(t for t in tokens if weight(t) == 0.2),
-        math.fsum(weight(t) for t in tokens),
         is_latin,
     )
-
-
-def score(name: Name, q: Query, *, check_grams: bool = True) -> float:
-    """Match one alias, preserving exact sums for stable ties between reordered names."""
-    if name.needle and name.needle in (q.padded if name.is_latin else q.folded):
-        return name.whole
-    if not name.distinctive.isdisjoint(q.tokens):
-        count = len(name.distinctive & q.tokens)
-        generic = len(name.generic & q.tokens)
-        credit = math.fsum([float(count)] + [0.2] * generic) if generic else count
-        return 2.0 + credit / name.total
-    if check_grams and (not name.is_latin or not q.text.isascii()):
-        g = name.grams
-        if len(g) >= 2:
-            hit = len(g & q.grams)
-            if hit >= 2 and hit / len(g) >= 0.34:
-                return 1.0 + hit / len(g)
-    return 0.0
 
 
 def primary_type(types: list[str]) -> str:
@@ -179,13 +145,18 @@ def primary_type(types: list[str]) -> str:
 
 
 class Table:
-    """The compact ROR table with prepared names, loaded once."""
+    """ROR metadata and query-conditioned aliases for the 96-token cards."""
+
+    card_format = "qcards-v21"
 
     def __init__(self, path: Path, only: Iterable[str] | None = None) -> None:
         keep = set(only) if only is not None else None
         self.meta = unique(r for r in rows(path) if r["status"] != "withdrawn" and (keep is None or r["id"] in keep))
         if keep is not None and len(self.meta) != len(keep):
             raise ValueError(f"{len(keep) - len(self.meta)} records missing from {path}")
+        self._prepared_names: dict[
+            str, tuple[frozenset[str], list[tuple[Name, str, bool, str, frozenset[str], frozenset[str]]]]
+        ] = {}
         self._names: dict[str, list[Name]] = {}
         self._acr: dict[str, list[tuple[str, str]]] = {}
         self._head: dict[str, str] = {}
@@ -234,535 +205,10 @@ class Table:
             self._acr[rid] = got
         return got
 
-    def body(self, rid: str, q: Query) -> str:
-        """The card text for this string, without position label and tags."""
-        parts = [self.head(rid)]
-        acr = self.acronyms(rid)
-        if len(acr) == 1:
-            parts.append(acr[0][0])
-        elif acr:
-            ranked = sorted(acr, key=lambda a: f" {a[1]} " not in q.padded)
-            parts.extend(a[0] for a in ranked[:MAX_ACRONYMS])
-        # Maintain the first two best names in registry order. A gram match is
-        # always <= 2 and cannot beat two token or whole-name matches.
-        first = second = 0.0
-        best = runner_up = fallback = None
-        for name in self.names(rid):
-            if fallback is None and name.is_latin and len(name.value) <= FALLBACK_CHARS:
-                fallback = name.value
-            value = score(name, q, check_grams=second < 2)
-            if value > first:
-                second, runner_up = first, best
-                first, best = value, name.value
-            elif value > second:
-                second, runner_up = value, name.value
-        if best is not None:
-            parts.append(best)
-            if runner_up is not None:
-                parts.append(runner_up)
-        elif fallback is not None:
-            parts.append(fallback)
-        return " | ".join(parts)
-
-    def tags(self, ids: list[str]) -> list[list[tuple[str, int]]]:
-        """Per card, the (tag word, 1-based position) of related cards in the same list, at most ``MAX_TAGS``."""
-        pos = {rid: k for k, rid in enumerate(ids, 1)}
-        order = {"parents": 0, "children": 1, "related": 2}
-        out = []
-        for rid in ids:
-            links = self.links.get(rid, {})
-            found = [(order[kind], pos[other], kind) for other, kind in links.items() if other in pos and other != rid]
-            found.sort()
-            out.append([(TAG_WORDS[kind], k) for _, k, kind in found[:MAX_TAGS]])
-        return out
-
-
-def render(table: Table, string: str, ids: list[str], numbered: bool = True) -> list[str]:
-    """Full card texts of one list as the reader sees them (for inspection and tests; packing uses tokens)."""
-    q = Query(string)
-    cards = []
-    for j, (rid, tags) in enumerate(zip(ids, table.tags(ids), strict=True), 1):
-        text = table.body(rid, q) + "".join(f" | {word} [{k}]" for word, k in tags)
-        cards.append(f"[{j}] {text}" if numbered else text)
-    return cards
-
-
-TAG_RE = re.compile(r" \| (child of|parent of|related) \[(\d+)\]")
-
-# Compact standard CJK Traditional/Kyujitai -> Simplified/Shinjitai orthographic folding table.
-_CJK_FOLD = str.maketrans(
-    {
-        "學": "学",
-        "醫": "医",
-        "藥": "药",
-        "總": "总",
-        "綜": "综",
-        "総": "综",
-        "國": "国",
-        "際": "际",
-        "會": "会",
-        "開": "开",
-        "發": "发",
-        "實": "实",
-        "驗": "验",
-        "術": "术",
-        "體": "体",
-        "衛": "卫",
-        "廣": "广",
-        "東": "东",
-        "華": "华",
-        "經": "经",
-        "濟": "济",
-        "電": "电",
-        "氣": "气",
-        "機": "机",
-        "關": "关",
-        "農": "农",
-        "業": "业",
-        "師": "师",
-        "範": "范",
-        "藝": "艺",
-        "鐵": "铁",
-        "礦": "矿",
-        "資": "资",
-        "訊": "讯",
-        "網": "网",
-        "絡": "络",
-        "數": "数",
-        "據": "据",
-        "圖": "图",
-        "書": "书",
-        "館": "馆",
-        "團": "团",
-        "隊": "队",
-        "區": "区",
-        "縣": "县",
-        "廳": "厅",
-        "處": "处",
-        "廠": "厂",
-        "聯": "联",
-        "專": "专",
-        "門": "门",
-        "設": "设",
-        "計": "计",
-        "產": "产",
-        "進": "进",
-        "運": "运",
-        "動": "动",
-        "環": "环",
-        "報": "报",
-        "導": "导",
-        "統": "统",
-        "戰": "战",
-        "軍": "军",
-        "療": "疗",
-        "診": "诊",
-        "護": "护",
-        "婦": "妇",
-        "兒": "儿",
-        "腫": "肿",
-        "腦": "脑",
-        "臟": "脏",
-        "齒": "齿",
-        "歯": "齿",
-        "舊": "旧",
-        "萬": "万",
-        "與": "与",
-        "為": "为",
-        "於": "于",
-        "從": "从",
-        "對": "对",
-        "將": "将",
-        "應": "应",
-        "當": "当",
-        "無": "无",
-        "點": "点",
-        "線": "线",
-        "邊": "边",
-        "達": "达",
-        "過": "过",
-        "還": "还",
-        "這": "这",
-        "個": "个",
-        "們": "们",
-        "來": "来",
-        "時": "时",
-        "間": "间",
-        "長": "长",
-        "風": "风",
-        "飛": "飞",
-        "馬": "马",
-        "魚": "鱼",
-        "鳥": "鸟",
-        "龍": "龙",
-        "齊": "齐",
-        "齋": "斋",
-        "臺": "台",
-        "灣": "湾",
-        "慶": "庆",
-        "義": "义",
-        "濱": "滨",
-        "浜": "滨",
-        "澤": "泽",
-        "沢": "泽",
-        "櫻": "樱",
-        "桜": "樱",
-        "辺": "边",
-        "広": "广",
-        "嶋": "岛",
-        "﨑": "崎",
-        "髙": "高",
-        "芸": "艺",
-        "薬": "药",
-        "鉄": "铁",
-        "鑛": "矿",
-        "鉱": "矿",
-        "傳": "传",
-        "伝": "传",
-        "轉": "转",
-        "転": "转",
-        "獨": "独",
-        "気": "气",
-        "発": "发",
-        "実": "实",
-        "験": "验",
-        "経": "经",
-        "済": "济",
-        "図": "图",
-        "団": "团",
-        "県": "县",
-        "庁": "厅",
-        "処": "处",
-        "専": "专",
-        "連": "连",
-        "児": "儿",
-        "脳": "脑",
-        "臓": "脏",
-        "応": "应",
-        "條": "条",
-        "榮": "荣",
-        "栄": "荣",
-        "營": "营",
-        "営": "营",
-        "壓": "压",
-        "圧": "压",
-        "鹽": "盐",
-        "塩": "盐",
-        "奧": "奥",
-        "樂": "乐",
-        "楽": "乐",
-        "勸": "劝",
-        "勧": "劝",
-        "觀": "观",
-        "観": "观",
-        "関": "关",
-        "歸": "归",
-        "帰": "归",
-        "戲": "戏",
-        "戯": "戏",
-        "拠": "据",
-        "舉": "举",
-        "挙": "举",
-        "峽": "峡",
-        "狹": "狭",
-        "曉": "晓",
-        "暁": "晓",
-        "驅": "驱",
-        "駆": "驱",
-        "勳": "勋",
-        "勲": "勋",
-        "徑": "径",
-        "繼": "继",
-        "継": "继",
-        "擊": "击",
-        "撃": "击",
-        "獻": "献",
-        "權": "权",
-        "権": "权",
-        "檢": "检",
-        "検": "检",
-        "險": "险",
-        "険": "险",
-        "顯": "显",
-        "顕": "显",
-        "嚴": "严",
-        "厳": "严",
-        "顧": "顾",
-        "號": "号",
-        "斎": "斋",
-        "劑": "剂",
-        "剤": "剂",
-        "雜": "杂",
-        "雑": "杂",
-        "參": "参",
-        "慘": "惨",
-        "産": "产",
-        "殘": "残",
-        "絲": "丝",
-        "辭": "辞",
-        "濕": "湿",
-        "寫": "写",
-        "釋": "释",
-        "釈": "释",
-        "壽": "寿",
-        "収": "收",
-        "従": "从",
-        "澁": "涩",
-        "渋": "涩",
-        "獸": "兽",
-        "獣": "兽",
-        "縱": "纵",
-        "縦": "纵",
-        "肅": "肃",
-        "粛": "肃",
-        "獎": "奖",
-        "奨": "奖",
-        "燒": "烧",
-        "焼": "烧",
-        "稱": "称",
-        "證": "证",
-        "証": "证",
-        "乗": "乘",
-        "淨": "净",
-        "狀": "状",
-        "疊": "叠",
-        "畳": "叠",
-        "讓": "让",
-        "譲": "让",
-        "釀": "酿",
-        "醸": "酿",
-        "觸": "触",
-        "寢": "寝",
-        "愼": "慎",
-        "眞": "真",
-        "盡": "尽",
-        "粋": "粹",
-        "酔": "醉",
-        "隨": "随",
-        "樞": "枢",
-        "聲": "声",
-        "斉": "齐",
-        "靜": "静",
-        "攝": "摄",
-        "摂": "摄",
-        "節": "节",
-        "戦": "战",
-        "淺": "浅",
-        "潛": "潜",
-        "纖": "纤",
-        "繊": "纤",
-        "踐": "践",
-        "錢": "钱",
-        "銭": "钱",
-        "禪": "禅",
-        "雙": "双",
-        "壯": "壮",
-        "爭": "争",
-        "聰": "聪",
-        "莊": "庄",
-        "荘": "庄",
-        "裝": "装",
-        "騷": "骚",
-        "騒": "骚",
-        "増": "增",
-        "蔵": "藏",
-        "贈": "赠",
-        "卽": "即",
-        "屬": "属",
-        "續": "续",
-        "続": "续",
-        "墮": "堕",
-        "対": "对",
-        "帶": "带",
-        "帯": "带",
-        "滯": "滞",
-        "擇": "择",
-        "択": "择",
-        "單": "单",
-        "単": "单",
-        "擔": "担",
-        "膽": "胆",
-        "彈": "弹",
-        "弾": "弹",
-        "斷": "断",
-        "癡": "痴",
-        "遲": "迟",
-        "遅": "迟",
-        "晝": "昼",
-        "蟲": "虫",
-        "鑄": "铸",
-        "鋳": "铸",
-        "徵": "征",
-        "聴": "听",
-        "聽": "听",
-        "懲": "惩",
-        "鎭": "镇",
-        "鎮": "镇",
-        "遞": "递",
-        "逓": "递",
-        "黨": "党",
-        "盜": "盗",
-        "燈": "灯",
-        "闘": "斗",
-        "鬪": "斗",
-        "徳": "德",
-        "讀": "读",
-        "読": "读",
-        "屆": "届",
-        "繩": "绳",
-        "縄": "绳",
-        "貳": "贰",
-        "弐": "贰",
-        "惱": "恼",
-        "悩": "恼",
-        "廢": "废",
-        "廃": "废",
-        "賣": "卖",
-        "売": "卖",
-        "麥": "麦",
-        "髮": "发",
-        "髪": "发",
-        "蠻": "蛮",
-        "祕": "秘",
-        "賓": "宾",
-        "頻": "频",
-        "膚": "肤",
-        "變": "变",
-        "変": "变",
-        "辯": "辩",
-        "弁": "辩",
-        "鋪": "铺",
-        "舗": "铺",
-        "寶": "宝",
-        "豐": "丰",
-        "豊": "丰",
-        "沒": "没",
-        "飜": "翻",
-        "滿": "满",
-        "満": "满",
-        "麵": "面",
-        "黙": "默",
-        "彌": "弥",
-        "譯": "译",
-        "訳": "译",
-        "豫": "予",
-        "餘": "余",
-        "譽": "誉",
-        "搖": "摇",
-        "様": "样",
-        "樣": "样",
-        "謠": "谣",
-        "謡": "谣",
-        "賴": "赖",
-        "頼": "赖",
-        "亂": "乱",
-        "覽": "览",
-        "覧": "览",
-        "竜": "龙",
-        "兩": "两",
-        "両": "两",
-        "獵": "猎",
-        "猟": "猎",
-        "綠": "绿",
-        "緑": "绿",
-        "鄰": "邻",
-        "隣": "邻",
-        "壘": "垒",
-        "塁": "垒",
-        "淚": "泪",
-        "勵": "励",
-        "禮": "礼",
-        "隸": "隶",
-        "隷": "隶",
-        "靈": "灵",
-        "霊": "灵",
-        "齡": "龄",
-        "齢": "龄",
-        "曆": "历",
-        "暦": "历",
-        "歷": "历",
-        "歴": "历",
-        "戀": "恋",
-        "爐": "炉",
-        "勞": "劳",
-        "労": "劳",
-        "樓": "楼",
-        "錄": "录",
-        "録": "录",
-    }
-)
-
-
-def _is_cjk_char(ch: str) -> bool:
-    o = ord(ch)
-    return (
-        0x3040 <= o <= 0x30FF
-        or 0x3400 <= o <= 0x4DBF
-        or 0x4E00 <= o <= 0x9FFF
-        or 0xAC00 <= o <= 0xD7AF
-        or 0xF900 <= o <= 0xFAFF
-    )
-
-
-def _has_cjk(text: str) -> bool:
-    return any(_is_cjk_char(ch) for ch in text)
-
-
-def _fold_cjk(text: str) -> str:
-    return text.translate(_CJK_FOLD)
-
-
-def _script_bucket(text: str) -> str:
-    if latin(text):
-        return "latin"
-    counts: dict[str, int] = defaultdict(int)
-    for ch in text:
-        if not ch.isalpha():
-            continue
-        o = ord(ch)
-        if _is_cjk_char(ch):
-            counts["cjk"] += 1
-        elif 0x0400 <= o <= 0x052F:
-            counts["cyrillic"] += 1
-        elif 0x0600 <= o <= 0x06FF or 0x0750 <= o <= 0x077F:
-            counts["arabic"] += 1
-        elif 0x0370 <= o <= 0x03FF:
-            counts["greek"] += 1
-        elif 0x0590 <= o <= 0x05FF:
-            counts["hebrew"] += 1
-        elif 0x0900 <= o <= 0x0DFF:
-            counts["indic"] += 1
-        elif 0x0E00 <= o <= 0x0E7F:
-            counts["thai"] += 1
-        elif 0x0530 <= o <= 0x058F:
-            counts["armenian"] += 1
-        elif 0x10A0 <= o <= 0x10FF:
-            counts["georgian"] += 1
-    return max(counts, key=lambda k: counts[k]) if counts else "other"
-
-
-def _bigrams(folded: str) -> frozenset[str]:
-    t = folded.replace(" ", "")
-    if len(t) < 2:
-        return frozenset()
-    return frozenset(t[i : i + 2] for i in range(len(t) - 1))
-
-
-class TableV21(Table):
-    """v2.1 card table: novel-token alias scoring, CJK/same-script matching, and top alias first."""
-
-    card_format = "qcards-v21"
-
-    def __init__(self, path: Path, only: Iterable[str] | None = None) -> None:
-        super().__init__(path, only=only)
-        self._v21_cache: dict[
-            str, tuple[frozenset[str], list[tuple[Name, str, bool, str, frozenset[str], frozenset[str]]]]
-        ] = {}
-
-    def _prepared_v21(
+    def _aliases(
         self, rid: str
     ) -> tuple[frozenset[str], list[tuple[Name, str, bool, str, frozenset[str], frozenset[str]]]]:
-        got = self._v21_cache.get(rid)
+        got = self._prepared_names.get(rid)
         if got is None:
             r = self.meta[rid]
             head_toks = frozenset(fold(f"{r['display']} {r['city']}").split())
@@ -775,7 +221,7 @@ class TableV21(Table):
                 stems = frozenset(t[:6] for t in n.distinctive if len(t) >= 6)
                 entries.append((n, sb, cjk, f_cjk, bg, stems))
             got = (head_toks, entries)
-            self._v21_cache[rid] = got
+            self._prepared_names[rid] = got
         return got
 
     def body(self, rid: str, q: Query) -> str:
@@ -796,7 +242,7 @@ class TableV21(Table):
         q_bg = _bigrams(q_fcjk) if q_cjk else frozenset()
         q_stems = frozenset(t[:6] for t in q.tokens if len(t) >= 6)
 
-        head_toks, entries = self._prepared_v21(rid)
+        head_toks, entries = self._aliases(rid)
 
         first = second = 0.0
         best = runner_up = None
@@ -887,19 +333,121 @@ class TableV21(Table):
             parts.append(chosen_names[1])
         return " | ".join(parts)
 
+    def tags(self, ids: list[str]) -> list[list[tuple[str, int]]]:
+        """Per card, the (tag word, 1-based position) of related cards in the same list, at most ``MAX_TAGS``."""
+        pos = {rid: k for k, rid in enumerate(ids, 1)}
+        order = {"parents": 0, "children": 1, "related": 2}
+        out = []
+        for rid in ids:
+            links = self.links.get(rid, {})
+            found = [(order[kind], pos[other], kind) for other, kind in links.items() if other in pos and other != rid]
+            found.sort()
+            out.append([(TAG_WORDS[kind], k) for _, k, kind in found[:MAX_TAGS]])
+        return out
 
-def parse_spec(spec: str) -> tuple[str, int]:
-    """Parse a manifest card specification such as ``qcards@64`` or ``qcards-v2.1@96``."""
-    if spec == "qcards@64":
-        return "qcards", 64
-    if spec in ("qcards-v2.1@96", "qcards-v21@96"):
-        return "qcards-v21", 96
-    raise ValueError(f"Unsupported cards specification: {spec}")
+
+def render(table: Table, string: str, ids: list[str], numbered: bool = True) -> list[str]:
+    """Full card texts of one list as the reader sees them (for inspection and tests; packing uses tokens)."""
+    q = Query(string)
+    cards = []
+    for j, (rid, tags) in enumerate(zip(ids, table.tags(ids), strict=True), 1):
+        text = table.body(rid, q) + "".join(f" | {word} [{k}]" for word, k in tags)
+        cards.append(f"[{j}] {text}" if numbered else text)
+    return cards
 
 
-def load_table(path: Path, spec: str = "qcards@64", only: Iterable[str] | None = None) -> tuple[Table, int]:
-    """Construct the matching card table and token cap for a manifest card specification."""
-    fmt, tokens = parse_spec(spec)
-    cls = TableV21 if fmt == "qcards-v21" else Table
-    table = cls(path) if only is None else cls(path, only=only)
-    return table, tokens
+# Traditional/Kyujitai to Simplified/Shinjitai. Each source character has one replacement.
+_CJK_FOLD = str.maketrans(
+    dict(
+        zip(
+            "學醫藥總綜総國際會開發實驗術體衛廣東華經濟電氣機關"
+            "農業師範藝鐵礦資訊網絡數據圖書館團隊區縣廳處廠聯專"
+            "門設計產進運動環報導統戰軍療診護婦兒腫腦臟齒歯舊萬"
+            "與為於從對將應當無點線邊達過還這個們來時間長風飛馬"
+            "魚鳥龍齊齋臺灣慶義濱浜澤沢櫻桜辺広嶋﨑髙芸薬鉄鑛鉱"
+            "傳伝轉転獨気発実験経済図団県庁処専連児脳臓応條榮栄"
+            "營営壓圧鹽塩奧樂楽勸勧觀観関歸帰戲戯拠舉挙峽狹曉暁"
+            "驅駆勳勲徑繼継擊撃獻權権檢検險険顯顕嚴厳顧號斎劑剤"
+            "雜雑參慘産殘絲辭濕寫釋釈壽収従澁渋獸獣縱縦肅粛獎奨"
+            "燒焼稱證証乗淨狀疊畳讓譲釀醸觸寢愼眞盡粋酔隨樞聲斉"
+            "靜攝摂節戦淺潛纖繊踐錢銭禪雙壯爭聰莊荘裝騷騒増蔵贈"
+            "卽屬續続墮対帶帯滯擇択單単擔膽彈弾斷癡遲遅晝蟲鑄鋳"
+            "徵聴聽懲鎭鎮遞逓黨盜燈闘鬪徳讀読屆繩縄貳弐惱悩廢廃"
+            "賣売麥髮髪蠻祕賓頻膚變変辯弁鋪舗寶豐豊沒飜滿満麵黙"
+            "彌譯訳豫餘譽搖様樣謠謡賴頼亂覽覧竜兩両獵猟綠緑鄰隣"
+            "壘塁淚勵禮隸隷靈霊齡齢曆暦歷歴戀爐勞労樓錄録",
+            "学医药总综综国际会开发实验术体卫广东华经济电气机关"
+            "农业师范艺铁矿资讯网络数据图书馆团队区县厅处厂联专"
+            "门设计产进运动环报导统战军疗诊护妇儿肿脑脏齿齿旧万"
+            "与为于从对将应当无点线边达过还这个们来时间长风飞马"
+            "鱼鸟龙齐斋台湾庆义滨滨泽泽樱樱边广岛崎高艺药铁矿矿"
+            "传传转转独气发实验经济图团县厅处专连儿脑脏应条荣荣"
+            "营营压压盐盐奥乐乐劝劝观观关归归戏戏据举举峡狭晓晓"
+            "驱驱勋勋径继继击击献权权检检险险显显严严顾号斋剂剂"
+            "杂杂参惨产残丝辞湿写释释寿收从涩涩兽兽纵纵肃肃奖奖"
+            "烧烧称证证乘净状叠叠让让酿酿触寝慎真尽粹醉随枢声齐"
+            "静摄摄节战浅潜纤纤践钱钱禅双壮争聪庄庄装骚骚增藏赠"
+            "即属续续堕对带带滞择择单单担胆弹弹断痴迟迟昼虫铸铸"
+            "征听听惩镇镇递递党盗灯斗斗德读读届绳绳贰贰恼恼废废"
+            "卖卖麦发发蛮秘宾频肤变变辩辩铺铺宝丰丰没翻满满面默"
+            "弥译译予余誉摇样样谣谣赖赖乱览览龙两两猎猎绿绿邻邻"
+            "垒垒泪励礼隶隶灵灵龄龄历历历历恋炉劳劳楼录录",
+            strict=True,
+        )
+    )
+)
+
+
+def _is_cjk_char(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        0x3040 <= o <= 0x30FF
+        or 0x3400 <= o <= 0x4DBF
+        or 0x4E00 <= o <= 0x9FFF
+        or 0xAC00 <= o <= 0xD7AF
+        or 0xF900 <= o <= 0xFAFF
+    )
+
+
+def _has_cjk(text: str) -> bool:
+    return any(_is_cjk_char(ch) for ch in text)
+
+
+def _fold_cjk(text: str) -> str:
+    return text.translate(_CJK_FOLD)
+
+
+def _script_bucket(text: str) -> str:
+    if latin(text):
+        return "latin"
+    counts: dict[str, int] = defaultdict(int)
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        o = ord(ch)
+        if _is_cjk_char(ch):
+            counts["cjk"] += 1
+        elif 0x0400 <= o <= 0x052F:
+            counts["cyrillic"] += 1
+        elif 0x0600 <= o <= 0x06FF or 0x0750 <= o <= 0x077F:
+            counts["arabic"] += 1
+        elif 0x0370 <= o <= 0x03FF:
+            counts["greek"] += 1
+        elif 0x0590 <= o <= 0x05FF:
+            counts["hebrew"] += 1
+        elif 0x0900 <= o <= 0x0DFF:
+            counts["indic"] += 1
+        elif 0x0E00 <= o <= 0x0E7F:
+            counts["thai"] += 1
+        elif 0x0530 <= o <= 0x058F:
+            counts["armenian"] += 1
+        elif 0x10A0 <= o <= 0x10FF:
+            counts["georgian"] += 1
+    return max(counts, key=lambda k: counts[k]) if counts else "other"
+
+
+def _bigrams(folded: str) -> frozenset[str]:
+    t = folded.replace(" ", "")
+    if len(t) < 2:
+        return frozenset()
+    return frozenset(t[i : i + 2] for i in range(len(t) - 1))

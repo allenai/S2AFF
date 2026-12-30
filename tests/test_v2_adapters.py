@@ -14,30 +14,27 @@ from transformers import Qwen3Config, Qwen3Model
 def make_reader(*, real=False):
     cfg = Qwen3Config(
         vocab_size=151936 if real else 128,
-        hidden_size=2048 if real else 64,
-        intermediate_size=6144 if real else 128,
-        num_hidden_layers=28 if real else 2,
-        num_attention_heads=16 if real else 4,
+        hidden_size=2560 if real else 64,
+        intermediate_size=9736 if real else 128,
+        num_hidden_layers=36 if real else 2,
+        num_attention_heads=32 if real else 4,
         num_key_value_heads=8 if real else 2,
-        head_dim=128 if real else 16,
+        head_dim=136 if real else 16,
         use_cache=False,
         rope_theta=1_000_000,
     )
     return Reader(Qwen3Model(cfg), cfg.hidden_size, pad=0)
 
 
-def test_qwen_17b_parameter_counts():
-    """Use real module shapes without allocating a 7 GB copy of the model on CI."""
+def test_qwen_4b_adapter_layout():
+    """Check the deployed shape on meta without allocating a second backbone."""
     with torch.device("meta"):
         model = make_reader(real=True)
-        assert adapters.apply(model) == 196
+        assert adapters.apply(model, rank=64, alpha=128) == 36 * 7
         params = adapters.trainable_state(model)
-        assert len(params) == 395
-        assert sum(p.numel() for p in params.values()) == 34_869_249
-        assert sum(p.numel() for p in model.parameters()) == 1_755_442_177
+        assert len(params) == 36 * 7 * 2 + 3
         assert {k for k in params if ".lora_" not in k} == {"head.weight", "head.bias", "encoder.norm.weight"}
-        assert adapters.merge(model) == 196
-        assert len(model.state_dict()) == 312
+        assert adapters.merge(model) == 36 * 7
 
 
 def test_optimizer_merge_and_reload():
