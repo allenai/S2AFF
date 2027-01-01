@@ -46,9 +46,7 @@ def snapshot(base: Path, model: str) -> None:
     if model == QWEN:
         Qwen3Model(Qwen3Config(**cfg, head_dim=8, num_key_value_heads=2, use_cache=False)).save_pretrained(base)
     else:
-        ModernBertModel(
-            ModernBertConfig(**cfg, cls_token_id=2, sep_token_id=3, reference_compile=False)
-        ).save_pretrained(base)
+        ModernBertModel(ModernBertConfig(**cfg, cls_token_id=2, sep_token_id=3)).save_pretrained(base)
 
 
 def write_manifest(root: Path, **overrides: Any) -> None:
@@ -109,6 +107,7 @@ def build_bundle(work: Path) -> Path:
         }
         for i, name in enumerate(["North", "South", "City", "North City"] * 4)
     ]
+    records[9]["external_ids"] = [{"type": "grid", "all": ["grid.1234.a"]}]
     dump.write_text(json.dumps(records), encoding="utf8")
     release = work / "release"
     update_ror.rebuild_v2(dump, retriever, root / "retriever.pt", release)

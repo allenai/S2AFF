@@ -103,7 +103,14 @@ def guarded(bundle, tmp_path):
     (tmp_path / "analysis/convention").mkdir(parents=True)
     (tmp_path / "analysis/convention/company_main.tsv").write_text("# comment\nacme\tmain\tnote\n")
     release = _bundle.read_json(root / "registry/manifest.json")
-    meta = shared_names.build(root, tmp_path, release)
+    meta = shared_names.build_from_dump(
+        root,
+        tmp_path / "sources/ror" / filename,
+        release["dump_sha256"],
+        tmp_path / "analysis/convention/company_main.tsv",
+    )
+    release["shared_name_guard"] = meta
+    (root / "registry/manifest.json").write_text(json.dumps(release))
     write_manifest(root, shared_name_guard=meta)
     return root
 

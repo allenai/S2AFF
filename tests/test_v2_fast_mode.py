@@ -178,15 +178,28 @@ def test_missing_triton_falls_back_to_the_exact_path(bundle, monkeypatch, caplog
         batched = model.predict(TEXTS)
         assert [model.predict(t) for t in TEXTS] == batched
     if torch.cuda.device_count() > 0:
-        # Check only the decision on CUDA: PyTorch has already cached that Triton exists, so
-        # ModernBERT's own torch.compile would fail here, unlike on a machine without Triton.
         with (
             caplog.at_level(logging.INFO, logger=_packed.__name__),
             S2AFFV2.from_pretrained(bundle, "balanced", device="cuda") as model,
         ):
             pipe = model._pipeline
             assert pipe is not None and getattr(pipe.retriever, "_packed", None) is None
+            assert model.predict(TEXTS) == [model.predict(t) for t in TEXTS]
         assert "Triton is unavailable" in caplog.text
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_warmup_failure_runs_truly_eager_mmbert(bundle, monkeypatch):
+    def fail(index):
+        raise RuntimeError("forced warm-up failure")
+
+    monkeypatch.setattr(_packed, "unavailable", lambda device: None)
+    monkeypatch.setattr(_packed, "PackedIndex", fail)
+    with S2AFFV2.from_pretrained(bundle, "fast", device="cuda") as model:
+        pipe = model._pipeline
+        assert pipe is not None and isinstance(pipe.fast, Scorer)
+        assert pipe.fast._packed is None and pipe.fast.reader.encoder.config.reference_compile is False
+        assert model.predict(TEXTS[0]).ror_ids[0] == "https://ror.org/000000009"
 
 
 def test_enable_refuses_after_graphs_and_reports_unsupported(bundle):
@@ -487,7 +500,7 @@ def test_packed_search_is_close_to_exact_search():
     assert [len(x) for x in fast] == [12] * len(texts)
     assert sum(len(set(a[:4]) & set(b[:4])) for a, b in zip(exact, fast, strict=True)) >= 3 * len(texts)
     assert [index.search([t], 12)[0] for t in texts] == fast
-    assert index.search(texts, 8) == [x[:8] for x in fast] or all(len(x) == 8 for x in index.search(texts, 8))
+    assert index.search(texts, 8) == [x[:8] for x in fast]
 
 
 @needs_fast
@@ -579,19 +592,22 @@ EDGE = [
     "https://ror.org/03yrm5c26 Allen Institute for AI",
     "University of Washington " * 120,
     "Max Planck Institute for Informatics, Saarbrücken, Germany. " * 60,
+    "https://ror.org/00cvxb145",
+    "grid.34477.33",
 ]
 
 
 @pytest.mark.skipif(not (REAL and FAST), reason="Set S2AFF_V2_BUNDLE on a fast-mode CUDA stack")
 @pytest.mark.parametrize("graphs", [True, False])
-def test_real_bundle_fast_mode_is_invariant_and_handles_edge_cases(graphs):
+@pytest.mark.parametrize("preset", ["fast", "balanced", "accurate"])
+def test_real_bundle_fast_mode_is_invariant_and_handles_edge_cases(graphs, preset):
     assert REAL is not None
     extra = Path(os.environ.get("S2AFF_V2_STRINGS", ""))
     texts = list(EDGE)
     if extra.is_file():
         with extra.open(encoding="utf8") as stream:
             texts += [json.loads(line)["string"] for line in stream][:500]
-    with S2AFFV2.from_pretrained(REAL, "balanced", cuda_graphs=graphs) as model:
+    with S2AFFV2.from_pretrained(REAL, preset, cuda_graphs=graphs) as model:
         pipe = model._pipeline
         assert pipe is not None and getattr(pipe.retriever, "_packed", None) is not None
         batched = model.predict(texts)
@@ -602,4 +618,5 @@ def test_real_bundle_fast_mode_is_invariant_and_handles_edge_cases(graphs):
         assert [shuffled[order.index(i)] for i in range(len(texts))] == batched
         duplicated = model.predict([texts[3], texts[3], *texts[:3], texts[3]])
         assert duplicated[0] == duplicated[1] == duplicated[5] == batched[3]
-        assert all(r.ror_ids == [] for r in batched[:3]) or all(isinstance(r.routed, bool) for r in batched)
+        assert all(r.ror_ids == r.probabilities == [] and not r.routed for r in batched[:3])
+        assert all(r.ror_ids == ["https://ror.org/00cvxb145"] for r in batched[len(EDGE) - 2 : len(EDGE)])

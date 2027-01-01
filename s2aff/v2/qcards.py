@@ -311,18 +311,18 @@ class Table:
 
         parts = [head]
         chosen_names: list[str] = []
+        nl_pick = best_same_val if best_same_val is not None else fallback_same
         if best is not None:
             chosen_names.append(best)
             if is_nl_q and best_script != q_script:
-                nl_pick = best_same_val if best_same_val is not None else fallback_same
                 if nl_pick is not None and nl_pick != best:
                     chosen_names.append(nl_pick)
                 elif runner_up is not None:
                     chosen_names.append(runner_up)
             elif runner_up is not None:
                 chosen_names.append(runner_up)
-        elif is_nl_q and (best_same_val is not None or fallback_same is not None):
-            chosen_names.append(best_same_val if best_same_val is not None else fallback_same)
+        elif is_nl_q and nl_pick is not None:
+            chosen_names.append(nl_pick)
         elif fallback_latin is not None:
             chosen_names.append(fallback_latin)
 

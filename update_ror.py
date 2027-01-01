@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import shutil
+import sys
 import tempfile
 import zipfile
 from collections.abc import Iterable
@@ -211,80 +211,25 @@ def _publish_latest():
     print("Upload complete.")
 
 
-def rebuild_v2(
-    dump: Path,
-    base: Path,
-    checkpoint: Path,
-    out: Path,
-    *,
-    wikidata: Path | None = None,
-    company_main: Path | None = None,
-    amp: bool = True,
-    device: str = "cpu",
-) -> dict[str, Any]:
-    """Build a new local release atomically without uploading or retraining."""
-    from s2aff.v2 import shared_names
-    from s2aff.v2.io import digest
-    from s2aff.v2.retriever import Index, Retriever
-    from s2aff.v2.ror_rich import build_release
+def rebuild_v2(dump: Path, base: Path, checkpoint: Path, out: Path, **kwargs: Any) -> dict[str, Any]:
+    """Build a standalone registry using the installed local refresh code."""
+    from s2aff.v2.refresh import rebuild_v2 as rebuild
 
-    if out.exists() or out.is_symlink():
-        raise FileExistsError(f"Use a new directory for the rebuilt index: {out}")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=out.parent) as work:
-        release = Path(work) / "release"
-        counts = build_release(dump, release, wikidata)
-        dump_sha = digest(dump)
-        guard_meta = shared_names.build_from_dump(release, dump, dump_sha, company_main, amp=amp)
-        model, tok = Retriever.load(base, checkpoint)
-        index = Index.build(model.to(device), tok, release / "passages.jsonl")
-        index.save(release / "index.pt", checkpoint, release / "ror_rich.jsonl")
-        manifest = {
-            "ror_version": dump.name.removesuffix(JSON_SUFFIX),
-            "dump_sha256": dump_sha,
-            "wikidata_sha256": digest(wikidata) if wikidata else None,
-            "checkpoint_sha256": digest(checkpoint),
-            "shared_name_guard": guard_meta,
-            "files": {p.name: digest(p) for p in sorted(release.iterdir())},
-            **counts,
-        }
-        (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf8")
-        release.rename(out)
-        return manifest
+    return rebuild(dump, base, checkpoint, out, **kwargs)
 
 
 def main(argv: list[str] | None = None) -> None:
     """Preserve the no-argument legacy workflow and isolate the local v2 command."""
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["v2"]:
+        from s2aff.v2.refresh import main as refresh
+
+        refresh(args[1:])
+        return
     parser = argparse.ArgumentParser(description="Refresh ROR. No arguments publishes the legacy release to S3.")
-    sub = parser.add_subparsers(dest="command")
-    local = sub.add_parser("v2", help="Rebuild a local SPECTER3 index from a ROR v2 JSON release")
-    local.add_argument("--dump", type=Path, required=True)
-    local.add_argument("--base", type=Path, required=True, help="Local SPECTER3-base snapshot")
-    local.add_argument("--checkpoint", type=Path, required=True)
-    local.add_argument("--out", type=Path, required=True, help="New output directory")
-    local.add_argument("--wikidata", type=Path, help="Optional Wikidata alias JSONL")
-    local.add_argument("--company-main", type=Path, help="Optional company_main.tsv overrides for shared_names.json")
-    local.add_argument(
-        "--amp",
-        action="store_true",
-        help="Deprecated no-op (&/+ -> and normalization is always enabled in shared_names)",
-    )
-    local.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
-    args = parser.parse_args(argv)
-    if args.command == "v2":
-        manifest = rebuild_v2(
-            args.dump,
-            args.base,
-            args.checkpoint,
-            args.out,
-            wikidata=args.wikidata,
-            company_main=args.company_main,
-            amp=args.amp,
-            device=args.device,
-        )
-        print(json.dumps(manifest, indent=2))
-    else:
-        _publish_latest()
+    parser.add_subparsers().add_parser("v2", help="Build a local index or refresh an existing v2 bundle")
+    parser.parse_args(args)
+    _publish_latest()
 
 
 if __name__ == "__main__":

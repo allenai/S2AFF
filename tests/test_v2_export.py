@@ -12,6 +12,7 @@ import pytest
 import torch
 from s2aff import S2AFFV2
 from s2aff.v2 import export
+from s2aff.v2.adapters import LoRALinear
 from s2aff.v2.cascade import PRESETS, Prediction, Preset
 from s2aff.v2.export import merge_parity
 from s2aff.v2.io import digest, write_rows
@@ -43,7 +44,7 @@ def options(bundle, sources, tmp_path):
         models=bundle.parent / "models",
         retriever=bundle / "retriever.pt",
         retriever_sha256=digest(bundle / "retriever.pt"),
-        release=bundle / "registry",
+        release=bundle.parent / "release",
         mm=bundle / "mmbert.pt",
         qwen=[sources / "q16.pt", sources / "q17.pt"],
         temperatures=sources / "temperatures.json",
@@ -109,7 +110,8 @@ def test_export_cli_round_trip(options, device, monkeypatch, capsys):
         with S2AFFV2.from_pretrained(root, preset, device=device, manifest_sha256=report["manifest_sha256"]) as model:
             answers = model.predict(TEXTS)
             assert answers == [model.predict(t) for t in TEXTS]
-            assert all(r.ror_ids and r.ror_version == VERSION and r.preset == preset for r in answers)
+            assert all(r.ror_version == VERSION and r.preset == preset for r in answers)
+            assert [bool(r.ror_ids) for r in answers] == [True, True, False]
             guarded = model.predict(["SCU", "SCU, London", "The SCU.", "SCU"])
             assert guarded == [model.predict(t) for t in ("SCU", "SCU, London", "The SCU.", "SCU")]
             assert guarded[0] == guarded[2] == guarded[3]
@@ -141,6 +143,88 @@ def test_export_does_not_publish_on_answer_flip(options, monkeypatch, pair_only)
     with pytest.raises(ValueError, match=("qwen_pair" if pair_only else "qwen.pt") + ": 200/200"):
         export.run(options)
     assert not list(options.out.parent.iterdir())
+
+
+@pytest.mark.parametrize(
+    "reference,paired,merged,reason",
+    [
+        (0.499986, 0.499993, 0.500006, "Balanced .*merged"),
+        (0.64, 0.64, 0.68, "Balanced answers changed after blending"),
+        (0.91, 0.89, 0.91, "Accurate routing"),
+    ],
+)
+def test_export_checks_merged_and_gated_serving_decisions(
+    options, monkeypatch, tmp_path, reference, paired, merged, reason
+):
+    """Use controlled scores on real reader shapes so rounding on different CPUs cannot mask a flip."""
+
+    class Constant:
+        def __init__(self, probability):
+            self.probability = probability
+
+        def score(self, texts, lists):
+            return [[self.probability] * len(ids) for ids in lists]
+
+    def serving(reader, *args, **kwargs):
+        if not reader.bidir:
+            return Constant(0.8)
+        if any(isinstance(layer, LoRALinear) for layer in reader.modules()):
+            return Constant(paired)
+        return Constant(merged)
+
+    state = torch.load(options.mm, weights_only=True)
+    state["model"]["head.bias"].fill_(-2)
+    options.mm = tmp_path / "mm.pt"
+    torch.save(state, options.mm)
+    monkeypatch.setattr(
+        export, "fp16_qwen", lambda base, table, path, device: Constant(reference if path == options.qwen[0] else 0.8)
+    )
+    monkeypatch.setattr(export, "Scorer", serving)
+    with pytest.raises(ValueError, match=reason):
+        export.run(options)
+    assert not options.out.exists()
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_reject_nonfinite_mmbert_weights(options, tmp_path, value):
+    state = torch.load(options.mm, weights_only=True)
+    state["model"]["head.bias"].fill_(value)
+    options.mm = tmp_path / "bad.pt"
+    torch.save(state, options.mm)
+    with pytest.raises(ValueError, match="Nonfinite weights in mmbert.pt"):
+        export.run(options)
+    assert not options.out.exists()
+
+
+@pytest.mark.parametrize("file", ["config.json", "tokenizer.json"])
+def test_export_rejects_different_embedding_snapshot(options, tmp_path, file):
+    options.models = shutil.copytree(options.models, tmp_path / "models")
+    path = options.models / "specter3-base" / file
+    info = json.loads(path.read_bytes())
+    if file == "tokenizer.json":
+        vocab = info["model"]["vocab"]
+        vocab["North"], vocab["South"] = vocab["South"], vocab["North"]
+    else:
+        info["rope_theta"] = 123456
+    path.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="snapshot differs"):
+        export.run(options)
+    assert not options.out.exists()
+
+
+def test_export_uses_only_registry_guard_and_public_dev_path(options, tmp_path):
+    options.bench = tmp_path / "v2_data"
+    (options.bench / "dev").mkdir(parents=True)
+    shutil.copyfile(options.temperatures.parent / "v2/data/t2_dev.jsonl", options.bench / "dev/t2_dev.jsonl")
+    export.run(options)
+    assert digest(options.out / "shared_names.json") == digest(options.release / "shared_names.json")
+    changed = shutil.copytree(options.release, tmp_path / "changed")
+    (changed / "shared_names.json").write_text("[]")
+    options.release = changed
+    options.out = tmp_path / "bad"
+    with pytest.raises(ValueError, match="shared-name guard"):
+        export.run(options)
+    assert not options.out.exists()
 
 
 @pytest.mark.parametrize("error", ["pin", "weights", "duplicate", "full", "order", "single", "third", "temperatures"])

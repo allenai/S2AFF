@@ -42,7 +42,7 @@ v2 = ["ijson>=3.3", "tokenizers>=0.22.2"]
 Homepage = "https://github.com/allenai/S2AFF"
 
 [tool.setuptools]
-packages = {find = {where = ["."], exclude = ["scratch", "scratch.*", "build", "build.*", "dist", "dist.*"]}}
+packages = {find = {where = ["."], include = ["s2aff", "s2aff.*"]}}
 
 [tool.uv.sources]
 s2aff_rust = { path = "s2aff_rust" }

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from contextlib import ExitStack
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import RLock
@@ -12,6 +13,21 @@ from typing import Self, overload
 
 from . import TAU, _bundle, shared_names
 from .cascade import QWEN_COUNTS, Cascade, Prediction, Preset
+
+# Bound preprocessing too, before segmentation, normalization and tokenization.
+MAX_AFFILIATION_CHARS = 16_384
+
+
+@contextmanager
+def _serving_precision() -> Generator[None, None, None]:
+    """Isolate loading and inference from caller autocast. SPECTER3 sets its own precision."""
+    import torch
+
+    with ExitStack() as stack:
+        for kind in ("cpu", "cuda"):
+            if torch.is_autocast_enabled(kind):
+                stack.enter_context(torch.autocast(kind, enabled=False))
+        yield
 
 
 @dataclass(frozen=True)
@@ -55,6 +71,7 @@ class S2AFFV2:
         self._lock = RLock()
 
     @classmethod
+    @_serving_precision()
     def from_pretrained(
         cls,
         bundle_dir: str | Path,
@@ -94,7 +111,7 @@ class S2AFFV2:
         if kind not in ("cuda", "cpu"):
             raise ValueError("Expected a CPU or CUDA device")
         release = root / "registry"
-        index = Index.load(root / _bundle.RETRIEVER_BASE, root / "retriever.pt", release, device)
+        index = Index.from_bundle(bundle, device)
         table = qcards.Table(release / "ror_rich.jsonl")
         if len(index.ids) != bundle.indexed or index.known != table.meta.keys():
             raise ValueError("Registry coverage differs from index or release manifest")
@@ -168,7 +185,7 @@ class S2AFFV2:
         neighboring inputs, so repeated strings receive copies of the same result.
         Concurrent calls from several threads are serialized.
         """
-        with self._lock:
+        with self._lock, _serving_precision():
             pipeline = self._pipeline
             if pipeline is None:
                 raise RuntimeError("S2AFFV2 is closed")
@@ -180,17 +197,26 @@ class S2AFFV2:
     def _predict(
         self, pipeline: Cascade, affiliations: str | list[str], texts: list[str]
     ) -> AffiliationResult | list[AffiliationResult]:
-        abstain = {text: self._abstains(text) for text in dict.fromkeys(texts)}
         done: dict[str, AffiliationResult] = {}
+        abstain = {}
+        for text in dict.fromkeys(texts):
+            if len(text) > MAX_AFFILIATION_CHARS or not text.strip():
+                done[text] = AffiliationResult([], [], self.preset, self.ror_version, False)
+                continue
+            ids = pipeline.retriever.standalone(text)
+            if ids is not None:
+                done[text] = AffiliationResult(ids, [1.0] * len(ids), self.preset, self.ror_version, False)
+                continue
+            abstain[text] = self._abstains(text)
         # Fast never routes, so an abstention needs no model output at all. Other
         # presets still run mmBERT to report routing, but skip Qwen for these rows.
         pending = list(abstain)
         if self.preset == "fast":
-            done = {
-                text: AffiliationResult([], [], self.preset, self.ror_version, False)
+            done.update(
+                (text, AffiliationResult([], [], self.preset, self.ror_version, False))
                 for text in pending
                 if abstain[text]
-            }
+            )
             pending = [text for text in pending if not abstain[text]]
         for start in range(0, len(pending), self._batch_size):
             batch = pending[start : start + self._batch_size]

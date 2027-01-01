@@ -66,7 +66,7 @@ class KernelError(RuntimeError):
 def triton_errors() -> tuple[type[Exception], ...]:
     """Triton's own error type, which is not a RuntimeError, or nothing when Triton is unavailable."""
     try:
-        from triton.errors import TritonError
+        from triton.errors import TritonError  # ty: ignore[import-not-found]  # Optional CUDA dependency.
     except (ImportError, OSError):
         return ()
     return (TritonError,)

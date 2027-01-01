@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 
 import pytest
@@ -21,6 +22,14 @@ from s2aff.v2.cascade import (
     validate_routing_sharpen,
     validate_second_reader_band,
 )
+
+
+def test_blend_clamps_saturated_probabilities_before_recovering_logits():
+    fast = Prediction(["a", "b"], [1 / (1 + math.exp(-15)), 0.5])
+    first = Prediction(["a", "b"], [1 / (1 + math.exp(4)), 0.5], routed=True)
+    result = blend_routed(first, fast, 0.25)
+    assert result.probabilities[0] == pytest.approx(0.4695947785)
+    assert result.answer == ["b"]
 
 
 def offline(

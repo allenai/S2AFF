@@ -27,6 +27,9 @@ def test_timo_batch_matches_single_and_public_api(bundle, preset):
             assert isinstance(prediction, Prediction)
             assert json.loads(prediction.json()) == vars(predictor.s2aff.predict(instance.raw_affiliation))
             assert prediction.preset == preset and prediction.ror_version == VERSION
+            if not instance.raw_affiliation:
+                assert prediction.ror_ids == prediction.probabilities == [] and not prediction.routed
+                continue
             assert prediction.routed == (preset in ("balanced", "accurate"))
             assert len(prediction.ror_ids) == len(prediction.probabilities) > 1
     finally:

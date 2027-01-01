@@ -1,6 +1,6 @@
 # S2AFF v2.1.0 registry and bundle preparation
 
-For local inference, start with the [published bundle](../README.md#neural-quickstart). The following steps are for maintainers who have the source snapshots, checkpoints and development inputs. The Python package ships inference, registry refresh and export code. Weights and data are distributed separately.
+Start with the [published bundle](../README.md#neural-quickstart). The installed package can update its registry offline. Only a new model export requires training checkpoints and development data.
 
 ## Environment and verification
 
@@ -18,20 +18,36 @@ The fixtures exercise all three presets, verify the bundle inventory, refresh RO
 
 ## Registry refresh
 
-Use a new output directory for each ROR release. Set `DUMP` to a versioned ROR v2 JSON dump named `<ror_version>-ror-data.json`, `M` to the snapshot directory and `RETR` to the certified fp32 retriever checkpoint. Set `WIKI` to the Wikidata alias JSONL with `ror_id` and `names`. Supply the matching company overrides from the benchmark root `B`. Both supplements are optional for a standalone rebuild. Use the pinned versions to reproduce a release.
+Set `DUMP` to a ROR v2 JSON file named `v2.<minor>-YYYY-MM-DD-ror-data.json`. Use the original filename because it supplies the version. From the quickstart directory, run
 
 ```bash
-python update_ror.py v2 --dump "$DUMP" --wikidata "$WIKI" \
-  --company-main "$B/analysis/convention/company_main.tsv" \
+python -m s2aff.v2.refresh --bundle ./v2.1.0/bundle \
+  --manifest-sha256 9d092d33f0315e9aeeaf52ce05f11866f2d968ee96d07aac5b253acd65041f21 \
+  --dump "$DUMP" --out ./updated/bundle
+```
+
+The command verifies the input, re-embeds the registry, rebuilds the shared-name list and prints the new manifest SHA-256 and ROR version. Load `./updated/bundle` with both values. Use an unused destination outside the source directory. A Fast-only source produces a Fast-only copy. The command does not upload anything or reuse the previous development sample as evidence for the new registry.
+
+- Add `--device cuda` to build the index on a GPU. The default is CPU.
+- By default the new directory owns independent copies of the weights. On one filesystem, `--link-weights` shares the immutable checkpoint files using hard links. An in-place edit would affect both copies.
+- Optional `--wikidata` takes a JSONL alias file with `ror_id` and `names`. Optional `--company-main` takes a tab-separated mapping from normalized company family to main ROR ID. Omitted supplements can change retrieval and abstentions. Use the pinned supplements to reproduce a release.
+- Keep the attribution files alongside the new bundle. Recheck predictions before deploying it. The [published evaluation](V2_TEST_REPORT.md) covers ROR `v2.17-2026-12-14`.
+
+## Standalone registry for a model export
+
+Maintainers can use a local snapshot and the certified fp32 retriever checkpoint to build just the registry. Set `M` to the model directory and `RETR` to the checkpoint. Supply the same optional supplements at this step.
+
+```bash
+python -m s2aff.v2.refresh --dump "$DUMP" \
   --base "$M/specter3-base" --checkpoint "$RETR" --out "$RELEASE" --device cuda
 ```
 
-**Keep the `v2` subcommand.** It builds a local release atomically. Running `update_ror.py` with no arguments invokes the legacy S3 publishing workflow.
+In a source checkout, `python update_ror.py v2` accepts the same arguments. Running `update_ror.py` without arguments invokes the legacy S3 publishing workflow.
 
 The release contains rich reader records, passages, the ROR relationship graph, successor and GRID maps, the shared-name index, a dense search matrix and a checksum manifest. SPECTER3 limits retrieval to 512 query tokens and 256 passage tokens. Its master weights remain fp32 with bf16 autocast on supported CUDA devices. Withdrawn entries are excluded. Explicit IDs can resolve through unambiguous successors. For multi-organization input, retrieval keeps the first four whole-query hits and interleaves two rounds of segment hits.
 
 ## Rebuilding the serving bundle
 
-Put `Qwen3-4B-Base`, `mmBERT-base` and `specter3-base` under `M`. Use the original `mm-v210` reader and the bidirectional `v32-bi-4b` and causal `w25-ca4b` adapters in that order. The [export command](V2_SERVING.md#local-bundle) rebuilds the shared-name guard, checks the retriever pin and tests 200 development examples before publishing to a new local directory.
+Put `Qwen3-4B-Base`, `mmBERT-base` and `specter3-base` under `M`. Use the original `mm-v210` reader and the bidirectional `v32-bi-4b` and causal `w25-ca4b` adapters in that order. The [export command](V2_SERVING.md#local-bundle) uses the shared-name list from the registry build, checks the pinned retriever and its tokenizer and configuration, and tests 200 development examples before publishing locally.
 
-Pin the new root manifest digest and ROR version together. Recheck [serving parity](V2_PERFORMANCE.md) on the deployment hardware. The published [evaluation](V2_TEST_REPORT.md) covers ROR `v2.17-2026-12-14`. A new registry can change candidates, shared-name collisions and final answers.
+Pin the new root manifest digest and ROR version together. Recheck [serving parity](V2_PERFORMANCE.md) on the deployment hardware.

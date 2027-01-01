@@ -161,7 +161,19 @@ jobs:
         env:
           S2AFF_ROR_VERSION: v2.15-2026-10-20
         run: |
-          uv pip install .
+          uv build
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              expected = {p.as_posix() for p in Path("s2aff").rglob("*.py")}
+              packaged = {name for name in archive.namelist() if name.endswith(".py")}
+              assert expected == packaged, expected ^ packaged
+              assert all(archive.read(name) == Path(name).read_bytes() for name in expected)
+          PY
+          uv pip install dist/*.whl
           .venv/bin/python -I -c "from s2aff.rust_backend import rust_available; assert not rust_available()"
 
       - name: Install the v2 test dependencies without Rust

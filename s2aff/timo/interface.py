@@ -8,7 +8,6 @@ as a definition of the objects it expects, and those it returns.
 
 import logging
 from os.path import basename, exists, join
-from typing import Optional
 
 import torch
 
@@ -35,7 +34,6 @@ class Instance(BaseModel):
     raw_affiliation: str = Field(description="Raw affiliation string")
 
 
-
 class Prediction(BaseModel):
     """
     Describes the outcome of inference for one Instance
@@ -53,9 +51,10 @@ class Prediction(BaseModel):
     main: list[str] = Field(description="Main affiliation strings from NER step")
     child: list[str] = Field(description="Child affiliation strings from NER step")
     address: list[str] = Field(description="Address affiliation strings from NER step")
-    ror_version: Optional[str] = Field(  # noqa: UP045 - Pydantic evaluates this annotation on Python 3.9
+    ror_version: str | None = Field(
         default=None, description="ROR data version the answer was computed with, also set for no-matches"
     )
+
 
 class PredictorConfig(BaseSettings):
     """

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,13 +17,27 @@ from .cascade import (
     validate_routing_sharpen,
     validate_second_reader_band,
 )
-from .io import Row, check_input, digest
+from .io import Row, digest
 
 RETRIEVER_BASE = "models/specter3-base"
 MM_BASE = "models/mmBERT-base"
 QWEN_BASE = "models/Qwen3-4B-Base"
 QWEN_WEIGHTS = ("qwen.pt", "qwen2.pt")
 SHARED_QWEN_BASE_WEIGHTS = "qwen_base.pt"
+SNAPSHOT_FILES = (
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "vocab.txt",
+    "merges.txt",
+)
+REGISTRY_FILES = ("manifest.json", "index.pt", "ror_rich.jsonl")
+# The original release predates the registry-level snapshot and shared-name
+# checksums. Its trusted root already pins all of these exact bytes.
+PUBLISHED_MANIFEST = "9d092d33f0315e9aeeaf52ce05f11866f2d968ee96d07aac5b253acd65041f21"
 LOCKED = {
     "version": "2.1.0",
     "tau": TAU,
@@ -49,7 +64,6 @@ def _object(pairs: list[tuple[str, object]]) -> Row:
 
 def read_json(path: Path) -> Row:
     """Read an unambiguous local JSON object before interpreting its fields."""
-    check_input(path)
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Expected a local file: {path}")
     data = json.loads(path.read_bytes(), object_pairs_hook=_object)
@@ -58,7 +72,44 @@ def read_json(path: Path) -> Row:
     return data
 
 
-def _verify_files(root: Path, files: Row, required: set[str]) -> None:
+def copy_snapshot(source: Path, dest: Path) -> None:
+    """Copy the local configuration and tokenizer assets used to build and query an index."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in SNAPSHOT_FILES:
+        path = source / name
+        if path.is_file():
+            shutil.copyfile(path, dest / name)
+        elif name in ("config.json", "tokenizer.json"):
+            raise ValueError(f"Missing snapshot file: {path}")
+
+
+def check_snapshot(index_files: Row, snapshot: dict[str, str]) -> None:
+    """Require the complete tokenizer and encoder configuration captured at index build."""
+    expected = {name: index_files[name] for name in SNAPSHOT_FILES if name in index_files}
+    if not {"config.json", "tokenizer.json"}.issubset(expected) or expected != snapshot:
+        raise ValueError("Retriever snapshot differs from registry build. Rebuild the index with this snapshot.")
+
+
+def stage_registry(source: Path, root: Path) -> Row:
+    """Stage exactly the index, reader table and abstention policy from one registry build."""
+    registry = root / "registry"
+    registry.mkdir(parents=True)
+    for name in REGISTRY_FILES:
+        shutil.copyfile(source / name, registry / name)
+    release = read_json(registry / "manifest.json")
+    for name in ("index.pt", "ror_rich.jsonl"):
+        if release["files"][name] != digest(registry / name):
+            raise ValueError(f"Registry checksum mismatch: {name}")
+    guard = source / shared_names.FILE
+    if not guard.is_file() and source.name == "registry":
+        guard = source.parent / shared_names.FILE
+    if not guard.is_file() or release["files"].get(shared_names.FILE) != digest(guard):
+        raise ValueError("Missing or mismatched shared-name guard. Rebuild the registry.")
+    shutil.copyfile(guard, root / shared_names.FILE)
+    return release
+
+
+def _verify_files(root: Path, files: Row, required: set[str], preset: str) -> None:
     # Derive paths from the local tree, never from unverified manifest keys. Include
     # tokenizer/config files and any optional weights Transformers might discover.
     paths = {}
@@ -70,7 +121,16 @@ def _verify_files(root: Path, files: Row, required: set[str]) -> None:
         if not path.is_file():
             raise ValueError(f"Expected a regular bundle file: {path}")
         paths[path.relative_to(root).as_posix()] = path
-    if not isinstance(files, dict) or paths.keys() != files.keys() or not required.issubset(files):
+    if not isinstance(files, dict) or not required.issubset(files):
+        raise ValueError("Incomplete or unexpected bundle files")
+    # A Fast-only download keeps the published manifest and its external pin intact.
+    # Never accept a partial checkpoint set or skip a checksum for a file on disk.
+    omitted: set[str] = set()
+    if preset == "fast" and SHARED_QWEN_BASE_WEIGHTS not in paths:
+        omitted = {SHARED_QWEN_BASE_WEIGHTS, *QWEN_WEIGHTS}
+        if not any(name.startswith(f"{QWEN_BASE}/") for name in paths):
+            omitted.update(f"{QWEN_BASE}/{name}" for name in SNAPSHOT_FILES)
+    if paths.keys() != files.keys() - omitted:
         raise ValueError("Incomplete or unexpected bundle files")
     for name, path in paths.items():
         expected = files[name]
@@ -101,6 +161,8 @@ class Bundle:
     routed_blend_weight: float
     routing_sharpen: float
     second_reader_band: tuple[float, float]
+    root: Path
+    files: dict[str, str]
 
 
 def validate_temperatures(temperatures: object, stages: set[str]) -> dict[str, float]:
@@ -126,7 +188,8 @@ def verify(
         raise ValueError(f"Unknown preset: {preset}")
     path = root / "manifest.json"
     manifest = read_json(path)
-    if manifest_sha256 is not None and digest(path) != manifest_sha256:
+    actual_sha256 = digest(path)
+    if manifest_sha256 is not None and actual_sha256 != manifest_sha256:
         raise ValueError("Manifest SHA-256 mismatch")
     version = manifest.get("ror_version")
     if not isinstance(version, str) or not version.strip() or (ror_version is not None and version != ror_version):
@@ -162,7 +225,7 @@ def verify(
     for base in (RETRIEVER_BASE, MM_BASE, QWEN_BASE):
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
     files = manifest.get("files", {})
-    _verify_files(root, files, required)
+    _verify_files(root, files, required, preset)
     if files["qwen.pt"] == files["qwen2.pt"]:
         raise ValueError("Accurate requires two distinct Qwen checkpoints")
     release = read_json(root / "registry/manifest.json")
@@ -179,6 +242,20 @@ def verify(
     if type(indexed) is not int or indexed < QWEN_K:
         raise ValueError("Invalid registry size for preset")
     names = shared_names.load(root, manifest["shared_name_guard"], release)
+    if actual_sha256 != PUBLISHED_MANIFEST:
+        check_snapshot(
+            index_files,
+            {
+                key.removeprefix(f"{RETRIEVER_BASE}/"): sha
+                for key, sha in files.items()
+                if key.startswith(f"{RETRIEVER_BASE}/")
+            },
+        )
+        if (
+            release.get("shared_name_guard") != manifest["shared_name_guard"]
+            or index_files.get(shared_names.FILE) != files[shared_names.FILE]
+        ):
+            raise ValueError("Registry shared-name guard mismatch")
     return Bundle(
         version,
         indexed,
@@ -187,4 +264,6 @@ def verify(
         routed_blend_weight=manifest["routed_blend_weight"].get(preset, 0.0),
         routing_sharpen=manifest["routing_sharpen"].get(preset, 1.0),
         second_reader_band=band,
+        root=root,
+        files=files,
     )

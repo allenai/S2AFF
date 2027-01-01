@@ -141,10 +141,8 @@ def build_from_dump(
     dump: Path,
     dump_sha256: str,
     companies: Path | None = None,
-    *,
-    amp: bool = True,
 ) -> Row:
-    """Build the shared-amp index. The refresh CLI's amp argument is retained for compatibility."""
+    """Build the shared-name index once from the same dump as the retrieval table."""
 
     import ijson
 
@@ -161,13 +159,6 @@ def build_from_dump(
         "company_main_sha256": digest(companies) if companies is not None else None,
         "keys": len(names),
     }
-
-
-def build(root: Path, bench: Path, release: Row) -> Row:
-    """Add a deterministic lookup to a staged bundle and return its manifest entry."""
-    dump = bench / "sources/ror" / f"{release['ror_version']}-ror-data.json"
-    companies = bench / "analysis/convention/company_main.tsv"
-    return build_from_dump(root, dump, release["dump_sha256"], companies)
 
 
 def load(root: Path, metadata: Row, release: Row) -> frozenset[str]:

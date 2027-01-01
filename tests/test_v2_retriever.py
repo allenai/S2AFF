@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -188,6 +188,24 @@ def test_limits_and_fp32():
         model.bfloat16().encode([[2]], 4)
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_vectors_never_reach_ranking(bad):
+    index = Index(encoder(), tokenizer(), list(map(str, range(32))), torch.eye(32))
+    invalid = torch.full((1, 32), bad)
+    with patch.object(index, "_queries", return_value=invalid), pytest.raises(ValueError, match="Nonfinite retrieval"):
+        index.search(["North"])
+    with (
+        patch.object(index, "_queries", side_effect=[torch.eye(32)[:1], invalid.expand(2, -1)]),
+        pytest.raises(ValueError, match="Nonfinite retrieval"),
+    ):
+        index.search(["North University City; South University City"])
+    index._packed = Mock()
+    index._packed.encode.return_value = invalid
+    with pytest.raises(ValueError, match="Nonfinite retrieval"):
+        index.search(["North"])
+    index._packed.ranked.assert_not_called()
+
+
 def test_cuda_graphs_cpu_retrieval_stays_eager():
     index = Index(encoder(), tokenizer(), list(map(str, range(32))), torch.eye(32))
     texts = ["North University City; South University City", "North"]
@@ -255,6 +273,8 @@ def test_graph_and_refresh_without_training(tmp_path, monkeypatch):
     index = Index.load(base, ckpt, out, "cpu")
     assert index.ids == list(table)
     assert index.successors == {old: active, "w": active}
+    assert index.standalone(old) == index.standalone("grid.1234.a") == [active]
+    assert index.standalone("grid.1234.a9") == []
     texts = ["South", f"{old} North", "West grid.1234.a9"]
     for rr in (False, True):
         predictions = index.search(texts, k=4, rr=rr)
@@ -273,6 +293,17 @@ def test_reject_duplicate_dump(tmp_path):
     with pytest.raises(ValueError, match="duplicate"):
         build([entry("a", "North")] * 2, {}, tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_grid_requires_one_distinct_resolved_target(tmp_path, reverse):
+    first, second, old = entry("a", "Alpha"), entry("b", "Beta"), entry("c", "Old", [("Successor", "a")], "withdrawn")
+    first["external_ids"] = [{"type": "grid", "all": ["grid.1234.a", "grid.2345.b"]}]
+    second["external_ids"] = [{"type": "grid", "all": ["grid.1234.a"]}]
+    old["external_ids"] = [{"type": "grid", "all": ["grid.2345.b"]}]
+    records = [first, second, old]
+    build(records[::-1] if reverse else records, {}, tmp_path)
+    assert json.loads((tmp_path / "grid.json").read_bytes()) == {"grid.2345.b": "a"}
 
 
 def test_withdrawn_status_required_for_unannotated_passages(tmp_path):

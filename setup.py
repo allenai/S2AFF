@@ -1,7 +1,12 @@
-"""Minimal setup.py for backwards compatibility with build systems that require it.
-All configuration is in pyproject.toml - this file just enables editable installs.
-"""
+"""Keep deleted modules from a prior build out of direct wheel builds."""
+
+import sys
+from tempfile import TemporaryDirectory
+
 from setuptools import setup
 
-# All configuration is in pyproject.toml
-setup()
+if "bdist_wheel" in sys.argv:
+    with TemporaryDirectory() as staging:
+        setup(options={"build": {"build_base": staging}})
+else:
+    setup()

@@ -97,7 +97,7 @@ def build(records: Iterable[Row], wiki: Mapping[str, list[str]], out: Path) -> d
     meta: dict[str, Row] = {}
     passages: list[Row] = []
     statuses: dict[str, Row] = {}
-    grid: dict[str, str] = {}
+    grid_ids: dict[str, set[str]] = {}
     for record in records:
         rid = record["id"]
         if not rid or rid in statuses:
@@ -106,7 +106,8 @@ def build(records: Iterable[Row], wiki: Mapping[str, list[str]], out: Path) -> d
         statuses[rid] = {"status": status}
         for external in record.get("external_ids", ()):
             if external["type"] == "grid":
-                grid.update(dict.fromkeys(external["all"], rid))
+                for code in external["all"]:
+                    grid_ids.setdefault(code.lower(), set()).add(rid)
         if status == "withdrawn":
             statuses[rid]["relationships"] = record.get("relationships", [])
             continue
@@ -120,6 +121,13 @@ def build(records: Iterable[Row], wiki: Mapping[str, list[str]], out: Path) -> d
     if not meta:
         raise ValueError("No usable ROR records")
     successors = _withdrawn_successors(statuses)
+    grid = {}
+    for code, ids in grid_ids.items():
+        targets = {successors.get(rid, rid) for rid in ids}
+        if len(targets) == 1:
+            target = targets.pop()
+            if target in meta:
+                grid[code] = target
     relations = (("parents", "children"), ("children", "parents"), ("related", "related"))
     for rid, row in meta.items():
         for kind, _ in relations:

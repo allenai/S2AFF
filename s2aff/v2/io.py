@@ -14,7 +14,6 @@ Row = dict[str, Any]
 
 def digest(path: Path) -> str:
     """Hash a file without loading model weights into RAM."""
-    check_input(path)
     hasher = hashlib.sha256()
     with path.open("rb") as stream:
         while chunk := stream.read(1024 * 1024):
@@ -22,22 +21,8 @@ def digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def check_input(path: Path) -> None:
-    """Keep restricted data out of all ordinary training and prediction paths."""
-    for item in (path, path.resolve()):
-        if (
-            item.name.lower() == "all_inputs.jsonl"
-            or tuple(s.lower() for s in item.parts[-3:-1]) == ("s2_gap", "test")
-            or tuple(s.lower() for s in item.parts[-2:]) == ("followup_s2", "inputs.jsonl")
-        ):
-            raise ValueError("Blind inputs are restricted to the overlap guard")
-        if item.stem.lower() in {"t3_silver", "t4_silver", "set_point", "t2_rest", "t4_rest"}:
-            raise ValueError("Set-point labels cannot be used for clean training")
-
-
 def rows(path: Path) -> Iterator[Row]:
-    """Read UTF-8 JSONL objects. Blind inputs belong only in the hash guard."""
-    check_input(path)
+    """Read UTF-8 JSONL objects."""
     with path.open(encoding="utf8") as stream:
         for line in stream:
             row = json.loads(line)

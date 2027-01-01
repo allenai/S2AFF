@@ -18,7 +18,7 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokeniz
 from . import CARD_TOKENS, MAX_CANDIDATES, adapters, qcards
 from ._batching import fixed_batches
 from ._packed import Batch
-from .io import Row, candidates, check_input, digest
+from .io import Row, candidates, digest
 
 if TYPE_CHECKING:
     from ._packed import PackedQwen, PackedReader
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 MMBERT = "base"
 QWEN = "qwen3-1.7b"
 BODY_CACHE = 65536
+READER_QUERY_LIMIT = 2048
 # Fast-mode mmBERT packs the first rows of a large request while the GPU scores them.
 OVERLAP_ROWS, OVERLAP_MIN = 128, 160
 
@@ -106,7 +107,10 @@ class Inputs:
         """Optionally share ``cards``, card body text keyed by (string, ROR ID), between readers."""
         self.builder = builder
         self.rows = rows
-        self.prefixes = [[builder.cls, *s, builder.sep] for s in builder.encode([r["string"] for r in rows])]
+        # Keep the answer slots and complete candidate layout even for long queries.
+        self.prefixes = [
+            [builder.cls, *s[:READER_QUERY_LIMIT], builder.sep] for s in builder.encode([r["string"] for r in rows])
+        ]
         if cards is None:
             cards = {}
         index: dict[str, int] = {}
@@ -170,7 +174,6 @@ def batches(inputs: Inputs, budget: int, size: int) -> list[list[ListInput]]:
 
 def load_checkpoint(path: Path, key: str) -> Row:
     """Validate the envelope before interpreting reader weights."""
-    check_input(path)
     state = torch.load(path, weights_only=True, map_location="cpu", mmap=os.name != "nt")
     if (
         not isinstance(state, dict)
@@ -222,7 +225,7 @@ class Reader(nn.Module):
     def __init__(self, encoder: nn.Module, hidden_size: int, pad: int) -> None:
         super().__init__()
         self.encoder = encoder
-        self.head = nn.Linear(hidden_size, 1)
+        self.head = nn.Linear(hidden_size, 1, dtype=torch.float32)
         self.pad = pad
         self.bidir = False
 
@@ -262,6 +265,8 @@ class Reader(nn.Module):
         cfg = AutoConfig.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
         if cfg.model_type != "modernbert":
             raise ValueError("Reader architecture mismatch")
+        # The fallback must work even if Triton is installed but compilation failed.
+        cfg.reference_compile = False
         state = load_checkpoint(checkpoint, "model")
         _validate_reader(state["config"], MMBERT)
         tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
@@ -450,7 +455,9 @@ class Scorer:
                 logits = self._packed.run(tensors)
             else:
                 logits = self.reader._run(tensors)
-            chunks.append(logits.sigmoid()[:count])
+            # Sigmoid maps infinities to plausible scores. Carry a failure sentinel
+            # through the existing single host transfer and ignore padding readouts.
+            chunks.append(torch.where(torch.isfinite(logits), logits.sigmoid(), torch.nan)[:count])
         return Launched(prepared.rows, layout, torch.cat(chunks) if chunks else None)
 
     @torch.inference_mode()

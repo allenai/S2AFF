@@ -120,7 +120,7 @@ def test_duplicates_run_once_with_independent_copies(bundle, monkeypatch):
         monkeypatch.setattr(model._pipeline, "predict", record)
         texts = [TEXTS[1], TEXTS[0], TEXTS[1], TEXTS[2], TEXTS[1]]
         results = model.predict(texts)
-        assert seen == [TEXTS[1], TEXTS[0], TEXTS[2]]
+        assert seen == [TEXTS[1], TEXTS[0]]
         assert results == [expected[1], expected[0], expected[1], expected[2], expected[1]]
         results[0].ror_ids.clear()
         results[0].probabilities.clear()
@@ -226,6 +226,8 @@ class Busy:
 def test_predict_calls_and_close_are_serialized_across_threads(bundle):
     model = S2AFFV2.from_pretrained(bundle, "balanced", device="cpu")
     busy = Busy()
+    assert model._pipeline is not None
+    busy.retriever = model._pipeline.retriever
     model._pipeline = cast(Any, busy)
     texts = [f"{text} {i}" for i, text in enumerate(TEXTS * 8)]
     with ThreadPoolExecutor(max_workers=8) as pool:

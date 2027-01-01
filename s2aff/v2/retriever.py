@@ -16,6 +16,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
+from . import _bundle
 from ._batching import fixed_batches
 from .io import Row, digest, rows, unique
 from .serving import _supports_bf16
@@ -35,6 +36,10 @@ LEAD = re.compile(r"^\(?\d{1,2}[.)]\s*")
 MIN_CHARS, MAX_SEGMENTS = 15, 12
 RR_FULL, RR_ROUNDS = 4, 2
 WRITTEN = re.compile(r"ror\.org/(0[a-z0-9]{6}\d{2})|grid\.\d{4,6}\.[0-9a-f]{1,2}", re.IGNORECASE)
+_STANDALONE = re.compile(
+    r"(?:(?:https?://)?ror\.org/)?(0[a-z0-9]{6}[0-9]{2})/?|(?:grid:\s*)?(grid\.[0-9]{4,6}\.[0-9a-f]{1,2})",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def segments(text: str) -> list[str]:
@@ -254,6 +259,13 @@ def registry_passages(path: Path) -> dict[str, Row]:
     return {rid: r for rid, r in cards.items() if rid in active}
 
 
+def _checked_queries(vectors: Tensor) -> Tensor:
+    """Reject a failed encoder batch before top-k can turn NaNs into plausible hits."""
+    if not torch.isfinite(vectors).all():
+        raise ValueError("Nonfinite retrieval query vectors")
+    return vectors
+
+
 class Index:
     """Exact search over an ordered registry, with optional query segmentation."""
 
@@ -283,6 +295,17 @@ class Index:
         self._fixed_shapes = self.matrix.is_cuda
         # Fast mode (see _packed.enable): prefix-cached queries and a bf16 scan.
         self._packed: PackedIndex | None = None
+
+    def standalone(self, text: str) -> list[str] | None:
+        """Resolve a whole identifier, abstain on unknown IDs, or defer ordinary text to scoring."""
+        match = _STANDALONE.fullmatch(text.strip())
+        if match is None:
+            return None
+        rid = "https://ror.org/" + match[1].lower() if match[1] else self.grid.get(match[2].lower())
+        if not rid:
+            return []
+        rid = self.successors.get(rid, rid)
+        return [rid] if rid in self.known else []
 
     def written(self, text: str) -> Iterator[str]:
         """Prioritize explicit identifiers in text order, resolving withdrawn successors."""
@@ -328,13 +351,43 @@ class Index:
     @classmethod
     def load(cls, base: Path, checkpoint: Path, directory: Path, device: str) -> Index:
         """Reject mismatched releases or checkpoint changes before searching."""
-        manifest = json.loads((directory / "manifest.json").read_bytes())
-        if manifest["files"]["index.pt"] != digest(directory / "index.pt"):
+        manifest = _bundle.read_json(directory / "manifest.json")
+        files = manifest["files"]
+        _bundle.check_snapshot(
+            files, {name: digest(base / name) for name in _bundle.SNAPSHOT_FILES if (base / name).is_file()}
+        )
+        if manifest["checkpoint_sha256"] != digest(checkpoint) or any(
+            files[name] != digest(directory / name) for name in ("index.pt", "ror_rich.jsonl")
+        ):
             raise ValueError("Index checksum mismatch")
+        return cls._load(base, checkpoint, directory, device, manifest["checkpoint_sha256"], files)
+
+    @classmethod
+    def from_bundle(cls, bundle: _bundle.Bundle, device: str) -> Index:
+        """Reuse the file digests checked by the enclosing immutable bundle loader."""
+        root = bundle.root
+        files = {k.removeprefix("registry/"): v for k, v in bundle.files.items() if k.startswith("registry/")}
+        return cls._load(
+            root / _bundle.RETRIEVER_BASE,
+            root / "retriever.pt",
+            root / "registry",
+            device,
+            bundle.files["retriever.pt"],
+            files,
+        )
+
+    @classmethod
+    def _load(
+        cls, base: Path, checkpoint: Path, directory: Path, device: str, checkpoint_sha: str, files: Row
+    ) -> Index:
         state = torch.load(directory / "index.pt", weights_only=True, mmap=os.name != "nt", map_location="cpu")
-        if state["checkpoint"] != digest(checkpoint) or state["rich"] != digest(directory / "ror_rich.jsonl"):
+        if state["checkpoint"] != checkpoint_sha or state["rich"] != files["ror_rich.jsonl"]:
             del state
             raise ValueError("Index checksum mismatch")
+        # The published 2.17 index retained just the last of two active records
+        # (TU Darmstadt and its library). Rebuilt indexes filter collisions at source.
+        if files["index.pt"] == "830ae18d3ada2e545cfd0f7df74f888dbc5010d58155413ed87c4ad9f6f5c192":
+            state["grid"].pop("grid.6546.1", None)
         model, tok = Retriever.load(base, checkpoint)
         return cls(
             model.to(device),
@@ -462,14 +515,14 @@ class Index:
             # Share the last partially filled fixed-shape bucket with segments.
             # Keep the full-query prefix and the flat segment order for merge_rr.
             combine = bool(flat) and self._fixed_shapes
-            encoded = self._queries([*batch, *flat] if combine else batch)
+            encoded = _checked_queries(self._queries([*batch, *flat] if combine else batch))
             queries = encoded[: len(batch)] if combine else encoded
             if batched and flat:
                 hits = self._round_robin(encoded, list(map(len, parts)), k, depth, head)
             else:
                 hits = self._top(queries, depth, head)
             if flat and not batched:
-                vecs = encoded[len(batch) :] if combine else self._queries(flat)
+                vecs = encoded[len(batch) :] if combine else _checked_queries(self._queries(flat))
                 offset = 0
                 for i, group in enumerate(parts):
                     if group:
@@ -488,7 +541,7 @@ class Index:
         for start in range(0, len(texts), 512):
             batch = texts[start : start + 512]
             parts = [segments(s) if rr else [] for s in batch]
-            vectors = packed.encode([*batch, *(s for group in parts for s in group)])
+            vectors = _checked_queries(packed.encode([*batch, *(s for group in parts for s in group)]))
             values, ranks = packed.ranked(vectors, depth)
             at = len(batch)
             for i, (text, group) in enumerate(zip(batch, parts, strict=True)):

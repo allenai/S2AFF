@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from ._packed import triton_errors
+from ._packed import PackedIndex, PackedReader, triton_errors
 
 if TYPE_CHECKING:
     from .reader import Scorer
@@ -145,7 +145,7 @@ def cuda_graphs(*stages: Index | Scorer) -> Generator[None, None, None]:
     with ExitStack() as stack:
         for stage in stages:
             packed = stage._packed
-            if packed is None or not hasattr(packed, "static"):
+            if not isinstance(packed, (PackedIndex, PackedReader)):
                 continue
             if packed.graph is not None:
                 raise RuntimeError("CUDA graphs already enabled on this stage")

@@ -56,8 +56,11 @@ def test_public_cpu_parity_and_calibration(bundle, preset):
             p = (1 / (1 + math.exp(-2)) + 1 / (1 + math.exp(1))) / 2
             expected = p**2 / (p**2 + (1 - p) ** 2)
         k = 8 if preset == "fast" else 12
-        for result in results:
+        for text, result in zip(texts, results, strict=True):
             assert isinstance(result, AffiliationResult)
+            if not text:
+                assert result == AffiliationResult([], [], preset, VERSION, False)
+                continue
             assert len(result.ror_ids) == len(set(result.ror_ids)) == k
             scores = [expected] * k
             if preset == "balanced":
@@ -92,6 +95,65 @@ def test_no_match_alignment_and_validation(bundle, monkeypatch):
         ]
 
 
+@pytest.mark.parametrize("preset", PRESETS)
+def test_standalone_identifiers_and_out_of_bounds_rows_skip_scoring(bundle, preset, monkeypatch):
+    from s2aff.v2.api import MAX_AFFILIATION_CHARS
+
+    rid = "https://ror.org/000000009"
+    with S2AFFV2.from_pretrained(bundle, preset, device="cpu") as model:
+        assert model._pipeline is not None
+        assert len(model.predict(f"{rid} North University").ror_ids) > 1
+        assert len(model.predict(f"{rid}; https://ror.org/000000003").ror_ids) > 1
+        monkeypatch.setattr(model._pipeline, "predict", lambda *a, **kw: pytest.fail("Unnecessary scoring"))
+        exact = AffiliationResult([rid], [1.0], preset, VERSION, False)
+        empty = AffiliationResult([], [], preset, VERSION, False)
+        texts = [rid, "  ROR.org/000000009/ ", "000000009", "GRID.1234.a", "GRID:grid.1234.a"]
+        misses = ["", "  \t\n", "grid.1234.a9", "https://ror.org/099999999", "a" * (MAX_AFFILIATION_CHARS + 1)]
+        assert model.predict(texts + misses + [rid]) == [exact] * len(texts) + [empty] * len(misses) + [exact]
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="CUDA bf16"
+            ),
+        ),
+    ],
+)
+def test_ambient_autocast_cannot_change_loading_or_predictions(bundle, preset, device):
+    with S2AFFV2.from_pretrained(bundle, preset, device=device) as plain:
+        expected = plain.predict(TEXTS)
+    with torch.autocast(device, dtype=torch.bfloat16), S2AFFV2.from_pretrained(bundle, preset, device=device) as model:
+        assert model.predict(TEXTS) == expected
+        assert torch.is_autocast_enabled(device)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16])
+def test_head_dtype_ignores_process_defaults(bundle, dtype):
+    before = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        with S2AFFV2.from_pretrained(bundle, "fast", device="cpu") as model:
+            assert model.predict(TEXTS[0]).probabilities == [0.5] * 8
+    finally:
+        torch.set_default_dtype(before)
+
+
+@pytest.mark.parametrize("bias", [float("inf"), float("-inf"), float("nan")])
+def test_nonfinite_logits_fail_before_they_can_become_links(bundle, bias):
+    with S2AFFV2.from_pretrained(bundle, "fast", device="cpu") as model:
+        assert model._pipeline is not None and isinstance(model._pipeline.fast, Scorer)
+        with torch.no_grad():
+            model._pipeline.fast.reader.head.bias.fill_(bias)
+        with pytest.raises(FloatingPointError, match="Nonfinite"):
+            model.predict("North")
+
+
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
@@ -118,7 +180,7 @@ def test_no_match_alignment_and_validation(bundle, monkeypatch):
 def test_metadata_checked_before_loading(bundle, tmp_path, monkeypatch, changes, message):
     root = shutil.copytree(bundle, tmp_path / "copy")
     write_manifest(root, **changes)
-    monkeypatch.setattr(Index, "load", lambda *a: pytest.fail("Loaded weights before validation"))
+    monkeypatch.setattr(Index, "from_bundle", lambda *a: pytest.fail("Loaded weights before validation"))
     with pytest.raises(ValueError, match=message):
         S2AFFV2.from_pretrained(root)
 
@@ -188,6 +250,48 @@ def test_complete_inventory_but_only_selected_readers_load(bundle, tmp_path, pre
 def test_retired_preset_rejected(bundle):
     with pytest.raises(ValueError, match="Unknown preset"):
         S2AFFV2.from_pretrained(bundle, cast(Any, "single_qwen"), device="cpu")
+
+
+def test_fast_subset_uses_original_pin_and_only_one_read_per_large_file(bundle, tmp_path, monkeypatch):
+    from collections import Counter
+
+    from s2aff.v2 import _bundle, retriever
+
+    # A training-era directory name must not influence ordinary inference.
+    root = shutil.copytree(bundle, tmp_path / "s2_gap/test", ignore=shutil.ignore_patterns("qwen*.pt", "Qwen3-4B-Base"))
+    pin = digest(bundle / "manifest.json")
+    visits = Counter()
+
+    def count(path):
+        visits[path.name] += 1
+        return digest(path)
+
+    monkeypatch.setattr(_bundle, "digest", count)
+    monkeypatch.setattr(retriever, "digest", count)
+    with S2AFFV2.from_pretrained(root, "fast", device="cpu", manifest_sha256=pin) as model:
+        assert model.predict("North").ror_ids
+    for name in ("retriever.pt", "mmbert.pt", "index.pt", "ror_rich.jsonl"):
+        assert visits[name] == 1
+    for preset in ("balanced", "accurate"):
+        with pytest.raises(ValueError, match="bundle files"):
+            S2AFFV2.from_pretrained(root, preset, device="cpu", manifest_sha256=pin)
+    shutil.copyfile(bundle / "qwen.pt", root / "qwen.pt")
+    with pytest.raises(ValueError, match="bundle files"):
+        S2AFFV2.from_pretrained(root, "fast", device="cpu")
+    (root / "qwen.pt").unlink()
+    (root / "retriever.pt").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="SHA-256"):
+        S2AFFV2.from_pretrained(root, "fast", device="cpu")
+
+
+@pytest.mark.parametrize("name", ["config.json", "tokenizer.json", "tokenizer_config.json"])
+def test_registry_binding_survives_rehash_of_bundle(bundle, tmp_path, name):
+    root = shutil.copytree(bundle, tmp_path / "copy")
+    with (root / "models/specter3-base" / name).open("ab") as file:
+        file.write(b" ")
+    write_manifest(root)
+    with pytest.raises(ValueError, match="snapshot"):
+        S2AFFV2.from_pretrained(root, "fast", device="cpu")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")
@@ -266,7 +370,7 @@ def test_invalid_shared_checkpoint_is_rejected(bundle, tmp_path, change):
 
 
 def test_reader_boundaries_and_permutation_invariance(bundle):
-    from s2aff.v2.reader import Inputs
+    from s2aff.v2.reader import READER_QUERY_LIMIT, Inputs
 
     with S2AFFV2.from_pretrained(bundle, "accurate", device="cpu") as model:
         pipe = model._pipeline
@@ -281,6 +385,11 @@ def test_reader_boundaries_and_permutation_invariance(bundle):
             row = Inputs(builder, [{"string": TEXTS[0], "candidates": lists[0]}]).pack(0)
             assert len(row.ends) == k and row.ends[-1] == len(row.tokens) - 1
             assert all(row.tokens[j] == builder.sep for j in row.ends)
+            prefix = "North " * READER_QUERY_LIMIT
+            over = Inputs(builder, [{"string": prefix + "South " * 20_000, "candidates": lists[0]}])
+            assert len(over.prefixes[0]) == READER_QUERY_LIMIT + 2
+            packed = over.pack(0)
+            assert len(packed.ends) == k and packed.ends[-1] == len(packed.tokens) - 1
             if scorer is pipe.qwen[1]:
                 slots = [t for mark in builder.marks[:k] for t in (*mark, builder.sep)]
                 assert row.tokens[-len(slots) :] == slots

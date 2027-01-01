@@ -4,7 +4,7 @@ S2AFF turns a free-text affiliation into [Research Organization Registry](https:
 
 ## Neural quickstart
 
-From a fresh checkout, install the `v2` extra and download the v2.1.0 release with the AWS CLI. Use a fresh directory with room for 11.91 GiB of artifacts. The weights are separate from the Python package. Rust is optional.
+From a fresh checkout, install the `v2` extra and download the v2.1.0 release with the AWS CLI. Allow 11.91 GiB for all three presets or 4.04 GiB for Fast alone. Rust is optional.
 
 ```bash
 uv venv --python 3.11
@@ -14,7 +14,7 @@ AWS_REGION=us-west-2 aws s3 sync --no-sign-request \
   s3://ai2-s2-research-public/s2aff-release/v2.1.0/ ./v2.1.0/
 ```
 
-Load one model per service and reuse it. After the download, inference runs locally. The loader checks the pinned manifest, every file digest, the registry version and the model settings.
+For **Fast only**, add `--exclude 'bundle/qwen*.pt' --exclude 'bundle/models/Qwen3-4B-Base/*'` to the sync command above and use `preset="fast"` below. Both downloads use the same manifest pin. Load once per service. Inference runs locally after the loader checks the inventory, digests and model settings.
 
 ```python
 from s2aff import S2AFFV2
@@ -47,7 +47,7 @@ Start with **Balanced** for 457.9 affiliations/s and 97.590% weighted Exact on t
 | OpenAlex v3 | 67.1 | 86.868 | 92.487 | 85.081 | 85.175 | 77.736 |
 | S2AFF v0.300 | 128.4 | 74.921 | 83.414 | 71.282 | 72.550 | 58.072 |
 
-Quality scores are percentages. Exact requires a complete allowed set of ROR IDs. The weighted columns cover the 11,963-row unseen holdout. Pooled Exact covers 28,916 retained v4 rows after moving 84 shared-name cases to validation. Throughput includes tokenization through postprocessing. Timings use eight warm batches of 512 on an L40S. Qwen uses native FP8. The v0.300 baseline uses optimized Rust and GPU inference. See [test results and Pareto plots](docs/V2_TEST_REPORT.md) and [latency, memory and parity](docs/V2_PERFORMANCE.md).
+These measurements cover the original v2.1.0 release, before the standalone-ID and input-limit fixes. Quality scores are percentages. Exact requires a complete allowed set of ROR IDs. The weighted columns cover the 11,963-row unseen holdout. Pooled Exact covers 28,916 retained v4 rows after moving 84 shared-name cases to validation. Throughput includes tokenization through postprocessing. Timings use eight warm batches of 512 on an L40S. Qwen uses native FP8. The v0.300 baseline uses optimized Rust and GPU inference. See [test results and Pareto plots](docs/V2_TEST_REPORT.md) and [latency, memory and parity](docs/V2_PERFORMANCE.md).
 
 The 200,000-row follow-up estimates 97.649% Exact for Accurate from 10,522 labeled rows. Excluding 337 rows for paper disjointness gives 97.644%. Training and evaluation data are under `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
 
@@ -55,9 +55,11 @@ The 200,000-row follow-up estimates 97.649% Exact for Accurate from 10,522 label
 
 Keep using `S2AFF` and the original TIMO predictor for the legacy contract. To migrate, pass a string or list of strings to `S2AFFV2.predict`. Store the returned `ror_version` alongside the IDs. Iterate over aligned `ror_ids` and `probabilities` to preserve multiple affiliations. Both arrays are empty on abstention. The first ID reflects retrieval order and can have a lower probability than a later match. The [v2 TIMO adapter and schema guide](docs/V2_SERVING.md#opt-in-timo-adapter) show the field changes.
 
+A standalone ROR URL, ROR code or GRID ID resolves directly when the registry supplies one target. IDs embedded in text still participate in scoring. Bare names shared by unrelated organizations can abstain. For example, `MIT` abstains in the published registry and `MIT, Cambridge, MA` supplies location context. See [input handling](docs/V2_SERVING.md#input-handling).
+
 ### Updating ROR for v2
 
-To refresh the registry, use [`python update_ror.py v2`](docs/V2_PIPELINE.md#registry-refresh) with the versioned ROR dump, Wikidata aliases and certified retriever. Write the new registry to a fresh directory. [Export a new bundle](docs/V2_SERVING.md#local-bundle) to rebuild the shared-name lookup and checksums, rerun parity checks, and pin the new manifest and ROR version together. Keep the downloaded release intact.
+Use [`python -m s2aff.v2.refresh --bundle`](docs/V2_PIPELINE.md#registry-refresh) with the downloaded bundle and a versioned ROR dump. It creates a new directory with the same model weights. Pass its manifest pin and `ror_version` when loading. The version argument checks the local registry. It never downloads one.
 
 [v2.1.0 Pareto plots](docs/V2_TEST_REPORT.md) · [Model and data attribution](NOTICE) · [Registry refresh and verification](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
 

@@ -13,16 +13,19 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from . import _bundle, adapters, qcards, shared_names
-from .cascade import QWEN_K, Prediction, Scores, average
-from .io import Row, check_input, digest, rows, unique
-from .reader import QWEN, Builder, Reader, Scorer, load_adapter, load_checkpoint
+from . import _bundle, adapters, qcards
+from .cascade import FAST_K, QWEN_K, Prediction, Scores, average, blend_routed, is_uncertain, needs_second
+from .io import Row, digest, rows, unique
+from .reader import QWEN, Builder, Reader, Scorer, load_adapter, load_checkpoint, load_scorer
 from .retriever import Index
 
 
 def inputs(bench: Path) -> list[Row]:
     """Keep only IDs and strings from the complete development suite."""
-    data = [{"id": row["id"], "string": row["string"]} for row in rows(bench / "v2/data/t2_dev.jsonl")]
+    path = bench / "v2/data/t2_dev.jsonl"
+    if not path.is_file():
+        path = bench / "dev/t2_dev.jsonl"
+    data = [{"id": row["id"], "string": row["string"]} for row in rows(path)]
     if len(unique(data)) != 3278 or any(not isinstance(r["string"], str) for r in data):
         raise ValueError("Incomplete t2_dev inputs")
     return data
@@ -89,20 +92,7 @@ def merge_parity(before: list[Prediction], after: list[Prediction]) -> Row:
     }
 
 
-_SNAPSHOT_FILES = (
-    "config.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "special_tokens_map.json",
-    "added_tokens.json",
-    "vocab.json",
-    "vocab.txt",
-    "merges.txt",
-)
-
-
 def _copy(source: Path, target: Path) -> None:
-    check_input(source)
     if not source.is_file():
         raise ValueError(f"Missing artifact: {source}")
     shutil.copyfile(source, target)
@@ -113,13 +103,7 @@ def _snapshot(models: Path, root: Path, name: str) -> None:
     source = (models / dirname).resolve()
     if not source.is_relative_to(models.resolve()):
         raise ValueError(f"Model source escapes models root: {name}")
-    dest = (root / name).resolve()
-    if not dest.is_relative_to(root.resolve()):
-        raise ValueError(f"Model destination escapes staging root: {name}")
-    dest.mkdir(parents=True)
-    for filename in _SNAPSHOT_FILES:
-        if filename in ("config.json", "tokenizer.json") or (source / filename).is_file():
-            _copy(source / filename, dest / filename)
+    _bundle.copy_snapshot(source, root / name)
 
 
 def _check_source(config: Row, path: Path, base: Path) -> None:
@@ -207,7 +191,26 @@ def _export_shared_adapter(base: Path, checkpoint: Path, dest: Path, *, bidir: b
         torch.save({"config": plain, "adapter": compact}, stream)
 
 
-def _readers_shared(args: argparse.Namespace, root: Path, table: qcards.Table, data: list[Row]) -> Row:
+def _decisions(preset: str, fast: list[Prediction], readers: list[list[Prediction]]) -> list[tuple[bool, list[str]]]:
+    """Replay the preset on aligned scores and retain second-reader calls as well as final IDs."""
+    routing: Row = _bundle.ROUTING
+    band = tuple(routing["second_reader_band"])
+    weight = routing["routed_blend_weight"][preset]
+    sharpen = routing["routing_sharpen"][preset]
+    decisions = []
+    for mm, first, *rest in zip(fast, *readers, strict=True):
+        if not is_uncertain(mm, sharpen):
+            decisions.append((False, mm.answer))
+            continue
+        second = preset == "accurate" and needs_second(first, band)
+        prediction = average((first, rest[0])) if second else first
+        decisions.append((second, blend_routed(prediction, mm, weight).answer))
+    return decisions
+
+
+def _readers_shared(
+    args: argparse.Namespace, root: Path, table: qcards.Table, data: list[Row], fast: list[Prediction]
+) -> Row:
     """Verify the exported adapters and their mean against independently merged fp16 readers."""
     hashes = [digest(p) for p in args.qwen]
     if len(set(hashes)) != len(hashes):
@@ -247,36 +250,49 @@ def _readers_shared(args: argparse.Namespace, root: Path, table: qcards.Table, d
         [average(rows) for rows in zip(*originals, strict=True)],
         [average(rows) for rows in zip(*shared_preds, strict=True)],
     )
+    if _decisions("accurate", fast, originals) != _decisions("accurate", fast, shared_preds):
+        raise ValueError("Accurate routing or answers changed after export")
+
+    # Release the shared pair before loading the single-adapter model. Balanced
+    # merges into a reduced-precision backbone and has different rounding.
+    del pairs, reader, scorer
+    [(reader, builder)] = Reader.load_shared(root / qbase, base_dest, table, adapter_dests[:1], args.device, fp16=True)
+    merged = list(predict(Scorer(reader, builder, args.device, fp16=True, budget=1024, size=8), data))
+    _require_parity("Balanced (merged)", originals[0], merged)
+    if _decisions("balanced", fast, originals[:1]) != _decisions("balanced", fast, [merged]):
+        raise ValueError("Balanced answers changed after blending")
     return checks
+
+
+def _check_model(path: Path, base: Path) -> None:
+    state = load_checkpoint(path, "model")
+    _check_source(state["config"], path, base)
+    for key, weight in state["model"].items():
+        if not torch.isfinite(weight).all().item():
+            raise ValueError(f"Nonfinite weights in {path.name}: {key}")
 
 
 def _stage(args: argparse.Namespace, root: Path) -> Row:
     temperatures = _bundle.validate_temperatures(_bundle.read_json(args.temperatures), {"mmbert", "qwen", "qwen_pair"})
     registry = root / "registry"
-    registry.mkdir(parents=True)
-    for filename in ("manifest.json", "index.pt", "ror_rich.jsonl"):
-        _copy(args.release / filename, registry / filename)
-    release = _bundle.read_json(registry / "manifest.json")
+    release = _bundle.stage_registry(args.release, root)
     if release["checkpoint_sha256"] != args.retriever_sha256:
         raise ValueError("Registry does not match the certified retriever SHA-256")
-    guard = shared_names.build(root, args.bench, release)
-    for filename in ("index.pt", "ror_rich.jsonl"):
-        if release["files"][filename] != digest(registry / filename):
-            raise ValueError(f"Registry checksum mismatch: {filename}")
     retriever = root / "retriever.pt"
     _copy(args.retriever, retriever)
     if digest(retriever) != args.retriever_sha256:
         raise ValueError("Certified retriever SHA-256 mismatch")
     for name in (_bundle.RETRIEVER_BASE, _bundle.MM_BASE, _bundle.QWEN_BASE):
         _snapshot(args.models, root, name)
-    _check_source(load_checkpoint(retriever, "model")["config"], retriever, root / _bundle.RETRIEVER_BASE)
+    _check_model(retriever, root / _bundle.RETRIEVER_BASE)
     mm = root / "mmbert.pt"
     _copy(args.mm, mm)
-    _check_source(load_checkpoint(mm, "model")["config"], mm, root / _bundle.MM_BASE)
+    _check_model(mm, root / _bundle.MM_BASE)
     table = qcards.Table(registry / "ror_rich.jsonl")
-    Reader.load(root / _bundle.MM_BASE, table, mm)
     data = _sample(root, args.bench, table, args.device, release["indexed"])
-    checks = _readers_shared(args, root, table, data)
+    fast_data = [r | {"candidates": r["candidates"][:FAST_K]} for r in data]
+    fast = list(predict(load_scorer(root / _bundle.MM_BASE, table, mm, args.device), fast_data))
+    checks = _readers_shared(args, root, table, data, fast)
     verification = {
         "suite": "t2_dev",
         "seed": 0,
@@ -293,7 +309,7 @@ def _stage(args: argparse.Namespace, root: Path) -> Row:
         **_bundle.LOCKED,
         **_bundle.ROUTING,
         "ror_version": release["ror_version"],
-        "shared_name_guard": guard,
+        "shared_name_guard": release["shared_name_guard"],
         "temperatures": temperatures,
         "verification": verification,
         "files": {p.relative_to(root).as_posix(): digest(p) for p in sorted(root.rglob("*")) if p.is_file()},
@@ -311,7 +327,6 @@ def run(args: argparse.Namespace) -> Row:
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable for fp16 merge verification")
     out: Path = args.out
-    check_input(out / "manifest.json")
     if out.exists() or out.is_symlink():
         raise FileExistsError(f"Use a new bundle directory: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -334,7 +349,7 @@ def main() -> None:
     )
     parser.add_argument("--temperatures", type=Path, required=True, help="JSON object of final-stage temperatures")
     parser.add_argument(
-        "--bench", type=Path, required=True, help="Benchmark root with t2_dev, the source ROR dump and company_main.tsv"
+        "--bench", type=Path, required=True, help="Development inputs under v2/data/ or the public dev/ directory"
     )
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda", help="Device for the mandatory fp16 check")
     parser.add_argument("--out", type=Path, required=True, help="New local bundle directory")

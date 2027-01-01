@@ -19,7 +19,11 @@ MAX_ROUTED_BLEND_WEIGHT = 0.5
 
 def validate_routed_blend_weight(weight: object) -> float:
     """Require a finite routed mmBERT logit blend weight in ``[0.0, MAX_ROUTED_BLEND_WEIGHT]``."""
-    if type(weight) not in (int, float) or not math.isfinite(weight) or not (0.0 <= weight <= MAX_ROUTED_BLEND_WEIGHT):
+    if (
+        (type(weight) is not int and type(weight) is not float)
+        or not math.isfinite(weight)
+        or not (0.0 <= weight <= MAX_ROUTED_BLEND_WEIGHT)
+    ):
         raise ValueError(
             f"Invalid routed_blend_weight: {weight!r} (expected finite float in [0.0, {MAX_ROUTED_BLEND_WEIGHT}])"
         )
@@ -28,7 +32,11 @@ def validate_routed_blend_weight(weight: object) -> float:
 
 def validate_routing_sharpen(sharpen: object) -> float:
     """Require a finite routing-only mmBERT logit sharpening factor in ``[0.5, 2.5]``."""
-    if type(sharpen) not in (int, float) or not math.isfinite(sharpen) or not (0.5 <= sharpen <= 2.5):
+    if (
+        (type(sharpen) is not int and type(sharpen) is not float)
+        or not math.isfinite(sharpen)
+        or not (0.5 <= sharpen <= 2.5)
+    ):
         raise ValueError(f"Invalid routing_sharpen: {sharpen!r} (expected finite float in [0.5, 2.5])")
     return float(sharpen)
 
@@ -50,6 +58,8 @@ def validate_second_reader_band(band: object) -> tuple[float, float]:
 
 class Search(Protocol):
     def search(self, texts: Sequence[str], k: int, *, rr: bool) -> list[list[str]]: ...
+
+    def standalone(self, text: str) -> list[str] | None: ...
 
 
 Cards = dict[tuple[str, str], str]
@@ -127,6 +137,12 @@ def is_uncertain(pred: Prediction, routing_sharpen: float = 1.0) -> bool:
     return any(LOW < _sigmoid(routing_sharpen * _logit(p)) < HIGH for p in pred.probabilities)
 
 
+def needs_second(pred: Prediction, band: tuple[float, float]) -> bool:
+    """Apply Accurate's open uncertainty interval to the first Qwen reader."""
+    lo, hi = band
+    return any(lo < p < hi for p in pred.probabilities)
+
+
 class Cascade:
     """Run exactly the readers needed by the selected preset on each batch."""
 
@@ -198,8 +214,7 @@ class Cascade:
 
         first = score(self.qwen[0], selected)
         if self.preset == "accurate":
-            lo, hi = self.second_reader_band
-            uncertain = [i for i, item in first.items() if any(lo < p < hi for p in item.probabilities)]
+            uncertain = [i for i, item in first.items() if needs_second(item, self.second_reader_band)]
             if uncertain:
                 for i, second in score(self.qwen[1], uncertain).items():
                     first[i] = average((first[i], second), routed=True)
