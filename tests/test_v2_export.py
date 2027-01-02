@@ -198,12 +198,14 @@ def test_reject_nonfinite_mmbert_weights(options, tmp_path, value):
 
 
 def test_export_rejects_randomly_initialized_qwen_projection(options, tmp_path):
-    options.models = shutil.copytree(options.models, tmp_path / "models")
-    path = options.models / "Qwen3-4B-Base/model.safetensors"
-    state = load_file(path)
+    # Safetensors may keep the source memory-mapped on Windows. Write a distinct file.
+    weights = "Qwen3-4B-Base/model.safetensors"
+    state = load_file(options.models / weights)
     del state["layers.0.self_attn.q_proj.weight"]
-    path.unlink()
-    save_file(state, path, metadata={"format": "pt"})
+    options.models = shutil.copytree(
+        options.models, tmp_path / "models", ignore=shutil.ignore_patterns("*.safetensors")
+    )
+    save_file(state, options.models / weights, metadata={"format": "pt"})
     with pytest.raises(ValueError, match=r"Qwen.*q_proj"):
         export.run(options)
     assert not options.out.exists()
