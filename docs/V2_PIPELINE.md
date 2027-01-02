@@ -18,7 +18,7 @@ The fixtures exercise all three presets, verify the bundle inventory, refresh RO
 
 ## Registry refresh
 
-Set `DUMP` to a ROR v2 JSON file named `v2.<minor>-YYYY-MM-DD-ror-data.json`. Use the original filename because it supplies the version. From the quickstart directory, run
+Set `DUMP` to a ROR v2 JSON file named `v2.<minor>-YYYY-MM-DD-ror-data.json`. Use the original filename because it supplies the version. The following command builds from ROR alone. See [release supplements](#release-supplements) before deploying a refreshed registry.
 
 ```bash
 python -m s2aff.v2.refresh --bundle ./v2.1.0/bundle \
@@ -28,14 +28,26 @@ python -m s2aff.v2.refresh --bundle ./v2.1.0/bundle \
 
 The command verifies the input, re-embeds the registry, rebuilds the shared-name list and prints the new manifest SHA-256 and ROR version. Load `./updated/bundle` with both values. Use an unused destination outside the source directory. A Fast-only source produces a Fast-only copy. The command does not upload anything or reuse the previous development sample as evidence for the new registry.
 
-- Add `--device cuda` to build the index on a GPU. The default is CPU.
+- Add `--device cuda` to build the index on a GPU. The CPU default uses FP32. Supported CUDA devices use BF16 autocast with FP32 weights. The manifest's `fp32+bf16` identifies this runtime policy. It does not certify the device that built the index.
 - By default the new directory owns independent copies of the weights. On one filesystem, `--link-weights` shares the immutable checkpoint files using hard links. An in-place edit would affect both copies.
-- Optional `--wikidata` takes a JSONL alias file with `ror_id` and `names`. Optional `--company-main` takes a tab-separated mapping from normalized company family to main ROR ID. Omitted supplements can change retrieval and abstentions. Use the pinned supplements to reproduce a release.
 - Keep the attribution files alongside the new bundle. Recheck predictions before deploying it. The [published evaluation](V2_TEST_REPORT.md) covers ROR `v2.17-2026-12-14`.
+
+### Release supplements
+
+The two source files below are separate from the serving bundle. They are currently available to maintainers in the benchmark workspace. A refresh without them is supported. The command warns if a supplement recorded in the source manifest is missing or has a different hash.
+
+| Option | Input used for v2.1.0 | SHA-256 |
+| --- | --- | --- |
+| `--wikidata` | `dev/aliases/wikidata_names.jsonl`, with `ror_id` and `names` | `91d4041d6e04ccd717e9974425535315d6baee8fa059572bce1bf522bdcd0c97` |
+| `--company-main` | `analysis/convention/company_main.tsv`, normalized company family and main ROR ID in the first two columns | `2c8f872ae20663ee8f48b52ecc4b14315661c416245ea95fe78b6dd25d59b803` |
+
+On the original ROR v2.17 dump, omitting the aliases changes 76,629 of 152,391 reader records and 76,605 retrieval passages. Omitting company mappings adds four shared-name abstentions, including `Janssen Pharmaceutica`. These counts describe changes to the registry. The effect on prediction accuracy has not been measured.
 
 ## Standalone registry for a model export
 
-Maintainers can use a local snapshot and the certified fp32 retriever checkpoint to build just the registry. Set `M` to the model directory and `RETR` to the checkpoint. Supply the same optional supplements at this step.
+After refreshing a bundle, maintainers can pass its `bundle/registry` directory to the exporter as `--release`. The original v2.1.0 bundle predates registry-level tokenizer and shared-name checksums and needs a refresh first.
+
+To build just the registry, set `M` to the model directory and `RETR` to the certified fp32 retriever checkpoint. Supply the same optional supplements at this step.
 
 ```bash
 python -m s2aff.v2.refresh --dump "$DUMP" \

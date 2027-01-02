@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import shutil
 from datetime import date
@@ -12,6 +13,8 @@ from tempfile import TemporaryDirectory
 
 from . import _bundle, shared_names
 from .io import Row, digest
+
+_LOG = logging.getLogger(__name__)
 
 
 def _version(dump: Path) -> str:
@@ -78,6 +81,24 @@ def refresh_bundle(args: argparse.Namespace) -> Row:
         raise ValueError("Output must be outside the immutable source bundle")
     _version(args.dump)
     bundle = _bundle.verify(source, "fast", manifest_sha256=args.manifest_sha256, ror_version=None)
+    previous = _bundle.read_json(source / "registry/manifest.json")
+    for flag, supplied, expected, effect in (
+        ("--wikidata", args.wikidata, previous.get("wikidata_sha256"), "retrieval passages and reader aliases"),
+        (
+            "--company-main",
+            args.company_main,
+            bundle.manifest["shared_name_guard"].get("company_main_sha256"),
+            "shared-name abstention",
+        ),
+    ):
+        if expected and (supplied is None or digest(supplied) != expected):
+            _LOG.warning(
+                "%s is %s. The source used SHA-256 %s. This may change %s.",
+                flag,
+                "omitted" if supplied is None else "different from the source",
+                expected,
+                effect,
+            )
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:
         registry = Path(tmp) / "release"
@@ -93,13 +114,12 @@ def refresh_bundle(args: argparse.Namespace) -> Row:
         root = Path(tmp) / "bundle"
         root.mkdir()
         # A Fast-only source retains the original pins for omitted Qwen files.
-        files = bundle.files.copy()
-        for name in files:
+        manifest = bundle.manifest.copy()
+        files = manifest["files"].copy()
+        for name in bundle.files:
             if name.startswith("registry/") or name == shared_names.FILE:
                 continue
             src = source / name
-            if not src.is_file():
-                continue
             target = root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             if args.link_weights and src.suffix == ".pt":
@@ -109,7 +129,6 @@ def refresh_bundle(args: argparse.Namespace) -> Row:
         _bundle.stage_registry(registry, root)
         for name in [shared_names.FILE, *(f"registry/{name}" for name in _bundle.REGISTRY_FILES)]:
             files[name] = digest(root / name)
-        manifest = _bundle.read_json(source / "manifest.json")
         # The source's parity sample used its old registry and cannot certify new candidates.
         manifest.pop("verification", None)
         manifest.update(files=files, ror_version=release["ror_version"], shared_name_guard=release["shared_name_guard"])

@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import update_ror
 from s2aff.v2 import adapters
 from s2aff.v2.io import digest
 from s2aff.v2.reader import MMBERT, QWEN, Reader
+from s2aff.v2.refresh import rebuild_v2
 from s2aff.v2.retriever import Retriever
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -83,7 +83,7 @@ def build_bundle(work: Path) -> Path:
     snapshot(retriever, QWEN)
     snapshot(models / "mmBERT-base", MMBERT)
     snapshot(models / "Qwen3-4B-Base", QWEN)
-    model, _ = Retriever.load(retriever)
+    model = Retriever(Qwen3Model.from_pretrained(retriever), pad=0)
     config = {
         "base": "specter3-base",
         "query_limit": 512,
@@ -110,7 +110,7 @@ def build_bundle(work: Path) -> Path:
     records[9]["external_ids"] = [{"type": "grid", "all": ["grid.1234.a"]}]
     dump.write_text(json.dumps(records), encoding="utf8")
     release = work / "release"
-    update_ror.rebuild_v2(dump, retriever, root / "retriever.pt", release)
+    rebuild_v2(dump, retriever, root / "retriever.pt", release)
     (root / "registry").mkdir()
     for name in ("manifest.json", "index.pt", "ror_rich.jsonl"):
         shutil.copyfile(release / name, root / "registry" / name)

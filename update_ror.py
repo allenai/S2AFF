@@ -21,12 +21,11 @@ ZIP_SUFFIX = "-ror-data.zip"
 JSON_SUFFIX = "-ror-data.json"
 TIMEOUT = 60
 
-_VERSION_RE = re.compile(r"^v(?P<major>\d+)\.(?P<minor>\d+)-(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})$")
 _ROR_VERSION_RE = re.compile(r"^v(?P<major>\d+)\.(?P<minor>\d+)-(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})$")
 
 
 # NOTE: The following functions are duplicated from s2aff/util/s3.py
-# This is intentional - update_ror.py runs independently of s2aff.
+# The legacy no-argument publisher runs without importing the s2aff package.
 # If you modify these functions, also update s2aff/util/s3.py
 
 
@@ -86,26 +85,13 @@ def get_ror_version():
     return most_recent_file["Key"].split("/")[-1].split(suffix)[0]
 
 
-def _parse_version(version: str):
-    match = _VERSION_RE.match(version)
-    if not match:
-        return None
-    return (
-        int(match.group("year")),
-        int(match.group("month")),
-        int(match.group("day")),
-        int(match.group("major")),
-        int(match.group("minor")),
-    )
-
-
 def _select_zenodo_file(files):
     candidates = []
     for entry in files:
         key = entry.get("key", "")
         if key.endswith(ZIP_SUFFIX):
             version = key[: -len(ZIP_SUFFIX)]
-            candidates.append((_parse_version(version), entry))
+            candidates.append((_parse_ror_version(version), entry))
     if not candidates:
         raise RuntimeError("Zenodo record did not include a *-ror-data.zip file.")
     parsed = [c for c in candidates if c[0] is not None]
@@ -123,7 +109,7 @@ def _select_json_member(members):
         parsed = []
         for name in preferred:
             version = Path(name).name[: -len(JSON_SUFFIX)]
-            parsed_version = _parse_version(version)
+            parsed_version = _parse_ror_version(version)
             if parsed_version:
                 parsed.append((parsed_version, name))
         if parsed:
@@ -209,13 +195,6 @@ def _publish_latest():
         },
     )
     print("Upload complete.")
-
-
-def rebuild_v2(dump: Path, base: Path, checkpoint: Path, out: Path, **kwargs: Any) -> dict[str, Any]:
-    """Build a standalone registry using the installed local refresh code."""
-    from s2aff.v2.refresh import rebuild_v2 as rebuild
-
-    return rebuild(dump, base, checkpoint, out, **kwargs)
 
 
 def main(argv: list[str] | None = None) -> None:

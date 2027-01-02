@@ -88,7 +88,7 @@ def test_no_match_alignment_and_validation(bundle, monkeypatch):
             Prediction(["c", "d", "e", "f"], [0.75, 0.49, 0.5, 1], routed=True),
         ]
         assert model._pipeline is not None
-        monkeypatch.setattr(model._pipeline, "predict", lambda texts: [values[int(t)] for t in texts])
+        monkeypatch.setattr(model._pipeline, "predict", lambda texts, **kwargs: [values[int(t)] for t in texts])
         assert model.predict(["0", "1"]) == [
             AffiliationResult([], [], "balanced", VERSION, False),
             AffiliationResult(["c", "e", "f"], [1 / (1 + math.sqrt(1 / 3)), 0.5, 1], "balanced", VERSION, True),
@@ -207,7 +207,7 @@ def test_bundle_inventory_release_and_identity(bundle, tmp_path):
         S2AFFV2.from_pretrained(bundle, ror_version="wrong")
     root = shutil.copytree(bundle, tmp_path / "copy")
     (root / "models/mmBERT-base/unverified.bin").write_bytes(b"extra")
-    with pytest.raises(ValueError, match="bundle files"):
+    with pytest.raises(ValueError, match="bundle files.*unexpected models/mmBERT-base/unverified.bin"):
         S2AFFV2.from_pretrained(root)
     shutil.copyfile(root / "qwen.pt", root / "qwen2.pt")
     write_manifest(root)
@@ -273,12 +273,18 @@ def test_fast_subset_uses_original_pin_and_only_one_read_per_large_file(bundle, 
     for name in ("retriever.pt", "mmbert.pt", "index.pt", "ror_rich.jsonl"):
         assert visits[name] == 1
     for preset in ("balanced", "accurate"):
-        with pytest.raises(ValueError, match="bundle files"):
+        with pytest.raises(ValueError, match='missing .*qwen_base.pt.*preset="fast"'):
             S2AFFV2.from_pretrained(root, preset, device="cpu", manifest_sha256=pin)
     shutil.copyfile(bundle / "qwen.pt", root / "qwen.pt")
     with pytest.raises(ValueError, match="bundle files"):
         S2AFFV2.from_pretrained(root, "fast", device="cpu")
     (root / "qwen.pt").unlink()
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    manifest["files"]["qwen.pt"] = "invalid"
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Invalid SHA-256"):
+        S2AFFV2.from_pretrained(root, "fast", device="cpu")
+    shutil.copyfile(bundle / "manifest.json", root / "manifest.json")
     (root / "retriever.pt").write_bytes(b"bad")
     with pytest.raises(ValueError, match="SHA-256"):
         S2AFFV2.from_pretrained(root, "fast", device="cpu")
@@ -292,6 +298,18 @@ def test_registry_binding_survives_rehash_of_bundle(bundle, tmp_path, name):
     write_manifest(root)
     with pytest.raises(ValueError, match="snapshot"):
         S2AFFV2.from_pretrained(root, "fast", device="cpu")
+
+
+@pytest.mark.parametrize("stage,preset", [("mmBERT-base", "fast"), ("Qwen3-4B-Base", "balanced")])
+def test_loader_checks_added_tokens_even_with_new_pin(bundle, tmp_path, stage, preset):
+    root = shutil.copytree(bundle, tmp_path / "copy")
+    path = root / "models" / stage
+    tokenizer = transformers.AutoTokenizer.from_pretrained(path, local_files_only=True)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["[UNSEEN]"]})
+    tokenizer.save_pretrained(path)
+    write_manifest(root)
+    with pytest.raises(ValueError, match="token.*embedding"):
+        S2AFFV2.from_pretrained(root, preset, device="cpu", manifest_sha256=digest(root / "manifest.json"))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or transformers.__version__ != "4.57.6", reason="CUDA graph stack")

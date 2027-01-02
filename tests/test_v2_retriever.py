@@ -192,16 +192,19 @@ def test_limits_and_fp32():
 def test_nonfinite_vectors_never_reach_ranking(bad):
     index = Index(encoder(), tokenizer(), list(map(str, range(32))), torch.eye(32))
     invalid = torch.full((1, 32), bad)
-    with patch.object(index, "_queries", return_value=invalid), pytest.raises(ValueError, match="Nonfinite retrieval"):
+    with (
+        patch.object(index, "_queries", return_value=invalid),
+        pytest.raises(FloatingPointError, match="Nonfinite retrieval"),
+    ):
         index.search(["North"])
     with (
         patch.object(index, "_queries", side_effect=[torch.eye(32)[:1], invalid.expand(2, -1)]),
-        pytest.raises(ValueError, match="Nonfinite retrieval"),
+        pytest.raises(FloatingPointError, match="Nonfinite retrieval"),
     ):
         index.search(["North University City; South University City"])
     index._packed = Mock()
     index._packed.encode.return_value = invalid
-    with pytest.raises(ValueError, match="Nonfinite retrieval"):
+    with pytest.raises(FloatingPointError, match="Nonfinite retrieval"):
         index.search(["North"])
     index._packed.ranked.assert_not_called()
 
@@ -275,11 +278,13 @@ def test_graph_and_refresh_without_training(tmp_path, monkeypatch):
     assert index.successors == {old: active, "w": active}
     assert index.standalone(old) == index.standalone("grid.1234.a") == [active]
     assert index.standalone("grid.1234.a9") == []
-    texts = ["South", f"{old} North", "West grid.1234.a9"]
+    assert list(index.written("West grid.1234.a9, grid.1234.ax, 0123456789, x012345678")) == []
+    assert list(index.written("North 098765432, GRID.1234.A and ror.org/012345678.")) == [active] * 3
+    texts = ["South", f"{old} North", "West grid.1234.a", "The University (012345678)"]
     for rr in (False, True):
         predictions = index.search(texts, k=4, rr=rr)
         assert predictions == [index.search([x], k=4, rr=rr)[0] for x in texts]
-        assert predictions[1][0] == predictions[2][0] == active
+        assert predictions[1][0] == predictions[2][0] == predictions[3][0] == active
         assert all(len(ids) == 4 and set(ids) == set(table) for ids in predictions)
     with pytest.raises(FileExistsError):
         update_ror.main(args)
@@ -293,6 +298,19 @@ def test_reject_duplicate_dump(tmp_path):
     with pytest.raises(ValueError, match="duplicate"):
         build([entry("a", "North")] * 2, {}, tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+def test_retriever_rejects_token_ids_beyond_its_embedding_matrix(bundle, tmp_path):
+    import shutil
+
+    from transformers import AutoTokenizer
+
+    base = shutil.copytree(bundle / "models/specter3-base", tmp_path / "model")
+    tok = AutoTokenizer.from_pretrained(base, local_files_only=True)
+    tok.add_tokens(["Unseenword"])
+    tok.save_pretrained(base)
+    with pytest.raises(ValueError, match="token.*embedding"):
+        Retriever.load(base, bundle / "retriever.pt")
 
 
 @pytest.mark.parametrize("reverse", [True, False])

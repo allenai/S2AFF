@@ -16,7 +16,9 @@ _BREAK = re.compile(r"[,;\n\r|；，、()\[\]{}/\\@:]")
 _LONG_NUMBER = re.compile(r"\d{4,}")
 _POSSESSIVE = re.compile(r"(?<=\w)['’]s\b", re.IGNORECASE)
 _THE = re.compile(r"^\s*the\s+", re.IGNORECASE)
-_AMP = re.compile(r"\s*[&+＆]\s*")
+# _NON_WORD already collapses whitespace. Matching it here would make long
+# runs of spaces quadratic when there is no ampersand.
+_AMP = re.compile(r"[&+＆]")
 _NON_WORD = re.compile(r"[^\w]+")
 _COUNTRY = re.compile(r"^(.*?)\s*\(([^()]+)\)$")
 

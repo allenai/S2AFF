@@ -16,16 +16,14 @@ from s2aff.v2.adapters import LoRALinear
 from s2aff.v2.cascade import PRESETS, Prediction, Preset
 from s2aff.v2.export import merge_parity
 from s2aff.v2.io import digest, write_rows
+from safetensors.torch import load_file, save_file
+from transformers import AutoTokenizer
 from v2_fixtures import TEXTS, VERSION, make_adapter
 
 
 @pytest.fixture(scope="module")
 def sources(bundle, tmp_path_factory):
     root = tmp_path_factory.mktemp("export_inputs")
-    (root / "sources/ror").mkdir(parents=True)
-    shutil.copyfile(bundle.parent / f"{VERSION}-ror-data.json", root / f"sources/ror/{VERSION}-ror-data.json")
-    (root / "analysis/convention").mkdir(parents=True)
-    (root / "analysis/convention/company_main.tsv").write_text("# no company overrides\n")
     for i in (16, 17):
         make_adapter(bundle, root / f"q{i}.pt", 20261200 + i, bidir=i == 16)
     (root / "v2/data").mkdir(parents=True)
@@ -56,7 +54,7 @@ def options(bundle, sources, tmp_path):
 @pytest.mark.parametrize(
     "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))]
 )
-def test_export_cli_round_trip(options, device, monkeypatch, capsys):
+def test_export_cli_round_trip(options, device, monkeypatch, capsys, caplog):
     options.device = device
     monkeypatch.chdir(options.out.parent)
     options.out = options.out.relative_to(options.out.parent)
@@ -65,7 +63,10 @@ def test_export_cli_round_trip(options, device, monkeypatch, capsys):
         for arg in value if isinstance(value, list) else [value]:
             argv.extend(["--" + name.replace("_", "-"), str(arg)])
     monkeypatch.setattr(sys, "argv", argv)
-    export.main()
+    with caplog.at_level("INFO", logger=export.__name__):
+        export.main()
+    assert "Balanced merged FP16 flips=0/200 max_probability_delta=" in caplog.text
+    assert "routed=200. Accurate routed=200 second_reader=200" in caplog.text
     report = json.loads(capsys.readouterr().out)
     root = options.out
     path = root / "manifest.json"
@@ -196,6 +197,61 @@ def test_reject_nonfinite_mmbert_weights(options, tmp_path, value):
     assert not options.out.exists()
 
 
+def test_export_rejects_randomly_initialized_qwen_projection(options, tmp_path):
+    options.models = shutil.copytree(options.models, tmp_path / "models")
+    path = options.models / "Qwen3-4B-Base/model.safetensors"
+    state = load_file(path)
+    del state["layers.0.self_attn.q_proj.weight"]
+    path.unlink()
+    save_file(state, path, metadata={"format": "pt"})
+    with pytest.raises(ValueError, match=r"Qwen.*q_proj"):
+        export.run(options)
+    assert not options.out.exists()
+
+
+@pytest.mark.parametrize("name", ["mmBERT-base", "Qwen3-4B-Base"])
+def test_reject_out_of_bounds_token_absent_from_sample(options, tmp_path, name):
+    options.models = shutil.copytree(options.models, tmp_path / "models")
+    path = options.models / name
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    tokenizer.add_tokens(["Unseenword"])
+    tokenizer.save_pretrained(path)
+    with pytest.raises(ValueError, match="token.*embedding"):
+        export.run(options)
+    assert not options.out.exists()
+
+
+@pytest.mark.parametrize("location", ["checkpoint", "config", "step"])
+def test_export_rejects_training_payloads_in_copied_weights(options, tmp_path, location):
+    state = torch.load(options.mm, weights_only=True)
+    payload = {"training_rows": ["private affiliation"], "optimizer": {"step": 8}}
+    if location == "step":
+        state["step"] = payload
+    else:
+        (state if location == "checkpoint" else state["config"]).update(payload)
+    options.mm = tmp_path / "bad.pt"
+    torch.save(state, options.mm)
+    with pytest.raises(ValueError, match="checkpoint"):
+        export.run(options)
+    assert not options.out.exists()
+
+
+def test_export_preserves_certified_metadata_but_rejects_embedded_rows(options, tmp_path):
+    model = torch.load(options.retriever, weights_only=True)
+    model["step"] = 3387
+    model["config"].update(spec={"revision": "a" * 40}, train_shas={"train.jsonl": "c" * 64}, list_sizes=(8, 12))
+    path = tmp_path / "test.pt"
+    base = options.models / "specter3-base"
+    torch.save(model, path)
+    before = digest(path)
+    export._check_model(path, base)
+    assert digest(path) == before
+    model["config"]["train_shas"]["train.jsonl"] = ["private affiliation"]
+    torch.save(model, path)
+    with pytest.raises(ValueError, match="checkpoint"):
+        export._check_model(path, base)
+
+
 @pytest.mark.parametrize("file", ["config.json", "tokenizer.json"])
 def test_export_rejects_different_embedding_snapshot(options, tmp_path, file):
     options.models = shutil.copytree(options.models, tmp_path / "models")
@@ -212,12 +268,13 @@ def test_export_rejects_different_embedding_snapshot(options, tmp_path, file):
     assert not options.out.exists()
 
 
-def test_export_uses_only_registry_guard_and_public_dev_path(options, tmp_path):
+def test_export_uses_only_registry_guard_and_public_dev_path(options, tmp_path, bundle):
     options.bench = tmp_path / "v2_data"
     (options.bench / "dev").mkdir(parents=True)
     shutil.copyfile(options.temperatures.parent / "v2/data/t2_dev.jsonl", options.bench / "dev/t2_dev.jsonl")
+    options.release = bundle / "registry"
     export.run(options)
-    assert digest(options.out / "shared_names.json") == digest(options.release / "shared_names.json")
+    assert digest(options.out / "shared_names.json") == digest(bundle / "shared_names.json")
     changed = shutil.copytree(options.release, tmp_path / "changed")
     (changed / "shared_names.json").write_text("[]")
     options.release = changed
@@ -259,14 +316,21 @@ def test_parity_rejects_wrong_count_or_order():
 
 
 @pytest.mark.parametrize(
-    "changes", [{"holdout": "0/2"}, {"smoke": 200}, {"clean_provenance": False}, {"base_config_sha256": "wrong"}]
+    "changes",
+    [
+        {"holdout": "0/2"},
+        {"smoke": 200},
+        {"clean_provenance": False},
+        {"base_config_sha256": "wrong"},
+        {"base_tokenizer_sha256": "wrong"},
+    ],
 )
 def test_reject_ineligible_checkpoints(options, tmp_path, changes):
     source = torch.load(options.mm, weights_only=True, map_location="cpu")
     source["config"].update(changes)
     options.mm = tmp_path / "invalid.pt"
     torch.save(source, options.mm)
-    with pytest.raises(ValueError, match="checkpoint|configuration"):
+    with pytest.raises(ValueError, match="checkpoint|configuration|tokenizer"):
         export.run(options)
     assert not options.out.exists()
 

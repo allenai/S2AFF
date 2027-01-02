@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 import torch
 from torch import Tensor, nn
-from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokenizerBase
+from transformers import AutoConfig, AutoModel, PreTrainedTokenizerBase
 
-from . import CARD_TOKENS, MAX_CANDIDATES, adapters, qcards
+from . import CARD_TOKENS, MAX_CANDIDATES, _bundle, adapters, qcards
 from ._batching import fixed_batches
 from ._packed import Batch
 from .io import Row, candidates, digest
@@ -202,8 +202,7 @@ def load_adapter(path: Path, base: Path) -> tuple[Row, Row]:
     state = load_checkpoint(path, "adapter")
     config = state["config"]
     _validate_reader(config, QWEN)
-    if "base_config_sha256" in config and config["base_config_sha256"] != digest(base / "config.json"):
-        raise ValueError(f"Adapter backbone configuration mismatch: {path}")
+    _bundle.check_backbone(config, base)
     rank, alpha, dropout = (config.get(f"adapter_{k}") for k in ("rank", "alpha", "dropout"))
     if (
         config.get("adapter") != "lora"
@@ -269,7 +268,8 @@ class Reader(nn.Module):
         cfg.reference_compile = False
         state = load_checkpoint(checkpoint, "model")
         _validate_reader(state["config"], MMBERT)
-        tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
+        _bundle.check_backbone(state["config"], base)
+        tokenizer = _bundle.load_tokenizer(base, cfg.vocab_size)
         builder = Builder(MMBERT, tokenizer, table)
         encoder = AutoModel.from_config(cfg, attn_implementation="sdpa", dtype=torch.float32)
         reader = cls(encoder, cfg.hidden_size, builder.pad)
@@ -291,10 +291,10 @@ class Reader(nn.Module):
         if len(checkpoints) not in (1, 2):
             raise ValueError("Expected one or two Qwen adapters")
 
-        tok = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
         cfg = AutoConfig.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
         if cfg.model_type != "qwen3":
             raise ValueError("Shared reader base requires Qwen3 architecture")
+        tok = _bundle.load_tokenizer(base, cfg.vocab_size)
         cfg.use_cache = False
         base_cfg_sha = digest(base / "config.json")
 

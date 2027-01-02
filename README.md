@@ -4,7 +4,7 @@ S2AFF turns a free-text affiliation into [Research Organization Registry](https:
 
 ## Neural quickstart
 
-From a fresh checkout, install the `v2` extra and download the v2.1.0 release with the AWS CLI. Allow 11.91 GiB for all three presets or 4.04 GiB for Fast alone. Rust is optional.
+Install the `v2` extra from this checkout. The [0.302 wheel on PyPI](https://pypi.org/project/s2aff/0.302/) contains only the classic pipeline. Download the v2.1.0 release with the AWS CLI. Allow 11.91 GiB for all three presets or 4.04 GiB for Fast alone. Rust is optional.
 
 ```bash
 uv venv --python 3.11
@@ -59,7 +59,7 @@ A standalone ROR URL, ROR code or GRID ID resolves directly when the registry su
 
 ### Updating ROR for v2
 
-Use [`python -m s2aff.v2.refresh --bundle`](docs/V2_PIPELINE.md#registry-refresh) with the downloaded bundle and a versioned ROR dump. It creates a new directory with the same model weights. Pass its manifest pin and `ror_version` when loading. The version argument checks the local registry. It never downloads one.
+Use [`python -m s2aff.v2.refresh --bundle`](docs/V2_PIPELINE.md#registry-refresh) with the downloaded bundle and a versioned ROR dump. It creates a new directory with the same model weights. The release also used Wikidata aliases and company mappings. Omitting these inputs changes candidate cards and can change abstentions. Pass the new manifest pin and `ror_version` when loading. The version argument checks the local registry. It never downloads one.
 
 [v2.1.0 Pareto plots](docs/V2_TEST_REPORT.md) · [Model and data attribution](NOTICE) · [Registry refresh and verification](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
 

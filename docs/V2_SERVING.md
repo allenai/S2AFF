@@ -2,7 +2,7 @@
 
 ## Python API
 
-Install the `v2` extra on Python 3.11 using the [offline setup](V2_PIPELINE.md#environment-and-verification). The example assumes you are in the `v2.1.0` directory from the [quickstart](../README.md#neural-quickstart), with `bundle/` as a child. Open one model for the lifetime of the service. Both `from s2aff import S2AFFV2` and `from s2aff.v2 import S2AFFV2` work.
+Install the `v2` extra **from this checkout** on Python 3.11 using the [offline setup](V2_PIPELINE.md#environment-and-verification). The existing 0.302 wheel on PyPI predates the neural code. The example assumes you are in the `v2.1.0` directory from the [quickstart](../README.md#neural-quickstart), with `bundle/` as a child. Open one model for the lifetime of the service. Both `from s2aff import S2AFFV2` and `from s2aff.v2 import S2AFFV2` work.
 
 ```python
 from s2aff import S2AFFV2
@@ -28,9 +28,9 @@ The default device is CUDA when available and CPU otherwise. Specify `device="cp
 
 ### Input handling
 
-- A single known ROR URL, nine-character ROR code or GRID ID resolves directly, following an unambiguous withdrawn successor. The result has probability `1.0` and `routed=False`. This is an identifier lookup. Unknown or ambiguous IDs abstain. With additional affiliation text the usual readers score the retrieved candidates.
+- A single known ROR URL, nine-character ROR code or GRID ID resolves directly, following an unambiguous withdrawn successor. The result has probability `1.0` and `routed=False`. This is an identifier lookup. Unknown or ambiguous IDs abstain. Within an affiliation, complete known identifiers get priority in retrieval and the usual readers decide which links to keep. GRID prefixes never substitute for an unknown code.
 - Empty strings, whitespace and rows longer than 16,384 characters abstain before tokenization. Other rows in the batch are unaffected. Retrieval uses up to 512 tokens including its instructions. Each reader keeps the first 2,048 query tokens in its own tokenizer, followed by the candidate cards and answer slots.
-- Loading and prediction isolate model arithmetic from caller autocast. A nonfinite reader logit raises `FloatingPointError` before a result is returned.
+- Loading and prediction isolate model arithmetic from caller autocast. A nonfinite retrieval vector or reader logit raises `FloatingPointError` before a result is returned.
 
 ### Shared-name abstention
 
@@ -74,7 +74,9 @@ Set `B` to the public `v2_data` directory containing `dev/t2_dev.jsonl`, or a be
 
 The checks cover Balanced’s merged single adapter, Accurate’s two adapters on a shared base, their probability mean, and the final answers after routing and blending. A changed answer at the 0.50 threshold or a changed second-reader decision blocks publication. Use the target GPU for release checks. `--device cpu` exercises the FP16 merge checks locally. Packed FP8 and hardware-specific parity require [separate checks](V2_PERFORMANCE.md#release-verification).
 
-The CLI prints the manifest SHA-256, ROR version, sample digest, device, adapter hashes, flip counts and maximum probability changes. It verifies the staged inventory before renaming the directory. The bundle contains tokenizer and configuration files, with all serving weights in the top-level checkpoints. It excludes training state and sampled data. Keep the published directory immutable.
+The CLI prints the manifest SHA-256, ROR version, sample digest, device, adapter hashes, flip counts and maximum probability changes. Standard error also reports Balanced’s merged FP16 deltas and the counts of rows routed to each reader. These counts describe the parity sample before shared-name abstention.
+
+Export rejects incomplete Qwen backbones, out-of-range token IDs and unrecognized training payloads in the copied checkpoints. It checks configuration and tokenizer digests when the checkpoint supplies them. It verifies the staged inventory before renaming the directory. The bundle contains tokenizer and configuration files, with all serving weights in the top-level checkpoints. Keep the published directory immutable.
 
 ```text
 bundle/

@@ -6,9 +6,10 @@ import json
 import shutil
 
 import pytest
+import torch
 import update_ror
 from s2aff import S2AFFV2
-from s2aff.v2 import refresh
+from s2aff.v2 import _bundle, refresh
 from s2aff.v2.io import digest
 from v2_fixtures import VERSION
 
@@ -61,6 +62,66 @@ def test_refresh_rejects_bad_pin_and_nested_output(bundle, tmp_path):
     with pytest.raises(ValueError, match="outside"):
         refresh.main([*args, "--out", str(bundle / "child")])
     assert not out.exists() and not (bundle / "child").exists()
+
+
+def test_only_original_release_can_omit_registry_pins(bundle, tmp_path, monkeypatch, caplog):
+    """Mirror the published manifest shape, its one ambiguous GRID ID and the two source supplements."""
+    source = shutil.copytree(bundle, tmp_path / "old", ignore=shutil.ignore_patterns("qwen*.pt", "Qwen3-4B-Base"))
+    index = source / "registry/index.pt"
+    state = torch.load(index, weights_only=True)
+    state["grid"]["grid.6546.1"] = state["ids"][0]
+    torch.save(state, index)
+    nested = source / "registry/manifest.json"
+    old = json.loads(nested.read_bytes())
+    del old["shared_name_guard"]
+    for name in (*_bundle.SNAPSHOT_FILES, "shared_names.json"):
+        old["files"].pop(name, None)
+    old["files"]["index.pt"] = digest(index)
+    old["wikidata_sha256"] = "f" * 64
+    nested.write_text(json.dumps(old))
+    path = source / "manifest.json"
+    original = json.loads(path.read_bytes())
+    original["files"]["registry/index.pt"] = digest(index)
+    original["files"]["registry/manifest.json"] = digest(nested)
+    original["shared_name_guard"]["company_main_sha256"] = "e" * 64
+    path.write_text(json.dumps(original))
+    pin = digest(path)
+    with pytest.raises(ValueError, match="snapshot differs"):
+        S2AFFV2.from_pretrained(source, "fast", device="cpu", manifest_sha256=pin)
+    monkeypatch.setattr(_bundle, "PUBLISHED_MANIFEST", pin)
+    with S2AFFV2.from_pretrained(source, "fast", device="cpu", manifest_sha256=pin) as ordinary:
+        assert ordinary.predict("grid.6546.1").ror_ids == [state["ids"][0]]
+    monkeypatch.setattr(_bundle, "PUBLISHED_INDEX", digest(index))
+    with S2AFFV2.from_pretrained(source, "fast", device="cpu", manifest_sha256=pin) as published:
+        assert not published.predict("grid.6546.1").ror_ids
+        assert published.predict("grid.1234.a").ror_ids == [state["ids"][9]]
+    out = tmp_path / "new"
+    dump = bundle.parent / f"{VERSION}-ror-data.json"
+    refresh.main(["--bundle", str(source), "--dump", str(dump), "--out", str(out), "--manifest-sha256", pin])
+    assert "--wikidata is omitted" in caplog.text and "f" * 64 in caplog.text
+    assert "--company-main is omitted" in caplog.text and "e" * 64 in caplog.text
+    with S2AFFV2.from_pretrained(out, "fast", device="cpu", manifest_sha256=digest(out / "manifest.json")) as new:
+        assert new.predict("grid.1234.a").ror_ids == [state["ids"][9]]
+    caplog.clear()
+    refresh.main(["--bundle", str(out), "--dump", str(dump), "--out", str(tmp_path / "again")])
+    assert "--wikidata" not in caplog.text and "--company-main" not in caplog.text
+
+
+def test_refresh_cannot_silently_drop_full_bundle_weights(bundle, tmp_path, monkeypatch):
+    source = shutil.copytree(bundle, tmp_path / "source")
+    out = tmp_path / "new"
+    build = refresh.rebuild_v2
+
+    def remove_qwen_after_verification(*args, **kwargs):
+        for weight in source.glob("qwen*.pt"):
+            weight.unlink()
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(refresh, "rebuild_v2", remove_qwen_after_verification)
+    dump = bundle.parent / f"{VERSION}-ror-data.json"
+    with pytest.raises(FileNotFoundError):
+        refresh.main(["--bundle", str(source), "--dump", str(dump), "--out", str(out)])
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("name", ["ror.json", "v2.1-2027-02-30-ror-data.json", "v1.12-2027-01-01-ror-data.json"])

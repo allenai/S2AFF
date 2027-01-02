@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from transformers import AutoConfig, AutoModel, AutoTokenizer, PreTrainedTokenizerBase
+from transformers import AutoConfig, AutoModel, PreTrainedTokenizerBase
 
 from . import _bundle
 from ._batching import fixed_batches
@@ -35,10 +35,9 @@ SEPARATORS = re.compile(r"[;；|\n\r]+")
 LEAD = re.compile(r"^\(?\d{1,2}[.)]\s*")
 MIN_CHARS, MAX_SEGMENTS = 15, 12
 RR_FULL, RR_ROUNDS = 4, 2
-WRITTEN = re.compile(r"ror\.org/(0[a-z0-9]{6}\d{2})|grid\.\d{4,6}\.[0-9a-f]{1,2}", re.IGNORECASE)
-_STANDALONE = re.compile(
-    r"(?:(?:https?://)?ror\.org/)?(0[a-z0-9]{6}[0-9]{2})/?|(?:grid:\s*)?(grid\.[0-9]{4,6}\.[0-9a-f]{1,2})",
-    re.IGNORECASE | re.ASCII,
+_IDENTIFIER = re.compile(
+    r"(?<!\w)(?ai:(?:(?:https?://)?ror\.org/)?(0[a-z0-9]{6}[0-9]{2})/?"
+    r"|(?:grid:\s*)?(grid\.[0-9]{4,6}\.[0-9a-f]{1,2}))(?!\w)"
 )
 
 
@@ -175,11 +174,11 @@ class Retriever(nn.Module):
             raise ValueError("SPECTER3 requires fp32 weights with bf16 autocast")
 
     @classmethod
-    def load(cls, base: Path, weights: Path | None = None) -> tuple[Retriever, PreTrainedTokenizerBase]:
+    def load(cls, base: Path, weights: Path) -> tuple[Retriever, PreTrainedTokenizerBase]:
         """Read only local files. A weights-only checkpoint needs just the base config and tokenizer."""
         api = {"local_files_only": True, "trust_remote_code": False}
-        tok = AutoTokenizer.from_pretrained(str(base), **api)
         cfg = AutoConfig.from_pretrained(str(base), **api)
+        tok = _bundle.load_tokenizer(base, cfg.vocab_size)
         if cfg.model_type != "qwen3" or tok.pad_token_id is None:
             raise ValueError("Expected a local SPECTER3-base snapshot and tokenizer")
         cfg.use_cache = False
@@ -187,13 +186,9 @@ class Retriever(nn.Module):
         # Transformers 4 expects a flat value, whose default would be 10,000.
         if hasattr(cfg, "rope_theta") and getattr(cfg, "rope_parameters", None):
             cfg.rope_theta = cfg.rope_parameters["rope_theta"]
-        if weights is None:
-            encoder = AutoModel.from_pretrained(
-                str(base), config=cfg, dtype=torch.float32, attn_implementation="sdpa", **api
-            )
-            return cls(encoder, tok.pad_token_id), tok
         state = torch.load(weights, map_location="cpu", mmap=os.name != "nt", weights_only=True)
         config = state["config"]
+        _bundle.check_backbone(config, base)
         expected = {
             "base": "specter3-base",
             "query_limit": QUERY_LIMIT,
@@ -262,7 +257,7 @@ def registry_passages(path: Path) -> dict[str, Row]:
 def _checked_queries(vectors: Tensor) -> Tensor:
     """Reject a failed encoder batch before top-k can turn NaNs into plausible hits."""
     if not torch.isfinite(vectors).all():
-        raise ValueError("Nonfinite retrieval query vectors")
+        raise FloatingPointError("Nonfinite retrieval query vectors")
     return vectors
 
 
@@ -296,26 +291,26 @@ class Index:
         # Fast mode (see _packed.enable): prefix-cached queries and a bf16 scan.
         self._packed: PackedIndex | None = None
 
-    def standalone(self, text: str) -> list[str] | None:
-        """Resolve a whole identifier, abstain on unknown IDs, or defer ordinary text to scoring."""
-        match = _STANDALONE.fullmatch(text.strip())
-        if match is None:
-            return None
+    def _resolve(self, match: re.Match[str]) -> str | None:
         rid = "https://ror.org/" + match[1].lower() if match[1] else self.grid.get(match[2].lower())
         if not rid:
-            return []
+            return None
         rid = self.successors.get(rid, rid)
-        return [rid] if rid in self.known else []
+        return rid if rid in self.known else None
+
+    def standalone(self, text: str) -> list[str] | None:
+        """Resolve a whole identifier, abstain on unknown IDs, or defer ordinary text to scoring."""
+        match = _IDENTIFIER.fullmatch(text.strip())
+        if match is None:
+            return None
+        rid = self._resolve(match)
+        return [rid] if rid else []
 
     def written(self, text: str) -> Iterator[str]:
         """Prioritize explicit identifiers in text order, resolving withdrawn successors."""
-        for match in WRITTEN.finditer(text.lower()):
-            code = match[0]
-            rid = "https://ror.org/" + match[1] if match[1] else self.grid.get(code) or self.grid.get(code[:-1])
-            if rid:
-                rid = self.successors.get(rid, rid)
-                if rid in self.known:
-                    yield rid
+        for match in _IDENTIFIER.finditer(text):
+            if rid := self._resolve(match):
+                yield rid
 
     @classmethod
     @torch.inference_mode()
@@ -386,7 +381,7 @@ class Index:
             raise ValueError("Index checksum mismatch")
         # The published 2.17 index retained just the last of two active records
         # (TU Darmstadt and its library). Rebuilt indexes filter collisions at source.
-        if files["index.pt"] == "830ae18d3ada2e545cfd0f7df74f888dbc5010d58155413ed87c4ad9f6f5c192":
+        if files["index.pt"] == _bundle.PUBLISHED_INDEX:
             state["grid"].pop("grid.6546.1", None)
         model, tok = Retriever.load(base, checkpoint)
         return cls(

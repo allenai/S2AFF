@@ -55,6 +55,9 @@ def test_amp_normalization_is_additive_and_versioned():
     assert shared_names.abstains("Lahey Hospital & Medical Center", amp_keys)
     assert shared_names.abstains("Lahey Hospital and Medical Center", amp_keys)
     assert shared_names.abstains("GNP+", amp_keys)
+    for join in ("&", "+", "＆", "  &\t ", "\u2003+  "):
+        assert shared_names.abstains("Lahey Hospital" + join + "Medical Center", amp_keys)
+    assert not shared_names.abstains("a" + " " * 16382 + "b", amp_keys)
 
 
 def test_company_main_override_and_parent_exemptions():

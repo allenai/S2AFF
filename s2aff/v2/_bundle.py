@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import CARD_TOKENS, TAU, shared_names
 from .cascade import (
@@ -18,6 +20,9 @@ from .cascade import (
     validate_second_reader_band,
 )
 from .io import Row, digest
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 RETRIEVER_BASE = "models/specter3-base"
 MM_BASE = "models/mmBERT-base"
@@ -38,6 +43,7 @@ REGISTRY_FILES = ("manifest.json", "index.pt", "ror_rich.jsonl")
 # The original release predates the registry-level snapshot and shared-name
 # checksums. Its trusted root already pins all of these exact bytes.
 PUBLISHED_MANIFEST = "9d092d33f0315e9aeeaf52ce05f11866f2d968ee96d07aac5b253acd65041f21"
+PUBLISHED_INDEX = "830ae18d3ada2e545cfd0f7df74f888dbc5010d58155413ed87c4ad9f6f5c192"
 LOCKED = {
     "version": "2.1.0",
     "tau": TAU,
@@ -62,11 +68,19 @@ def _object(pairs: list[tuple[str, object]]) -> Row:
     return result
 
 
-def read_json(path: Path) -> Row:
-    """Read an unambiguous local JSON object before interpreting its fields."""
+def _json_bytes(path: Path) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Expected a local file: {path}")
-    data = json.loads(path.read_bytes(), object_pairs_hook=_object)
+    return path.read_bytes()
+
+
+def read_json(path: Path) -> Row:
+    """Read an unambiguous local JSON object before interpreting its fields."""
+    return _parse_json(_json_bytes(path), path)
+
+
+def _parse_json(content: bytes, path: Path) -> Row:
+    data = json.loads(content, object_pairs_hook=_object)
     if not isinstance(data, dict):
         raise TypeError(f"Expected a JSON object: {path}")
     return data
@@ -90,6 +104,33 @@ def check_snapshot(index_files: Row, snapshot: dict[str, str]) -> None:
         raise ValueError("Retriever snapshot differs from registry build. Rebuild the index with this snapshot.")
 
 
+def load_tokenizer(base: Path, vocab_size: int) -> PreTrainedTokenizerBase:
+    """Check all token IDs against the embedding rows, including tokens absent from the parity sample."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
+    # Token IDs can have gaps. get_vocab includes added tokens for fast tokenizers.
+    ids = tokenizer.get_vocab().values()
+    if (
+        not ids
+        or min(ids) < 0
+        or max(ids) >= vocab_size
+        or any(not 0 <= i < vocab_size for i in tokenizer.all_special_ids)
+    ):
+        raise ValueError(f"Out-of-range token ID for {vocab_size} embedding rows: {base}")
+    return tokenizer
+
+
+def check_backbone(config: Row, base: Path) -> None:
+    """Honor the source checkpoint's config and tokenizer pins when provided."""
+    for field, filename, label in (
+        ("base_config_sha256", "config.json", "configuration"),
+        ("base_tokenizer_sha256", "tokenizer.json", "tokenizer"),
+    ):
+        if field in config and config[field] != digest(base / filename):
+            raise ValueError(f"Backbone {label} mismatch: {base}")
+
+
 def stage_registry(source: Path, root: Path) -> Row:
     """Stage exactly the index, reader table and abstention policy from one registry build."""
     registry = root / "registry"
@@ -101,6 +142,7 @@ def stage_registry(source: Path, root: Path) -> Row:
         if release["files"][name] != digest(registry / name):
             raise ValueError(f"Registry checksum mismatch: {name}")
     guard = source / shared_names.FILE
+    # A refreshed serving bundle stores the bound guard beside its registry.
     if not guard.is_file() and source.name == "registry":
         guard = source.parent / shared_names.FILE
     if not guard.is_file() or release["files"].get(shared_names.FILE) != digest(guard):
@@ -109,7 +151,7 @@ def stage_registry(source: Path, root: Path) -> Row:
     return release
 
 
-def _verify_files(root: Path, files: Row, required: set[str], preset: str) -> None:
+def _verify_files(root: Path, files: Row, required: set[str], preset: str) -> dict[str, str]:
     # Derive paths from the local tree, never from unverified manifest keys. Include
     # tokenizer/config files and any optional weights Transformers might discover.
     paths = {}
@@ -121,8 +163,8 @@ def _verify_files(root: Path, files: Row, required: set[str], preset: str) -> No
         if not path.is_file():
             raise ValueError(f"Expected a regular bundle file: {path}")
         paths[path.relative_to(root).as_posix()] = path
-    if not isinstance(files, dict) or not required.issubset(files):
-        raise ValueError("Incomplete or unexpected bundle files")
+    if not isinstance(files, dict) or not files:
+        raise ValueError("Expected a manifest mapping of bundle files to SHA-256 digests")
     # A Fast-only download keeps the published manifest and its external pin intact.
     # Never accept a partial checkpoint set or skip a checksum for a file on disk.
     omitted: set[str] = set()
@@ -130,11 +172,22 @@ def _verify_files(root: Path, files: Row, required: set[str], preset: str) -> No
         omitted = {SHARED_QWEN_BASE_WEIGHTS, *QWEN_WEIGHTS}
         if not any(name.startswith(f"{QWEN_BASE}/") for name in paths):
             omitted.update(f"{QWEN_BASE}/{name}" for name in SNAPSHOT_FILES)
-    if paths.keys() != files.keys() - omitted:
-        raise ValueError("Incomplete or unexpected bundle files")
-    for name, path in paths.items():
-        expected = files[name]
-        if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected) or digest(path) != expected:
+    expected_paths = files.keys() - omitted
+    missing = (required - files.keys()) | (expected_paths - paths.keys())
+    extra = paths.keys() - expected_paths
+    if missing or extra:
+        detail = []
+        if missing:
+            detail.append(f"missing {', '.join(sorted(missing))}")
+        if extra:
+            detail.append(f"unexpected {', '.join(sorted(extra))}")
+        if preset != "fast" and SHARED_QWEN_BASE_WEIGHTS in missing:
+            detail.append('use preset="fast" for a Fast-only download or download all Qwen files')
+        raise ValueError("Incomplete or unexpected bundle files: " + ". ".join(detail))
+    for name, expected in files.items():
+        if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+            raise ValueError(f"Invalid SHA-256: {name}")
+        if name in paths and digest(paths[name]) != expected:
             raise ValueError(f"SHA-256 mismatch: {name}")
     for name, path in paths.items():
         if name.startswith("models/") and name.endswith(".index.json"):
@@ -148,6 +201,7 @@ def _verify_files(root: Path, files: Row, required: set[str], preset: str) -> No
                 )
             ):
                 raise ValueError(f"Unverified snapshot shard: {name}")
+    return {name: files[name] for name in paths}
 
 
 @dataclass(frozen=True)
@@ -162,6 +216,7 @@ class Bundle:
     routing_sharpen: float
     second_reader_band: tuple[float, float]
     root: Path
+    manifest: Row
     files: dict[str, str]
 
 
@@ -187,10 +242,11 @@ def verify(
     if preset not in QWEN_COUNTS:
         raise ValueError(f"Unknown preset: {preset}")
     path = root / "manifest.json"
-    manifest = read_json(path)
-    actual_sha256 = digest(path)
+    content = _json_bytes(path)
+    actual_sha256 = hashlib.sha256(content).hexdigest()
     if manifest_sha256 is not None and actual_sha256 != manifest_sha256:
         raise ValueError("Manifest SHA-256 mismatch")
+    manifest = _parse_json(content, path)
     version = manifest.get("ror_version")
     if not isinstance(version, str) or not version.strip() or (ror_version is not None and version != ror_version):
         raise ValueError("Missing or unexpected ror_version")
@@ -225,7 +281,7 @@ def verify(
     for base in (RETRIEVER_BASE, MM_BASE, QWEN_BASE):
         required.update((f"{base}/config.json", f"{base}/tokenizer.json"))
     files = manifest.get("files", {})
-    _verify_files(root, files, required, preset)
+    verified_files = _verify_files(root, files, required, preset)
     if files["qwen.pt"] == files["qwen2.pt"]:
         raise ValueError("Accurate requires two distinct Qwen checkpoints")
     release = read_json(root / "registry/manifest.json")
@@ -265,5 +321,6 @@ def verify(
         routing_sharpen=manifest["routing_sharpen"].get(preset, 1.0),
         second_reader_band=band,
         root=root,
-        files=files,
+        manifest=manifest,
+        files=verified_files,
     )

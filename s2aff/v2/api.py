@@ -220,11 +220,8 @@ class S2AFFV2:
             pending = [text for text in pending if not abstain[text]]
         for start in range(0, len(pending), self._batch_size):
             batch = pending[start : start + self._batch_size]
-            skip = [abstain[text] for text in batch]
-            if any(skip):
-                predictions = pipeline.predict(batch, scored=[not x for x in skip])
-            else:
-                predictions = pipeline.predict(batch)
+            scored = [not abstain[text] for text in batch]
+            predictions = pipeline.predict(batch, scored=None if all(scored) else scored)
             for text, item in zip(batch, predictions, strict=True):
                 done[text] = self._result(item, abstain[text])
         results = [

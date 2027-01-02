@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import random
+import re
 import shutil
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -18,6 +21,59 @@ from .cascade import FAST_K, QWEN_K, Prediction, Scores, average, blend_routed, 
 from .io import Row, digest, rows, unique
 from .reader import QWEN, Builder, Reader, Scorer, load_adapter, load_checkpoint, load_scorer
 from .retriever import Index
+
+if TYPE_CHECKING:
+    from transformers import Qwen3Model
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer
+
+
+# Only these two full checkpoints are copied verbatim. Keep their published
+# training metadata, but reject new fields until they have been reviewed.
+_SCALAR_FIELDS = frozenset(
+    [
+        "base",
+        "query_limit",
+        "card_limit",
+        "amp",
+        "fold_key",
+        "withdrawn",
+        "seed",
+        "torch",
+        "transformers",
+        "epochs",
+        "smoke",
+        "clean_provenance",
+        "gold_sha256",
+        "pseudo_sha256",
+        "base_config_sha256",
+        "base_tokenizer_sha256",
+        "holdout",
+        "rows",
+        "passages_sha256",
+        "gap_lists_sha256",
+        "lr",
+        "rows_per_step",
+        "temperature",
+        "hard_negatives",
+        "token_budget",
+        "name",
+        "model",
+        "backbone",
+        "cards",
+        "card_tokens",
+        "readout",
+        "bidir",
+        "loss",
+        "bce_norm",
+        "label_smoothing",
+        "soft_weight",
+        "serving_order_prob",
+        "ema_decay",
+        "lists_per_step",
+        "base_snapshot",
+        "rich_sha256",
+    ]
+)
 
 
 def inputs(bench: Path) -> list[Row]:
@@ -31,26 +87,41 @@ def inputs(bench: Path) -> list[Row]:
     return data
 
 
-def fp16_qwen(base: Path, table: qcards.Table, checkpoint: Path, device: str) -> Scorer:
-    """Independently merge the original fp32 adapter for the fp16 parity reference."""
-    from transformers import AutoModel, AutoTokenizer
+def _qwen_encoder(base: Path, dtype: torch.dtype) -> Qwen3Model:
+    """Load a complete backbone. Transformers can otherwise initialize missing weights at random."""
+    from transformers import AutoConfig, AutoModel
 
-    config, weights = load_adapter(checkpoint, base)
-    tokenizer = AutoTokenizer.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
-    bidir = config.get("bidir", False)
-    builder = Builder(QWEN, tokenizer, table, bidir=bidir)
-    encoder = AutoModel.from_pretrained(
+    cfg = AutoConfig.from_pretrained(str(base), local_files_only=True, trust_remote_code=False)
+    if cfg.model_type != "qwen3":
+        raise ValueError(f"Expected a Qwen3 base for shared export: {base}")
+    cfg.use_cache = False
+    encoder, info = AutoModel.from_pretrained(
         str(base),
+        config=cfg,
         local_files_only=True,
         trust_remote_code=False,
-        dtype=torch.float32,
+        dtype=dtype,
         attn_implementation="sdpa",
-        use_cache=False,
+        output_loading_info=True,
     )
+    # A causal LM snapshot may include an unused output projection.
+    unexpected = set(info["unexpected_keys"]) - {"lm_head.weight"}
+    if info["missing_keys"] or info["mismatched_keys"] or unexpected or info["error_msgs"]:
+        raise ValueError(f"Incompatible Qwen backbone weights in {base}: {info}")
+    return encoder
+
+
+def fp16_qwen(base: Path, table: qcards.Table, checkpoint: Path, device: str) -> Scorer:
+    """Independently merge the original fp32 adapter for the fp16 parity reference."""
+    config, weights = load_adapter(checkpoint, base)
+    encoder = _qwen_encoder(base, torch.float32)
+    tokenizer = _bundle.load_tokenizer(base, encoder.config.vocab_size)
+    bidir = config.get("bidir", False)
+    builder = Builder(QWEN, tokenizer, table, bidir=bidir)
     reader = Reader(encoder, encoder.config.hidden_size, builder.pad)
     reader.bidir = bidir
     for layer in encoder.layers:
-        layer.self_attn.is_causal = not bidir
+        cast("Qwen3DecoderLayer", layer).self_attn.is_causal = not bidir
     adapters.apply(
         reader, rank=config["adapter_rank"], alpha=config["adapter_alpha"], dropout=config["adapter_dropout"]
     )
@@ -110,8 +181,7 @@ def _check_source(config: Row, path: Path, base: Path) -> None:
     """Require a full checkpoint tied to the export backbone when a digest is available."""
     if config.get("smoke") or config.get("holdout") is not None or config.get("clean_provenance") is False:
         raise ValueError(f"Not a full serving checkpoint: {path}")
-    if "base_config_sha256" in config and config["base_config_sha256"] != digest(base / "config.json"):
-        raise ValueError(f"Backbone configuration mismatch: {path}")
+    _bundle.check_backbone(config, base)
 
 
 def _sample(root: Path, bench: Path, table: qcards.Table, device: str, indexed: int) -> list[Row]:
@@ -135,20 +205,7 @@ def _require_parity(name: str, before: list[Prediction], after: list[Prediction]
 
 def _export_shared_base(source: Path, dest: Path) -> None:
     """Save a single frozen fp16 Qwen encoder for shared-backbone LoRA serving."""
-    from transformers import AutoConfig, AutoModel
-
-    cfg = AutoConfig.from_pretrained(str(source), local_files_only=True, trust_remote_code=False)
-    if cfg.model_type != "qwen3":
-        raise ValueError(f"Expected a Qwen3 base for shared export: {source}")
-    cfg.use_cache = False
-    encoder = AutoModel.from_pretrained(
-        str(source),
-        config=cfg,
-        local_files_only=True,
-        trust_remote_code=False,
-        dtype=torch.float16,
-        attn_implementation="sdpa",
-    )
+    encoder = _qwen_encoder(source, torch.float16)
     if not all(torch.isfinite(p).all().item() for p in encoder.parameters()):
         raise ValueError(f"Nonfinite shared base weights: {source}")
     plain = {
@@ -191,7 +248,9 @@ def _export_shared_adapter(base: Path, checkpoint: Path, dest: Path, *, bidir: b
         torch.save({"config": plain, "adapter": compact}, stream)
 
 
-def _decisions(preset: str, fast: list[Prediction], readers: list[list[Prediction]]) -> list[tuple[bool, list[str]]]:
+def _decisions(
+    preset: str, fast: list[Prediction], readers: list[list[Prediction]]
+) -> list[tuple[bool, bool, list[str]]]:
     """Replay the preset on aligned scores and retain second-reader calls as well as final IDs."""
     routing: Row = _bundle.ROUTING
     band = tuple(routing["second_reader_band"])
@@ -200,11 +259,11 @@ def _decisions(preset: str, fast: list[Prediction], readers: list[list[Predictio
     decisions = []
     for mm, first, *rest in zip(fast, *readers, strict=True):
         if not is_uncertain(mm, sharpen):
-            decisions.append((False, mm.answer))
+            decisions.append((False, False, mm.answer))
             continue
         second = preset == "accurate" and needs_second(first, band)
         prediction = average((first, rest[0])) if second else first
-        decisions.append((second, blend_routed(prediction, mm, weight).answer))
+        decisions.append((True, second, blend_routed(prediction, mm, weight).answer))
     return decisions
 
 
@@ -250,7 +309,8 @@ def _readers_shared(
         [average(rows) for rows in zip(*originals, strict=True)],
         [average(rows) for rows in zip(*shared_preds, strict=True)],
     )
-    if _decisions("accurate", fast, originals) != _decisions("accurate", fast, shared_preds):
+    accurate = _decisions("accurate", fast, shared_preds)
+    if _decisions("accurate", fast, originals) != accurate:
         raise ValueError("Accurate routing or answers changed after export")
 
     # Release the shared pair before loading the single-adapter model. Balanced
@@ -258,16 +318,47 @@ def _readers_shared(
     del pairs, reader, scorer
     [(reader, builder)] = Reader.load_shared(root / qbase, base_dest, table, adapter_dests[:1], args.device, fp16=True)
     merged = list(predict(Scorer(reader, builder, args.device, fp16=True, budget=1024, size=8), data))
-    _require_parity("Balanced (merged)", originals[0], merged)
-    if _decisions("balanced", fast, originals[:1]) != _decisions("balanced", fast, [merged]):
+    single = _require_parity("Balanced (merged)", originals[0], merged)
+    balanced = _decisions("balanced", fast, [merged])
+    if _decisions("balanced", fast, originals[:1]) != balanced:
         raise ValueError("Balanced answers changed after blending")
+    # Keep diagnostics separate from the published verification format.
+    logging.getLogger(__name__).info(
+        "Balanced merged FP16 flips=%d/%d max_probability_delta=%.8g routed=%d. Accurate routed=%d second_reader=%d.",
+        single["flips"],
+        single["rows"],
+        single["max_probability_delta"],
+        sum(first for first, _, _ in balanced),
+        sum(first for first, _, _ in accurate),
+        sum(second for _, second, _ in accurate),
+    )
     return checks
+
+
+def _serving_field(name: str, value: object) -> bool:
+    if name == "spec":
+        return isinstance(value, dict) and value.keys() == {"revision"} and isinstance(value["revision"], str)
+    if name == "train_shas":
+        return isinstance(value, dict) and all(
+            isinstance(k, str) and isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for k, v in value.items()
+        )
+    if name == "list_sizes":
+        return isinstance(value, (tuple, list)) and all(type(n) is int for n in value)
+    return name in _SCALAR_FIELDS and (value is None or type(value) in (int, float, bool, str))
 
 
 def _check_model(path: Path, base: Path) -> None:
     state = load_checkpoint(path, "model")
     _check_source(state["config"], path, base)
+    if (
+        state.keys() - {"config", "step", "model"}
+        or type(state.get("step", 0)) is not int
+        or any(not _serving_field(k, v) for k, v in state["config"].items())
+    ):
+        raise ValueError(f"Unexpected training state or metadata in serving checkpoint: {path}")
     for key, weight in state["model"].items():
+        if not isinstance(weight, torch.Tensor):
+            raise TypeError(f"Expected only tensors in model checkpoint: {path}")
         if not torch.isfinite(weight).all().item():
             raise ValueError(f"Nonfinite weights in {path.name}: {key}")
 
@@ -357,4 +448,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     main()

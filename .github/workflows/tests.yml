@@ -162,16 +162,22 @@ jobs:
           S2AFF_ROR_VERSION: v2.15-2026-10-20
         run: |
           uv build
+          # Simulate a deleted module left in setuptools' build cache.
+          mkdir -p build/lib/s2aff/v2
+          touch build/lib/s2aff/v2/obsolete.py
+          uv build --wheel --out-dir "$RUNNER_TEMP/direct-wheel"
           python - <<'PY'
+          import os
           from pathlib import Path
           from zipfile import ZipFile
 
-          wheel, = Path("dist").glob("*.whl")
-          with ZipFile(wheel) as archive:
-              expected = {p.as_posix() for p in Path("s2aff").rglob("*.py")}
-              packaged = {name for name in archive.namelist() if name.endswith(".py")}
-              assert expected == packaged, expected ^ packaged
-              assert all(archive.read(name) == Path(name).read_bytes() for name in expected)
+          expected = {p.as_posix() for p in Path("s2aff").rglob("*.py")}
+          for directory in (Path("dist"), Path(os.environ["RUNNER_TEMP"]) / "direct-wheel"):
+              wheel, = directory.glob("*.whl")
+              with ZipFile(wheel) as archive:
+                  packaged = {name for name in archive.namelist() if name.endswith(".py")}
+                  assert expected == packaged, expected ^ packaged
+                  assert all(archive.read(name) == Path(name).read_bytes() for name in expected)
           PY
           uv pip install dist/*.whl
           .venv/bin/python -I -c "from s2aff.rust_backend import rust_available; assert not rust_available()"

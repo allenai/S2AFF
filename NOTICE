@@ -1,7 +1,7 @@
 S2AFF v2.1.0 model attribution
 
 The release contains modified model weights and local tokenizer and
-configuration files. The Python wheel contains the serving code. The
+configuration files. A wheel built from this checkout contains the serving code. The
 licenses below apply to their respective components.
 
 SPECTER3-base, Allen Institute for AI (Ai2)
