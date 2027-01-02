@@ -18,11 +18,30 @@ The fixtures exercise all three presets, verify the bundle inventory, refresh RO
 
 ## Registry refresh
 
-Set `DUMP` to a ROR v2 JSON file named `v2.<minor>-YYYY-MM-DD-ror-data.json`. Use the original filename because it supplies the version. The following command builds from ROR alone. See [release supplements](#release-supplements) before deploying a refreshed registry.
+Set `DUMP` to the path of an unpacked ROR v2 JSON file named `v2.<minor>-YYYY-MM-DD-ror-data.json`. Keep the original filename because it supplies the version. The published bundle already contains a prepared registry. You only need the following files to rebuild it with the same supplemental data.
+
+### Release supplements
+
+S2AFF v2.1.0 used [Wikidata aliases](https://ai2-s2-research-public.s3.us-west-2.amazonaws.com/s2aff-release/v2_data/registry/v2.17-2026-12-14/wikidata_names.jsonl) and [company mappings](https://ai2-s2-research-public.s3.us-west-2.amazonaws.com/s2aff-release/v2_data/registry/v2.17-2026-12-14/company_main.tsv) for ROR `v2.17-2026-12-14`. Download both files (34.6 MB total) outside the bundle and verify their SHA-256 hashes. No AWS credentials are required.
+
+```bash
+aws s3 cp --region us-west-2 --no-sign-request --recursive \
+  s3://ai2-s2-research-public/s2aff-release/v2_data/registry/v2.17-2026-12-14/ ./registry-inputs/
+sha256sum -c - <<'EOF'
+91d4041d6e04ccd717e9974425535315d6baee8fa059572bce1bf522bdcd0c97  registry-inputs/wikidata_names.jsonl
+2c8f872ae20663ee8f48b52ecc4b14315661c416245ea95fe78b6dd25d59b803  registry-inputs/company_main.tsv
+EOF
+```
+
+### Build the updated bundle
+
+After both checks print `OK`, run the refresh from the same directory. The alias JSONL supplies `ror_id` and `names`. The first two columns of the TSV map a normalized company family to its main ROR ID.
 
 ```bash
 python -m s2aff.v2.refresh --bundle ./v2.1.0/bundle \
   --manifest-sha256 9d092d33f0315e9aeeaf52ce05f11866f2d968ee96d07aac5b253acd65041f21 \
+  --wikidata ./registry-inputs/wikidata_names.jsonl \
+  --company-main ./registry-inputs/company_main.tsv \
   --dump "$DUMP" --out ./updated/bundle
 ```
 
@@ -32,14 +51,7 @@ The command verifies the input, re-embeds the registry, rebuilds the shared-name
 - By default the new directory owns independent copies of the weights. On one filesystem, `--link-weights` shares the immutable checkpoint files using hard links. An in-place edit would affect both copies.
 - Keep the attribution files alongside the new bundle. Recheck predictions before deploying it. The [published evaluation](V2_TEST_REPORT.md) covers ROR `v2.17-2026-12-14`.
 
-### Release supplements
-
-The two source files below are separate from the serving bundle. They are currently available to maintainers in the benchmark workspace. A refresh without them is supported. The command warns if a supplement recorded in the source manifest is missing or has a different hash.
-
-| Option | Input used for v2.1.0 | SHA-256 |
-| --- | --- | --- |
-| `--wikidata` | `dev/aliases/wikidata_names.jsonl`, with `ror_id` and `names` | `91d4041d6e04ccd717e9974425535315d6baee8fa059572bce1bf522bdcd0c97` |
-| `--company-main` | `analysis/convention/company_main.tsv`, normalized company family and main ROR ID in the first two columns | `2c8f872ae20663ee8f48b52ecc4b14315661c416245ea95fe78b6dd25d59b803` |
+For a ROR-only refresh, omit `--wikidata` and `--company-main`. The command warns if a supplement recorded in the source manifest is missing or has a different hash.
 
 On the original ROR v2.17 dump, omitting the aliases changes 76,629 of 152,391 reader records and 76,605 retrieval passages. Omitting company mappings adds four shared-name abstentions, including `Janssen Pharmaceutica`. These counts describe changes to the registry. The effect on prediction accuracy has not been measured.
 
@@ -51,6 +63,8 @@ To build just the registry, set `M` to the model directory and `RETR` to the cer
 
 ```bash
 python -m s2aff.v2.refresh --dump "$DUMP" \
+  --wikidata ./registry-inputs/wikidata_names.jsonl \
+  --company-main ./registry-inputs/company_main.tsv \
   --base "$M/specter3-base" --checkpoint "$RETR" --out "$RELEASE" --device cuda
 ```
 

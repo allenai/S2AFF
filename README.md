@@ -59,7 +59,9 @@ A standalone ROR URL, ROR code or GRID ID resolves directly when the registry su
 
 ### Updating ROR for v2
 
-Use [`python -m s2aff.v2.refresh --bundle`](docs/V2_PIPELINE.md#registry-refresh) with the downloaded bundle and a versioned ROR dump. It creates a new directory with the same model weights. The release also used Wikidata aliases and company mappings. Omitting these inputs changes candidate cards and can change abstentions. Pass the new manifest pin and `ror_version` when loading. The version argument checks the local registry. It never downloads one.
+Use [`python -m s2aff.v2.refresh --bundle`](docs/V2_PIPELINE.md#registry-refresh) with the downloaded bundle and a versioned ROR dump. [Download the Wikidata aliases and company mappings](docs/V2_PIPELINE.md#release-supplements) to reuse the v2.1.0 inputs. Omitting them changes candidate cards and can change abstentions.
+
+The command creates a new directory with the same model weights. Pass the new manifest pin and `ror_version` when loading. The version argument checks the local registry. It never downloads one.
 
 [v2.1.0 Pareto plots](docs/V2_TEST_REPORT.md) · [Model and data attribution](NOTICE) · [Registry refresh and verification](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
 
