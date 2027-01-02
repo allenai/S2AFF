@@ -32,7 +32,7 @@ def test_ror_index_retrieval(ror_index):
         {"Washington": "I-MAIN"},
     ]
 
-    main, child, address, early = parse_ner_prediction(ner_output, ror_index)
+    main, _child, address, early = parse_ner_prediction(ner_output, ror_index)
 
     candidates, scores = ror_index.get_candidates_from_main_affiliation(
         " ".join(main) if main else "",
@@ -64,7 +64,7 @@ def test_ner_predictor_prediction(ner_predictor):
     assert isinstance(predictions[0], list)
     assert len(predictions[0]) > 0
     # Should have some tokens tagged as MAIN
-    assert any("MAIN" in list(token.values())[0] for token in predictions[0])
+    assert any("MAIN" in next(iter(token.values())) for token in predictions[0])
 
 
 @pytest.mark.requires_models

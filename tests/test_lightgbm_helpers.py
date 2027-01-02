@@ -1,6 +1,4 @@
 import numpy as np
-import pytest
-
 from s2aff.lightgbm_helpers import format_group, lightgbmExperiment
 
 

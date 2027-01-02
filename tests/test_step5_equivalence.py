@@ -2,7 +2,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
 from s2aff import S2AFF
 from s2aff.rust_backend import RustBackend
 
@@ -53,7 +52,7 @@ def test_lm_reuse_gives_same_features_with_fewer_calls():
         matched = {"university", "boston"}
         row.append(len(" ".join(matched)) / 30)
         nonsense = -len("qwertyuiop") / 3.0
-        row.append(float(np.nansum([v for v in [-len(w) / 3.0 for w in {"dept", "usa"}] if v > nonsense])))
+        row.append(float(np.nansum([v for v in [-len(w) / 3.0 for w in ("dept", "usa")] if v > nonsense])))
         row += [np.nan] * 3
         expected_rows.append(row)
 

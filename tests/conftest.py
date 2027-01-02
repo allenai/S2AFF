@@ -80,10 +80,7 @@ def _local_models_available():
         ner_dir / "config.json",
         ner_dir / "tokenizer_config.json",
     ]
-    if any(not path.is_file() for path in ner_files):
-        return False
-
-    return True
+    return all(path.is_file() for path in ner_files)
 
 
 def _requires_models_enabled(pytestconfig):
@@ -154,3 +151,11 @@ def s2aff_model(pytestconfig, ner_predictor, ror_index, pairwise_model):
 
     model = S2AFF(ner_predictor, ror_index, pairwise_model)
     return model
+
+
+@pytest.fixture(scope="session")
+def bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Share the read-only tiny v2 serving bundle. Mutation tests copy it first."""
+    from v2_fixtures import build_bundle
+
+    return build_bundle(tmp_path_factory.mktemp("serving"))

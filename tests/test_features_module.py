@@ -1,6 +1,4 @@
 import numpy as np
-import pytest
-
 from s2aff.features import (
     FEATURE_NAMES,
     find_query_ngrams_in_text,

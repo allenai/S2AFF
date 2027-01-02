@@ -1,7 +1,8 @@
 import logging
-import os
 import ntpath
+import os
 from pathlib import Path
+
 from s2aff.util.s3 import get_ror_version
 
 logger = logging.getLogger("s2aff")
@@ -44,11 +45,9 @@ PATHS = {
     "ror_edits": os.path.join(PROJECT_ROOT_PATH, "data", "ror_edits.jsonl"),
 }
 
-for key in PATHS.keys():
-    if not os.path.exists(PATHS[key]):
-        PATHS[key] = "https://s3-us-west-2.amazonaws.com/ai2-s2-research-public/s2aff-release/" + ntpath.basename(
-            PATHS[key]
-        )
+for key, path in PATHS.items():
+    if not os.path.exists(path):
+        PATHS[key] = "https://s3-us-west-2.amazonaws.com/ai2-s2-research-public/s2aff-release/" + ntpath.basename(path)
 
 USE_PROB_WEIGHTS = True
 MAX_INTERSECTION_DENOMINATOR = True

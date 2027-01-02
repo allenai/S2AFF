@@ -1,7 +1,6 @@
 """Tests for the opt-in candidate and feature helpers."""
 
 import numpy as np
-
 from s2aff._wide import Evidence, merge_sources
 
 

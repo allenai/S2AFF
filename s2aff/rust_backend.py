@@ -2,20 +2,20 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
-from s2aff.features import FEATURE_NAMES
-
 from s2aff.consts import CACHE_ROOT
+from s2aff.features import FEATURE_NAMES
 from s2aff.file_cache import cached_path
 
 try:
     import s2aff_rust  # type: ignore
-except Exception:  # pragma: no cover - optional dependency
+except Exception:  # noqa: BLE001 - optional extension can fail during native initialization
     s2aff_rust = None
 
 RUST_INDEX_CACHE_VERSION = 12
@@ -53,7 +53,7 @@ def _rust_log(message: str) -> None:
     print(f"[s2aff_rust] {ts} {message}", file=sys.stderr, flush=True)
 
 
-_RUST_BACKEND_CACHE: Dict[Tuple[Any, ...], "RustBackend"] = {}
+_RUST_BACKEND_CACHE: dict[tuple[Any, ...], "RustBackend"] = {}
 
 
 class RustBackend:
@@ -67,7 +67,7 @@ class RustBackend:
         _rust_log(
             "RorIndex init start "
             f"(cache_path={cache_path}, use_prob_weights={bool(ror_index.use_prob_weights)}, "
-            f"ns={sorted(list(ror_index.ns))})"
+            f"ns={sorted(ror_index.ns)})"
         )
         self._inner = s2aff_rust.RorIndex(
             ror_data_path=cached_path(ror_index.ror_data_path),
@@ -78,7 +78,7 @@ class RustBackend:
             word_multiplier=word_multiplier_value,
             word_multiplier_is_log=bool(word_multiplier_is_log),
             max_intersection_denominator=bool(ror_index.max_intersection_denominator),
-            ns=sorted(list(ror_index.ns)),
+            ns=sorted(ror_index.ns),
             insert_early_candidates_ind=ror_index.insert_early_candidates_ind,
             reinsert_cutoff_frac=float(ror_index.reinsert_cutoff_frac),
             score_based_early_cutoff=float(ror_index.score_based_early_cutoff),
@@ -87,12 +87,12 @@ class RustBackend:
         elapsed = time.perf_counter() - start
         _rust_log(f"RorIndex init done in {elapsed:.2f}s")
 
-    def match_query_context_batch(self, queries: List[str], candidates_list: List[List[str]]):
+    def match_query_context_batch(self, queries: list[str], candidates_list: list[list[str]]):
         return self._inner.match_query_context_batch(queries, candidates_list)
 
     def get_candidates_from_main_affiliation_rust(
-        self, main: Any, address: str = "", early_candidates: Optional[List[str]] = None
-    ) -> Tuple[List[str], List[float]]:
+        self, main: Any, address: str = "", early_candidates: list[str] | None = None
+    ) -> tuple[list[str], list[float]]:
         if early_candidates is None:
             early_candidates = []
         if isinstance(main, str):
@@ -102,10 +102,10 @@ class RustBackend:
 
     def get_candidates_from_main_affiliation_rust_batch(
         self,
-        mains: List[Any],
-        addresses: Optional[List[Any]] = None,
-        early_candidates_list: Optional[List[List[str]]] = None,
-    ) -> Tuple[List[List[str]], List[List[float]]]:
+        mains: list[Any],
+        addresses: list[Any] | None = None,
+        early_candidates_list: list[list[str]] | None = None,
+    ) -> tuple[list[list[str]], list[list[float]]]:
         if addresses is None:
             addresses = [None] * len(mains)
         if early_candidates_list is None:
@@ -115,8 +115,8 @@ class RustBackend:
         if len(early_candidates_list) != len(mains):
             raise ValueError("early_candidates_list length mismatch")
 
-        normalized_mains: List[List[str]] = []
-        normalized_addresses: List[Optional[str]] = []
+        normalized_mains: list[list[str]] = []
+        normalized_addresses: list[str | None] = []
         for main, address in zip(mains, addresses):
             if isinstance(main, str):
                 normalized_mains.append([main])
@@ -130,7 +130,7 @@ class RustBackend:
             else:
                 normalized_addresses.append(None)
 
-        normalized_early: List[List[str]] = []
+        normalized_early: list[list[str]] = []
         for early in early_candidates_list:
             normalized_early.append(list(early) if early else [])
 
@@ -141,10 +141,10 @@ class RustBackend:
     def build_lightgbm_features_with_query_context_batch(
         self,
         lm,
-        query_contexts: List[Dict[str, Any]],
-        candidates_list: List[List[str]],
-        get_ror_entry: Callable[[str], Dict[str, Any]],
-    ) -> Tuple[np.ndarray, List[int]]:
+        query_contexts: list[dict[str, Any]],
+        candidates_list: list[list[str]],
+        get_ror_entry: Callable[[str], dict[str, Any]],
+    ) -> tuple[np.ndarray, list[int]]:
         queries = [qc["q"] for qc in query_contexts]
         total_candidates = sum(len(cands) for cands in candidates_list)
         start = time.perf_counter()
@@ -155,7 +155,7 @@ class RustBackend:
         elapsed = time.perf_counter() - start
         _rust_log(f"match_query_context_batch done in {elapsed:.2f}s")
 
-        lm_cache: Dict[str, float] = {}
+        lm_cache: dict[str, float] = {}
 
         def lm_score(s: str) -> float:
             score = lm_cache.get(s)
@@ -166,8 +166,8 @@ class RustBackend:
 
         log_prob_nonsense = lm_score("qwertyuiop")
 
-        X_all: List[List[float]] = []
-        split_indices: List[int] = [0]
+        X_all: list[list[float]] = []
+        split_indices: list[int] = [0]
 
         for qc, candidates, matches in zip(query_contexts, candidates_list, rust_matches):
             if not qc.get("q"):
@@ -181,7 +181,7 @@ class RustBackend:
             q_split_set = qc["q_split_set"]
             for candidate_id, match in zip(candidates, matches):
                 ror_entry = get_ror_entry(candidate_id)
-                feats: List[float] = [float(np.round(np.log1p(ror_entry["works_count"])))]
+                feats: list[float] = [float(np.round(np.log1p(ror_entry["works_count"])))]
 
                 for field_idx in range(5):
                     field_matches = match.field_matches[field_idx]
@@ -245,7 +245,7 @@ def check_rust_module_version() -> None:
         )
 
 
-def get_rust_backend(ror_index) -> Optional[RustBackend]:
+def get_rust_backend(ror_index) -> RustBackend | None:
     if not rust_available():
         return None
     check_rust_module_version()
@@ -257,7 +257,7 @@ def get_rust_backend(ror_index) -> Optional[RustBackend]:
         ror_index.use_prob_weights,
         ror_index.word_multiplier,
         ror_index.max_intersection_denominator,
-        tuple(sorted(list(ror_index.ns))),
+        tuple(sorted(ror_index.ns)),
         ror_index.insert_early_candidates_ind,
         ror_index.reinsert_cutoff_frac,
         ror_index.score_based_early_cutoff,
@@ -271,7 +271,7 @@ def get_rust_backend(ror_index) -> Optional[RustBackend]:
 
 
 def _rust_cache_path(ror_index) -> str:
-    def _stat(path: str) -> Dict[str, Any]:
+    def _stat(path: str) -> dict[str, Any]:
         try:
             st = os.stat(path)
             return {"size": st.st_size, "mtime": st.st_mtime}
@@ -287,7 +287,7 @@ def _rust_cache_path(ror_index) -> str:
         "use_prob_weights": bool(ror_index.use_prob_weights),
         "word_multiplier": ror_index.word_multiplier,
         "max_intersection_denominator": bool(ror_index.max_intersection_denominator),
-        "ns": sorted(list(ror_index.ns)),
+        "ns": sorted(ror_index.ns),
         "insert_early_candidates_ind": ror_index.insert_early_candidates_ind,
         "reinsert_cutoff_frac": float(ror_index.reinsert_cutoff_frac),
         "score_based_early_cutoff": float(ror_index.score_based_early_cutoff),

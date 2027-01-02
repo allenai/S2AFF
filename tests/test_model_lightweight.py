@@ -1,6 +1,5 @@
 import numpy as np
 import pytest
-
 from blingfire import text_to_words
 from s2aff.features import FEATURE_NAMES
 from s2aff.model import NERPredictor, PairwiseRORLightGBMReranker

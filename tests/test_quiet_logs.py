@@ -6,7 +6,6 @@ from contextlib import ExitStack
 from unittest import mock
 
 import pytest
-
 import s2aff.model as model_module
 
 

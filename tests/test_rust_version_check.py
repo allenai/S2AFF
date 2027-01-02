@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from s2aff import rust_backend
 
 

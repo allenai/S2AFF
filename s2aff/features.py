@@ -1,7 +1,9 @@
 import re
+
 import numpy as np
 from nltk.util import ngrams
-from s2aff.text import fix_text, STOPWORDS, normalize_geoname_id
+
+from s2aff.text import STOPWORDS, fix_text, normalize_geoname_id
 
 
 def parse_ror_entry_into_single_string_lightgbm(ror_id_or_other_affiliation, ror_index):
@@ -32,7 +34,6 @@ def parse_ror_entry_into_single_string_lightgbm(ror_id_or_other_affiliation, ror
     if "addresses" in ror_entry and len(ror_entry["addresses"]) > 0:
         city = fix_text(ror_entry["addresses"][0]["city"] or "").lower().replace(",", "")
 
-        #
         state = fix_text(ror_entry["addresses"][0]["state"] or "").lower().replace(",", "")
 
         if ror_entry["addresses"][0]["state_code"] is not None:

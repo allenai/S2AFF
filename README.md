@@ -1,7 +1,74 @@
-# S2AFF - Semantic Scholar Affiliations Linker
-This repository contains code that links raw affiliation strings to ROR ids.
+# S2AFF · Semantic Scholar Affiliations Linker
 
-This is a 3-stage model:
+S2AFF turns a free-text affiliation into [Research Organization Registry](https://ror.org/) IDs. The neural API returns all matching organizations, including an empty list when it abstains. The [legacy API](#getting-started) remains available for applications that expect one best match.
+
+## Neural quickstart
+
+Install the `v2` extra from this checkout. The [0.302 wheel on PyPI](https://pypi.org/project/s2aff/0.302/) contains only the classic pipeline. Download the v2.1.0 release with the AWS CLI. Allow 11.91 GiB for all three presets or 4.04 GiB for Fast alone. Rust is optional.
+
+```bash
+uv venv --python 3.11
+uv sync --locked --extra v2
+source .venv/bin/activate
+AWS_REGION=us-west-2 aws s3 sync --no-sign-request \
+  s3://ai2-s2-research-public/s2aff-release/v2.1.0/ ./v2.1.0/
+```
+
+For **Fast only**, add `--exclude 'bundle/qwen*.pt' --exclude 'bundle/models/Qwen3-4B-Base/*'` to the sync command above and use `preset="fast"` below. Both downloads use the same manifest pin. Load once per service. Inference runs locally after the loader checks the inventory, digests and model settings.
+
+```python
+from s2aff import S2AFFV2
+
+with S2AFFV2.from_pretrained(
+    "./v2.1.0/bundle",
+    preset="balanced",
+    ror_version="v2.17-2026-12-14",
+    manifest_sha256="9d092d33f0315e9aeeaf52ce05f11866f2d968ee96d07aac5b253acd65041f21",
+) as model:
+    text = "University of Washington, Seattle, WA"
+    result = model.predict(text)
+    batch = model.predict([text, "University of Michigan; Michigan State University"])
+    assert result == batch[0]
+    for item in batch:
+        print(item.ror_ids, item.probabilities, item.routed)
+```
+
+### Choosing a preset
+
+Start with **Balanced** for 457.9 affiliations/s and 97.590% weighted Exact on the S2 holdout. Choose **Fast** for throughput or **Accurate** for the highest measured Exact. All three retrieve with SPECTER3 and score eight candidates with mmBERT. Fast stops there. On uncertain rows, Balanced scores twelve candidates with a bidirectional Qwen3-4B reader and blends mmBERT logits for the first eight. Accurate uses a causal second reader when the first remains uncertain. Both readers share one 4B base in the bundle. See [routing and calibration](docs/V2_SERVING.md#probability-calibration).
+
+| System | L40S lists/s | Weighted Exact | Weighted Link F1 | Pooled Exact | GROBID Exact | Non-Latin Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S2AFF v2.1.0 Fast | 960.4 | 97.113 | 98.510 | 96.244 | 95.775 | 94.299 |
+| S2AFF v2.1.0 Balanced | 457.9 | 97.590 | 98.755 | 96.905 | 96.575 | 95.399 |
+| S2AFF v2.1.0 Accurate | 281.5 | 97.822 | 98.879 | 97.126 | 96.800 | 95.819 |
+| Setpoint Fast 2.17 | 937.0 | 95.782 | 97.767 | 94.591 | 93.400 | 91.958 |
+| Setpoint Full 2.17 | 213.4 | 96.291 | 98.081 | 94.844 | 93.700 | 91.738 |
+| OpenAlex v3 | 67.1 | 86.868 | 92.487 | 85.081 | 85.175 | 77.736 |
+| S2AFF v0.300 | 128.4 | 74.921 | 83.414 | 71.282 | 72.550 | 58.072 |
+
+These measurements cover the original v2.1.0 release, before the standalone-ID and input-limit fixes. Quality scores are percentages. Exact requires a complete allowed set of ROR IDs. The weighted columns cover the 11,963-row unseen holdout. Pooled Exact covers 28,916 retained v4 rows after moving 84 shared-name cases to validation. Throughput includes tokenization through postprocessing. Timings use eight warm batches of 512 on an L40S. Qwen uses native FP8. The v0.300 baseline uses optimized Rust and GPU inference. See [test results and Pareto plots](docs/V2_TEST_REPORT.md) and [latency, memory and parity](docs/V2_PERFORMANCE.md).
+
+The 200,000-row follow-up estimates 97.649% Exact for Accurate from 10,522 labeled rows. Excluding 337 rows for paper disjointness gives 97.644%. Training and evaluation data are under `s3://ai2-s2-research-public/s2aff-release/v2_data/`.
+
+### Migrating from v0.300
+
+Keep using `S2AFF` and the original TIMO predictor for the legacy contract. To migrate, pass a string or list of strings to `S2AFFV2.predict`. Store the returned `ror_version` alongside the IDs. Iterate over aligned `ror_ids` and `probabilities` to preserve multiple affiliations. Both arrays are empty on abstention. The first ID reflects retrieval order and can have a lower probability than a later match. The [v2 TIMO adapter and schema guide](docs/V2_SERVING.md#opt-in-timo-adapter) show the field changes.
+
+A standalone ROR URL, ROR code or GRID ID resolves directly when the registry supplies one target. IDs embedded in text still participate in scoring. Bare names shared by unrelated organizations can abstain. For example, `MIT` abstains in the published registry and `MIT, Cambridge, MA` supplies location context. See [input handling](docs/V2_SERVING.md#input-handling).
+
+### Updating ROR for v2
+
+Use [`python -m s2aff.v2.refresh --bundle`](docs/V2_PIPELINE.md#registry-refresh) with the downloaded bundle and a versioned ROR dump. [Download the Wikidata aliases and company mappings](docs/V2_PIPELINE.md#release-supplements) to reuse the v2.1.0 inputs. Omitting them changes candidate cards and can change abstentions.
+
+The command creates a new directory with the same model weights. Pass the new manifest pin and `ror_version` when loading. The version argument checks the local registry. It never downloads one.
+
+[v2.1.0 Pareto plots](docs/V2_TEST_REPORT.md) · [Model and data attribution](NOTICE) · [Registry refresh and verification](docs/V2_PIPELINE.md) · [Changelog](CHANGELOG.md)
+
+## Legacy pipeline
+
+The legacy model has three stages.
+
 1. Raw affiliation strings are run through a NER transformer that parses them into main institute, child institute, and address components.
 2. A retrieval index fetches top 100 candidates. This component has a MRR of about 0.90 on our gold data, with a recall@100 of 0.984.
 3. A pairwise, feature-based LightGBM model does reranking of the top 100 candidates. This component has a precision@1 of about 0.97 and a MRR of 0.98.
@@ -9,6 +76,8 @@ This is a 3-stage model:
 The model has some heuristic rules for predicting "no ROR found". These are: (1) if the score of the top candidate is below 0.3 and (2) if the difference in the top score and the second top score is less than 0.2. These were found by empirical exploration. See `scripts/analyze_thresholds.ipynb` for more details.
 
 ## Installation
+
+The instructions below cover the legacy model. For v2, use the [neural quickstart](#neural-quickstart).
 
 ### Install from PyPI
 
@@ -38,7 +107,7 @@ No activation required; commands below use `uv run --python .venv`.
 
 Download the models (expected size ~3.4 GiB):
 ```
-AWS_REGION=us-west-2 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release data/
+AWS_REGION=us-west-2 aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release data/ --exclude 'v2.0.1/*' --exclude 'v2.1.0/*' --exclude 'v2_data/*'
 ```
 
 ### Optional: Rust acceleration (faster)
@@ -78,10 +147,13 @@ uv pip install -e s2aff_rust
   - Windows (PowerShell): `$env:S2AFF_PIPELINE="python|rust"`
 
 ## Updating the ROR Database
+
+These instructions apply to the legacy index. Use the [v2 registry workflow](#updating-ror-for-v2) for a neural bundle.
+
 S2AFF can read ROR data from **local files** or from the **public S3 release bucket**. The workflow depends on whether you want a local-only update or to publish a new default version.
 
 ### What S2AFF uses by default
-- On import, `s2aff/consts.py` discovers the latest `*-ror-data.json` in the public S3 bucket.
+- When the legacy model loads `s2aff/consts.py` without an explicit version, the module discovers the latest `*-ror-data.json` in the public S3 bucket.
 - If S3 discovery fails, import raises an error instead of using an older version. Set `S2AFF_ROR_VERSION` to run without S3 access.
 - `S2AFF_ROR_VERSION` overrides discovery (recommended for local testing and for comparing runs).
 - Each prediction includes `ror_version`, the ROR data version it was computed with.
@@ -130,6 +202,9 @@ Sometimes the ROR database has issues that we'd like to patch. For example, the 
 The actions can be `remove` or `append`. Key is usually `aliases` or `acronyms`. Make sure to make a commit to update the main repo with your changes.
 
 ## Performance on Gold Data
+
+The following benchmarks describe the legacy single-organization pipeline. See [v2 performance](docs/V2_PERFORMANCE.md) for current neural measurements.
+
 Included in this repository in the `data` directory is a dataset of some challenging raw affiliation strings that have been manually assigned
 one or more ROR ids, and some of which have no correct RORs at all. Please see `data/gold_affiliations.csv`. The training split of this data has been used to tweak the first stage ROR indexer as well as train the second-stage LightGBM pairwise model.
 
@@ -229,11 +304,13 @@ for i, j in zip(reranked_candidates[:5], reranked_scores[:5]):
 
 ## Testing
 
+The test environment includes the `v2` extra. See [offline validation](docs/V2_PIPELINE.md#environment-and-verification) for the optional native build and model-backed checks.
+
 ### Quick Start
 To run the fast unit test suite without pulling large artifacts:
 
 ```bash
-uv run --python .venv python -m pytest -m "not slow and not requires_models"
+uv run --locked --extra v2 python -m pytest -m "not slow and not requires_models"
 ```
 
 This runs the fast unit tests that test core functionality without requiring model downloads.
@@ -242,7 +319,7 @@ This runs the fast unit tests that test core functionality without requiring mod
 Run the full suite including integration tests (requires downloaded models):
 
 ```bash
-uv run --python .venv python -m pytest
+uv run --locked --extra v2 python -m pytest
 ```
 
 When the model files are present under `data/`, tests marked `requires_models` run automatically.
@@ -266,20 +343,19 @@ uv run --python .venv python scripts/run_parity.py --mode all --use-cuda
 Generate a coverage report:
 
 ```bash
-uv run --python .venv python -m pytest --cov=s2aff --cov-report=term-missing
+uv run --locked --extra v2 python -m pytest --cov=s2aff --cov-report=term-missing
 ```
 
 ### Continuous Integration
-The project uses GitHub Actions for CI with two test jobs:
-- **Fast Tests**: Run on every push/PR without model downloads (~20 seconds)
-- **Full Tests**: Run weekly or on-demand with models (~5 minutes, downloads ~3.4GB once)
 
-## Why Not Rerank with BERT?
-Because it's worse! We couldn't make `roberta-large` any better than what you see below (validation scores).
+The [test workflow](.github/workflows/tests.yml) runs portable tests on Ubuntu and Windows. A Python-only job checks coverage without Rust. Full model tests run on pushes to main, on the weekly schedule and on manual dispatch.
+
+## Legacy reranker experiments
+
+In the original validation experiment, the `roberta-large` reranker did not improve on the LightGBM model. The results below concern the legacy ranking setup.
 ![image](https://user-images.githubusercontent.com/1874668/178345697-6af8311d-416e-4540-8489-6eb2eca4186c.png)
 
 
-## TODO
-S2AFF has not been trained to deal with non-English affiliations. It may work for some latin-character languages, but it may not.
-If this model is deployed, a language detector should first be applied to the affiliation strings. Then, an analysis will need to be done
-to determine which languages will be too error-prone.
+## Language coverage
+
+The legacy model was trained primarily on English affiliations. Validate it on your own language mix. The [v2 evaluation](docs/V2_TEST_REPORT.md#blind-evaluation) reports accuracy separately for 4,999 affiliations across 18 non-Latin writing-system groups.

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Created on Tue May 29 12:35:14 2018
 @author: serge
@@ -8,9 +7,10 @@ import logging
 import time
 from abc import ABCMeta, abstractmethod
 from itertools import groupby
-import numpy as np
+
 import lightgbm as lgb
-from hyperopt import hp, fmin, tpe, Trials, STATUS_OK, STATUS_FAIL
+import numpy as np
+from hyperopt import STATUS_FAIL, STATUS_OK, Trials, fmin, hp, tpe
 
 logger = logging.getLogger("s2aff")
 
@@ -19,7 +19,7 @@ def format_group(g):
     return np.array([len(list(group)) for _, group in groupby(g)])
 
 
-class Experiment(object, metaclass=ABCMeta):
+class Experiment(metaclass=ABCMeta):
 
     # This method must be overridden but can still be called via super by subclasses have shared construction logic
     @abstractmethod
@@ -35,11 +35,11 @@ class Experiment(object, metaclass=ABCMeta):
     def run_optimization(self, train_dmatrix, val_dmatrix, params, n_estimators=None, verbose=False):
         n_estimators = n_estimators or self.n_estimators
         best_n_estimators = n_estimators
-        evals_results, start_time = [], time.time()
+        start_time = time.time()
         _, evals_result = self.fit(params, train_dmatrix, val_dmatrix, n_estimators, self.random_seed)
         try:
             evals_result_final = evals_result[best_n_estimators - 1]
-        except:
+        except (IndexError, KeyError, TypeError):
             evals_result_final = evals_result
 
         eval_time = time.time() - start_time
@@ -75,7 +75,7 @@ class Experiment(object, metaclass=ABCMeta):
         self.bst, evals_result = self.fit(params, dtrain, dtest, n_estimators, seed=seed)
         try:
             evals_result_final = evals_result[-1]
-        except:
+        except (IndexError, KeyError, TypeError):
             evals_result_final = evals_result
         eval_time = time.time() - start_time
         result = {
@@ -142,16 +142,16 @@ class Experiment(object, metaclass=ABCMeta):
         )
 
         self.best_params = self.trials.best_trial["result"]["params"]
-        if "best_n_estimators" in self.trials.best_trial["result"].keys():
+        if "best_n_estimators" in self.trials.best_trial["result"]:
             self.best_n_estimators = self.trials.best_trial["result"]["best_n_estimators"]
         return self.trials.best_trial["result"]
 
     def print_result(self, result, name="", extra_keys=None):
         logger.info("%s:", name)
         logger.info("%s = %s", self.eval_metric, result["loss"])
-        if "best_n_estimators" in result.keys():
+        if "best_n_estimators" in result:
             logger.info("best_n_estimators = %s", result["best_n_estimators"])
-        elif "n_estimators" in result.keys():
+        elif "n_estimators" in result:
             logger.info("n_estimators = %s", result["n_estimators"])
         logger.info("params = %s", result["params"])
         if extra_keys is not None:

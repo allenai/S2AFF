@@ -54,7 +54,7 @@ jobs:
         run: PYO3_PYTHON=$GITHUB_WORKSPACE/.venv/bin/python cargo test --release
 
       - name: Install dependencies
-        run: uv pip install -e .
+        run: uv pip install -e ".[v2]"
 
       - name: Run fast tests (no model downloads)
         env:
@@ -106,14 +106,14 @@ jobs:
         run: uv pip install -e s2aff_rust
 
       - name: Install dependencies
-        run: uv pip install -e .
+        run: uv pip install -e ".[v2]"
 
       - name: Download models from S3
         run: |
           source .venv/bin/activate
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ner_model/ data/ner_model/
           aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/pairwise_model/ data/pairwise_model/
-          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*"
+          aws s3 sync --no-sign-request s3://ai2-s2-research-public/s2aff-release/ data/ --exclude "ner_model/*" --exclude "pairwise_model/*" --exclude "v2.0.1/*" --exclude "v2.1.0/*" --exclude "v2_data/*"
 
       - name: Verify models downloaded
         run: |
@@ -161,8 +161,29 @@ jobs:
         env:
           S2AFF_ROR_VERSION: v2.15-2026-10-20
         run: |
-          uv pip install .
+          uv build
+          # Simulate a deleted module left in setuptools' build cache.
+          mkdir -p build/lib/s2aff/v2
+          touch build/lib/s2aff/v2/obsolete.py
+          uv build --wheel --out-dir "$RUNNER_TEMP/direct-wheel"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          expected = {p.as_posix() for p in Path("s2aff").rglob("*.py")}
+          for directory in (Path("dist"), Path(os.environ["RUNNER_TEMP"]) / "direct-wheel"):
+              wheel, = directory.glob("*.whl")
+              with ZipFile(wheel) as archive:
+                  packaged = {name for name in archive.namelist() if name.endswith(".py")}
+                  assert expected == packaged, expected ^ packaged
+                  assert all(archive.read(name) == Path(name).read_bytes() for name in expected)
+          PY
+          uv pip install dist/*.whl
           .venv/bin/python -I -c "from s2aff.rust_backend import rust_available; assert not rust_available()"
+
+      - name: Install the v2 test dependencies without Rust
+        run: uv pip install -e ".[v2]"
 
       - name: Run tests with coverage threshold
         env:
